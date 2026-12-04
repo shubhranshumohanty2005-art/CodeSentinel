@@ -93,6 +93,11 @@ export default function Login() {
               </div>
             </label>
           ))}
+          <p className="text-[11px] text-white/40 leading-relaxed pt-1">
+            Tip: Start with <span className="text-white/70">public_repo</span> if you only work on public repositories.
+            Write actions (PR reviews, issue labels, docs/test commits) only run when you explicitly trigger them, and
+            you can upgrade to <span className="text-white/70">repo</span> or disconnect GitHub anytime.
+          </p>
         </div>
 
         <label className="flex items-start gap-3 mb-6 text-left cursor-pointer group">
@@ -105,7 +110,8 @@ export default function Login() {
           <span className="text-xs text-white/60 group-hover:text-white/80 transition-colors leading-relaxed">
             I agree to the <Link to="/terms" className="text-accent hover:underline">Terms &amp; Conditions</Link> and{' '}
             <Link to="/privacy" className="text-accent hover:underline">Privacy Policy</Link>, including encrypted
-            OAuth token storage and sending requested code diffs to NVIDIA NIM, Google Gemini, or Groq for analysis.
+            OAuth token storage (for the selected <span className="text-white/80">{selectedScope}</span> scope) and
+            sending requested code diffs to NVIDIA NIM, Google Gemini, or Groq for analysis.
           </span>
         </label>
 

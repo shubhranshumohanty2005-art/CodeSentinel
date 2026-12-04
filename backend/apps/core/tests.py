@@ -827,3 +827,87 @@ class SyntheticMultiUserEndToEndIsolationTests(TestCase):
         self.assertIn('keep-user', rtdb_store['presence']['octo_app'])
         self.assertIn('gh_enc_tok:keep-user', redis_store)
         self.assertIn('repos_swr:keep-user', redis_store)
+
+
+class SecurityHeadersAndCorsTests(TestCase):
+    """Verify security headers, cookie hardening, and CORS origin restrictions."""
+
+    def test_security_headers_emitted_on_api_responses(self):
+        client = Client()
+        with self.settings(
+            DEBUG=False,
+            SECURE_HSTS_SECONDS=31536000,
+            SECURE_HSTS_INCLUDE_SUBDOMAINS=True,
+            SECURE_PROXY_SSL_HEADER=('HTTP_X_FORWARDED_PROTO', 'https'),
+            SECURE_CONTENT_TYPE_NOSNIFF=True,
+            SECURE_REFERRER_POLICY='strict-origin-when-cross-origin',
+            X_FRAME_OPTIONS='DENY',
+        ):
+            resp = client.get('/api/health', HTTP_X_FORWARDED_PROTO='https')
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp['X-Content-Type-Options'], 'nosniff')
+        self.assertEqual(resp['X-Frame-Options'], 'DENY')
+        self.assertEqual(resp['Referrer-Policy'], 'strict-origin-when-cross-origin')
+        self.assertIn('max-age=31536000', resp['Strict-Transport-Security'])
+        self.assertIn('includeSubDomains', resp['Strict-Transport-Security'])
+        csp = resp['Content-Security-Policy']
+        self.assertIn("default-src 'none'", csp)
+        self.assertIn("script-src 'none'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+
+    def test_cors_allows_vercel_origin_and_blocks_untrusted_origin(self):
+        client = Client()
+        with self.settings(
+            DEBUG=False,
+            CORS_ALLOW_ALL_ORIGINS=False,
+            CORS_ALLOWED_ORIGINS=['https://code-sentinel-seven.vercel.app'],
+            CORS_ALLOW_CREDENTIALS=True,
+        ):
+            allowed = client.get(
+                '/api/health',
+                HTTP_ORIGIN='https://code-sentinel-seven.vercel.app',
+            )
+            preflight = client.options(
+                '/api/health',
+                HTTP_ORIGIN='https://code-sentinel-seven.vercel.app',
+                HTTP_ACCESS_CONTROL_REQUEST_METHOD='POST',
+                HTTP_ACCESS_CONTROL_REQUEST_HEADERS='authorization,content-type',
+            )
+            blocked = client.get(
+                '/api/health',
+                HTTP_ORIGIN='https://evil.example.com',
+            )
+
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(allowed['Access-Control-Allow-Origin'], 'https://code-sentinel-seven.vercel.app')
+        self.assertEqual(allowed['Access-Control-Allow-Credentials'], 'true')
+        self.assertIn('Server-Timing', allowed['Access-Control-Expose-Headers'])
+        self.assertEqual(preflight.status_code, 200)
+        self.assertEqual(preflight['Access-Control-Allow-Origin'], 'https://code-sentinel-seven.vercel.app')
+        self.assertEqual(blocked.status_code, 200)
+        self.assertNotIn('Access-Control-Allow-Origin', blocked)
+
+    def test_production_settings_hardening_and_cookies(self):
+        import os
+        import runpy
+        from django.conf import settings
+
+        self.assertTrue(settings.SESSION_COOKIE_HTTPONLY)
+        self.assertEqual(settings.SESSION_COOKIE_SAMESITE, 'Lax')
+        self.assertTrue(settings.CSRF_COOKIE_HTTPONLY)
+        self.assertEqual(settings.CSRF_COOKIE_SAMESITE, 'Lax')
+        self.assertIn('django.middleware.clickjacking.XFrameOptionsMiddleware', settings.MIDDLEWARE)
+        self.assertIn('codesentinel.settings.ApiSecurityHeadersMiddleware', settings.MIDDLEWARE)
+
+        settings_path = os.path.join(settings.BASE_DIR, 'codesentinel', 'settings.py')
+        with patch.dict(os.environ, {'DJANGO_DEBUG': 'False', 'CORS_ALLOWED_ORIGINS': ''}):
+            prod = runpy.run_path(settings_path)
+
+        self.assertFalse(prod['CORS_ALLOW_ALL_ORIGINS'])
+        self.assertIn('https://code-sentinel-seven.vercel.app', prod['CORS_ALLOWED_ORIGINS'])
+        self.assertEqual(prod['CSRF_TRUSTED_ORIGINS'], prod['CORS_ALLOWED_ORIGINS'])
+        self.assertEqual(prod['SECURE_HSTS_SECONDS'], 31536000)
+        self.assertTrue(prod['SECURE_HSTS_INCLUDE_SUBDOMAINS'])
+        self.assertTrue(prod['SESSION_COOKIE_SECURE'])
+        self.assertTrue(prod['CSRF_COOKIE_SECURE'])

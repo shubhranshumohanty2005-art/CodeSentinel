@@ -33,25 +33,53 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'apps.core.timing.TimingMiddleware',
     'django.middleware.security.SecurityMiddleware',
+    'codesentinel.settings.ApiSecurityHeadersMiddleware',
+    'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',
     'apps.core.firebase_auth.FirebaseAuthMiddleware',
 ]
 
-# Security Headers (CSP, HSTS, X-Frame-Options)
+# Security Headers (CSP, HSTS, X-Frame-Options, Cookies)
 SECURE_BROWSER_XSS_FILTER = True
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = 'DENY'
 SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+CSRF_COOKIE_HTTPONLY = True
+CSRF_COOKIE_SAMESITE = 'Lax'
 DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv('DATA_UPLOAD_MAX_MEMORY_SIZE', str(2 * 1024 * 1024)))
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
     SECURE_HSTS_SECONDS = 31536000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 # CSP for the API endpoints (mostly to prevent execution if someone opens an API URL in browser)
 CSP_DEFAULT_SRC = ("'none'",)
 CSP_STYLE_SRC = ("'self'",)
 CSP_SCRIPT_SRC = ("'none'",)
+
+
+class ApiSecurityHeadersMiddleware:
+    """Emit Content-Security-Policy on API responses using configured CSP_* directives."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+        self._csp_header = '; '.join([
+            f"default-src {' '.join(CSP_DEFAULT_SRC)}",
+            f"style-src {' '.join(CSP_STYLE_SRC)}",
+            f"script-src {' '.join(CSP_SCRIPT_SRC)}",
+            "frame-ancestors 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+        ])
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        response.setdefault('Content-Security-Policy', self._csp_header)
+        return response
 
 ROOT_URLCONF = 'codesentinel.urls'
 

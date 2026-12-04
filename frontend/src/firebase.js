@@ -21,13 +21,15 @@ export const OAUTH_SCOPE_MODES = {
     id: 'public_repo',
     label: 'Public repos only (Recommended minimum)',
     scopes: ['read:user', 'public_repo'],
-    description: 'Read public repos, analyze public PRs, and post review comments. Private repos remain inaccessible.',
+    description:
+      'Default least-privilege mode: read public repos for PR review, docs, bug triage, test generation, and repo health; optionally post PR comments, apply labels, or commit docs/tests to public repos you have write access to. Private repos stay inaccessible.',
   },
   repo: {
     id: 'repo',
     label: 'Full repository access (Public & Private)',
     scopes: ['read:user', 'repo'],
-    description: 'Required to analyze private repositories, comment on private PRs, or commit generated docs/tests.',
+    description:
+      'Optional elevated scope required to list, analyze, post PR reviews, apply labels, or commit generated docs/tests on private repositories (grants read/write access across public and private repos).',
   },
 };
 
