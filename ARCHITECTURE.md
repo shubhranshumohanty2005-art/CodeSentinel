@@ -227,8 +227,10 @@ via the `aiProvider` field.
   - Warmed asynchronously right after login (`POST /api/auth/session/`) and prefetched on the frontend right after Firebase auth resolves.
   - Frontend uses one shared query store (`useQueryCache` + `useRepos`) with request deduplication and `localStorage` persistence (5m `staleTime`, 30m `gcTime`) across Dashboard, PR Review, Docs, Bug Triage, Test Generator, and Connect Repo.
 - **Auth & Token Caching**:
-  - Firebase ID tokens are verified once per request via `verify_firebase_token()` and cached by SHA-256 token hash in L1 process LRU + L2 Redis (`fb_tok:{hash}`, capped at token `exp`).
-  - Decrypted GitHub tokens are cached in L1 process LRU (`_gh_token_cache`) and encrypted payloads in L2 Redis (`gh_enc_tok:{uid}`, 5m TTL) with explicit invalidation on login/disconnect/delete.
+  - Firebase ID tokens are verified once per request via `verify_firebase_token()` and cached by SHA-256 token hash in L1 process LRU + L2 Redis (`fb_tok:{hash}`, 60s TTL capped at token `exp`).
+  - Sensitive mutating routes (`/api/auth/data/delete/`, `/api/auth/data/disconnect-github/`, `/api/pr-review/post-to-github/`, `/api/docs/commit/`, `/api/test-scaffolding/commit/`) enforce `verify_id_token(token, check_revoked=True)` bypassing cache.
+  - Firebase Admin credentials load from `FIREBASE_ADMIN_SDK_JSON_PATH` (if present on disk) with fallback to `FIREBASE_ADMIN_SDK_JSON` (Cloud Run Secret Manager), logging the credential source without secrets.
+  - Decrypted GitHub tokens are cached in L1 process LRU (`_gh_token_cache`) and encrypted payloads in L2 Redis (`gh_enc_tok:{uid}`, 5m TTL, `rediss://` TLS verified via `certifi`) with explicit invalidation on login/disconnect/delete.
 - **AI Analysis Result Caching & Diff Filtering**:
   - Lockfiles, binaries, sourcemaps, and minified bundles are stripped and large files truncated before calling AI (`apps/ai/diff_utils.py`).
   - PR Review results are cached in Redis by `(repo, pr_number, head_sha)`; Docs by `(repo, mode, tree_sha|refs)`; Bug Triage by `(repo, issue_number, updated_at)`; Test Scaffolding by `(repo, file_path, file_sha, function_name)`.

@@ -29,6 +29,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Ensure root CA certificates are present for HTTPS & rediss:// TLS connections
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 # Create unprivileged runtime user
 RUN groupadd --system appgroup \
     && useradd --system --gid appgroup --create-home appuser

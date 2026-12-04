@@ -4,6 +4,7 @@
  *
  * Benchmarks /api/health and /api/repos against local Docker and/or live backend.
  * Prints Server-Timing and X-Cache-Status per call, plus p50 / p95 over N runs.
+ * Checks Firebase ID token expiration and warns when within 5 minutes of expiry.
  *
  * Usage:
  *   node scripts/bench.mjs --url http://localhost:8000/api
@@ -24,7 +25,7 @@ const hasFlag = (name) => args.includes(name);
 const LOCAL_URL = 'http://localhost:8000/api';
 const LIVE_URL = 'https://codesentinel-backend-nk87.onrender.com/api';
 const RUNS = Number(getArg('--runs', '20'));
-const TOKEN = getArg('--token', process.env.AUTH_TOKEN || '');
+const TOKEN = getArg('--token', process.env.AUTH_TOKEN || '').trim();
 
 const targets = hasFlag('--both')
   ? [
@@ -32,6 +33,46 @@ const targets = hasFlag('--both')
       { label: 'live', base: LIVE_URL },
     ]
   : [{ label: 'target', base: getArg('--url', process.env.API_URL || LOCAL_URL) }];
+
+function checkTokenExpiry(token) {
+  if (!token) return true;
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    console.warn('[WARN] AUTH_TOKEN does not look like a JWT.');
+    return true;
+  }
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+    if (typeof payload.exp !== 'number') return true;
+
+    const remainingSec = Math.floor(payload.exp - Date.now() / 1000);
+    if (remainingSec <= 0) {
+      console.error(
+        `[ERROR] AUTH_TOKEN expired ${Math.abs(remainingSec)}s ago.\n` +
+          '  Refresh in Chrome DevTools:\n' +
+          '  1. Open https://code-sentinel-seven.vercel.app (signed in)\n' +
+          '  2. DevTools > Application > IndexedDB > firebaseLocalStorageDb > stsTokenManager.accessToken\n' +
+          '  3. Or run in Console: copy(await firebase.auth().currentUser.getIdToken(true))'
+      );
+      return false;
+    }
+    const mins = Math.floor(remainingSec / 60);
+    const secs = remainingSec % 60;
+    if (remainingSec < 300) {
+      console.warn(
+        `[WARN] AUTH_TOKEN expires in ${mins}m ${secs}s (< 5 minutes). Refresh soon to avoid mid-run 401s.`
+      );
+    } else {
+      console.log(`[AUTH] Token valid for ${mins}m ${secs}s (uid=${payload.user_id || payload.sub || 'unknown'}).`);
+    }
+    return true;
+  } catch {
+    console.warn('[WARN] Could not decode AUTH_TOKEN payload.');
+    return true;
+  }
+}
 
 function percentile(sorted, p) {
   if (!sorted.length) return 0;
@@ -78,6 +119,8 @@ async function benchEndpoint(name, url, headers, runs) {
   );
 }
 
+const tokenOk = checkTokenExpiry(TOKEN);
+
 for (const target of targets) {
   console.log(`\n##################################################`);
   console.log(`Target [${target.label}]: ${target.base}`);
@@ -85,14 +128,14 @@ for (const target of targets) {
 
   await benchEndpoint('Health (lightweight)', `${target.base}/health`, {}, RUNS);
 
-  if (TOKEN) {
+  if (TOKEN && tokenOk) {
     await benchEndpoint(
       'Repos (cold + warm)',
       `${target.base}/repos`,
       { Authorization: `Bearer ${TOKEN}` },
       RUNS
     );
-  } else {
+  } else if (!TOKEN) {
     console.log('\n[!] Skipping /api/repos benchmark: set AUTH_TOKEN=<firebase-id-token> to measure authenticated endpoints.');
   }
 }

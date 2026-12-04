@@ -19,11 +19,12 @@
 | Repo list endpoint | Single `GET /api/repos` (with `/api/github/repos/` alias) + `If-None-Match` ETag | Eliminates per-page duplicate requests, bulky JSON payloads, and rate-limit burn |
 | Frontend bundle splitting | `React.lazy` per route, `manualChunks`, deferred WebGL background | Cuts initial JS chunk from 870 kB to ~18.5 kB entry + deferred vendor/firebase/webgl |
 
-### Hosting & Region Strategy
+### Hosting & Region Strategy (Updated 2026-12-04)
 
-- The deployed backend (`codesentinel-backend-nk87.onrender.com`) was provisioned on Render free tier in `oregon` (US-West), adding ~500–1000 ms cross-Pacific RTT per request from India and ~30–60 s cold starts after 15 min of inactivity (aggravated by `.github/workflows/keep-alive.yml` previously pinging the wrong hostname).
-- `render.yaml` is updated to `region: singapore` (closest Render region to India and Firebase RTDB `asia-southeast1`), and `keep-alive.yml` pings `codesentinel-backend-nk87.onrender.com/api/health` every 5 minutes.
-- For lowest latency from India (`asia-south1`) and zero cold starts, migrate the container to **Google Cloud Run (`asia-south1`, Mumbai)** with `min-instances=1` (or Fly.io `bom`/`sin`, Railway Singapore, or Render Starter in Singapore).
+- The currently deployed backend (`codesentinel-backend-nk87.onrender.com`) runs on Render free tier in `oregon` (US-West). Measured live `/api/health` on 2026-12-04: pre-optimization cold start **31,146.4 ms**; post-optimization cold/first **1,077.1 ms**, warm `p50` **374.3 ms**, `p95` **873.4 ms** (`Server-Timing: total;dur=0.37–0.69` ms; remaining ~370 ms is Oregon RTT).
+- `render.yaml` targets `region: singapore` (closest Render region to India and Firebase RTDB `asia-southeast1`), `fly.toml` targets `bom` (Mumbai), and `.github/workflows/deploy-cloud-run.yml` targets **Google Cloud Run (`asia-south1`, Mumbai)** with `--min-instances=1`, `--cpu-boost`, `--concurrency=8`, and Workload Identity Federation.
+- `keep-alive.yml` skips 5-minute wakeup pings and switches to a daily/manual `/api/health` smoke check once `MIN_INSTANCES_ENABLED=true`.
+- Live Vercel (`https://code-sentinel-seven.vercel.app`) verified on 2026-12-04: entry JS **18.67 kB** (**6.19 kB** gzip, Brotli served with `Cache-Control: public, max-age=31536000, immutable`), CORS `Access-Control-Expose-Headers: Server-Timing, X-Response-Time-Ms, X-Cache-Status`.
 
 ### Tool Substitutions
 

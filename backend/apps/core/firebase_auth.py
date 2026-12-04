@@ -58,12 +58,19 @@ def _get_firebase_app():
             json_raw = (getattr(settings, 'FIREBASE_ADMIN_SDK_JSON', '') or '').strip()
             if json_path and os.path.exists(json_path):
                 cred = credentials.Certificate(json_path)
+                cred_source = 'file:FIREBASE_ADMIN_SDK_JSON_PATH'
             elif json_raw:
                 cred = credentials.Certificate(_json.loads(json_raw))
+                cred_source = 'env:FIREBASE_ADMIN_SDK_JSON'
             else:
                 if json_path:
                     logger.warning(f"FIREBASE_ADMIN_SDK_JSON_PATH not found at {json_path}; falling back to ADC/projectId")
-                cred = credentials.ApplicationDefault() if not settings.FIREBASE_PROJECT_ID else None
+                if not settings.FIREBASE_PROJECT_ID:
+                    cred = credentials.ApplicationDefault()
+                    cred_source = 'application_default'
+                else:
+                    cred = None
+                    cred_source = 'project_id_only'
 
             options = {}
             if settings.FIREBASE_PROJECT_ID:
@@ -79,6 +86,7 @@ def _get_firebase_app():
                 else:
                     _firebase_app = firebase_admin.initialize_app(options=options)
 
+            logger.info(f"Firebase Admin SDK initialized (credential_source={cred_source})")
             return _firebase_app
         except Exception as e:
             logger.warning(f"Firebase Admin SDK not initialized: {e}")

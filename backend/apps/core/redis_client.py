@@ -29,15 +29,24 @@ def get_redis():
             return _redis_client
         try:
             import redis
-            _redis_pool = redis.ConnectionPool.from_url(
-                settings.REDIS_URL,
-                decode_responses=True,
-                max_connections=20,
-                socket_connect_timeout=2,
-                socket_timeout=3,
-                retry_on_timeout=True,
-                health_check_interval=30,
-            )
+            pool_kwargs = {
+                'decode_responses': True,
+                'max_connections': 20,
+                'socket_connect_timeout': 2,
+                'socket_timeout': 3,
+                'retry_on_timeout': True,
+                'health_check_interval': 30,
+            }
+            redis_url = (settings.REDIS_URL or '').strip()
+            if redis_url.startswith('rediss://'):
+                try:
+                    import certifi
+                    pool_kwargs['ssl_ca_certs'] = certifi.where()
+                    pool_kwargs['ssl_cert_reqs'] = 'required'
+                except ImportError:
+                    pool_kwargs['ssl_cert_reqs'] = 'required'
+
+            _redis_pool = redis.ConnectionPool.from_url(redis_url, **pool_kwargs)
             client = redis.Redis(connection_pool=_redis_pool)
             client.ping()
             _redis_client = client
