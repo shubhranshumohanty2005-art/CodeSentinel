@@ -16,7 +16,13 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
-    && pip install --no-cache-dir -r requirements.txt
+    && pip install --no-cache-dir -r requirements.txt \
+    && rm -rf /opt/venv/lib/python3.12/site-packages/pip* \
+              /opt/venv/lib/python3.12/site-packages/setuptools* \
+              /opt/venv/lib/python3.12/site-packages/wheel* \
+              /opt/venv/lib/python3.12/site-packages/_distutils_hack \
+              /opt/venv/lib/python3.12/site-packages/distutils-precedence.pth \
+              /opt/venv/bin/pip*
 
 
 # ── Stage 2: Minimal non-root runtime ────────────────────────────────────────
@@ -30,9 +36,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Ensure root CA certificates are present for HTTPS & rediss:// TLS connections
+# and strip build-time pip/ensurepip from runtime base image
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+              /usr/local/lib/python3.12/site-packages/pip* \
+              /usr/local/lib/python3.12/ensurepip \
+              /usr/local/bin/pip*
 
 # Create unprivileged runtime user
 RUN groupadd --system appgroup \
