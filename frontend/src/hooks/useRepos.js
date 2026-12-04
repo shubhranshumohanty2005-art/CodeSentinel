@@ -68,6 +68,7 @@ export function useRepos() {
     loading: isLoading && repos.length === 0,
     isFetching,
     error: error?.message || (error ? 'Failed to load repos' : null),
+    errorDetails: error || null,
     fetchRepos: refetch,
     connect,
     disconnect,

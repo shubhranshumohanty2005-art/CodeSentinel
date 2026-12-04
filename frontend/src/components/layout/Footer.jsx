@@ -60,6 +60,13 @@ export default function Footer({ onOpenCookieSettings }) {
               Connect
             </h4>
             <ul className="space-y-1.5">
+              <li><Link to="/status" className="text-xs text-white/50 hover:text-white transition-colors">System Status</Link></li>
+              <li>
+                <a href="https://github.com/shubhranshumohanty2005-art/CodeSentinel/issues/new" target="_blank" rel="noopener noreferrer"
+                   className="text-xs text-white/50 hover:text-white transition-colors">
+                  Report Issue / Feedback
+                </a>
+              </li>
               <li>
                 <a href="https://github.com" target="_blank" rel="noopener noreferrer"
                    className="text-xs text-white/50 hover:text-white transition-colors">

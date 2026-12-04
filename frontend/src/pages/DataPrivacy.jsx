@@ -70,7 +70,7 @@ const NEVER_COLLECTED = [
 ];
 
 export default function DataPrivacy() {
-  const { user } = useAuth();
+  const { user, logout } = useAuth();
   const [loading, setLoading] = useState(null); // 'download' | 'delete' | 'disconnect'
   const [message, setMessage] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -105,9 +105,16 @@ export default function DataPrivacy() {
     try {
       await deleteMyAccount();
       clearReposCache();
-      setMessage({ type: 'success', text: 'Your account and data have been scheduled for deletion.' });
-      // Sign out after short delay
-      setTimeout(() => window.location.href = '/', 3000);
+      try {
+        window.localStorage?.removeItem('cs_oauth_scope');
+        window.localStorage?.removeItem('cs_ai_diff_consent');
+        window.localStorage?.removeItem('codesentinel_consent');
+      } catch {
+        // Ignore storage errors
+      }
+      await logout().catch(() => {});
+      setMessage({ type: 'success', text: 'Your account and all stored data (Firestore, RTDB, Redis, local cache) have been deleted.' });
+      setTimeout(() => { window.location.href = '/'; }, 2000);
     } catch (e) {
       setMessage({ type: 'error', text: e.message || 'Deletion failed.' });
     } finally {

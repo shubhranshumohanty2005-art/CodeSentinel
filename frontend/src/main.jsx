@@ -12,6 +12,9 @@ import '@fontsource/jetbrains-mono/500.css'
 import '@fontsource/jetbrains-mono/600.css'
 import App from './App'
 import './styles/index.css'
+import { initFrontendErrorTracking } from './utils/errorReporting'
+
+initFrontendErrorTracking()
 
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>

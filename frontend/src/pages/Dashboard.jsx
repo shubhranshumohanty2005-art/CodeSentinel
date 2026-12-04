@@ -4,6 +4,7 @@ import { motion } from 'framer-motion';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { RepoDropdownSkeleton } from '../components/shared/SkeletonLoader';
+import ErrorNotice from '../components/shared/ErrorNotice';
 import { useAuth } from '../hooks/useAuth';
 import { useRepos } from '../hooks/useRepos';
 import { runHealthAgent } from '../api/client';
@@ -18,12 +19,12 @@ const tools = [
 ];
 
 export default function Dashboard() {
-  const { user } = useAuth();
+  const { user, oauthScope, login } = useAuth();
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthProgress, setHealthProgress] = useState(null);
   const [healthReport, setHealthReport] = useState(null);
 
-  const { repos, loading: reposLoading, error: reposError } = useRepos();
+  const { repos, loading: reposLoading, error: reposError, errorDetails: reposErrorDetails, fetchRepos } = useRepos();
   // Show all repos, connected ones first
   const sortedRepos = [...repos].sort((a, b) => (b.connected ? 1 : 0) - (a.connected ? 1 : 0));
   const [selectedRepo, setSelectedRepo] = useState('');
@@ -55,14 +56,22 @@ export default function Dashboard() {
     if (reposLoading) {
       return <RepoDropdownSkeleton className="text-sm py-1.5 px-3 w-52" />;
     }
-    if (reposError) {
-      return <span className="text-xs text-red-400">Failed to load repos — is the backend running?</span>;
+    if (reposErrorDetails || reposError) {
+      return <ErrorNotice error={reposErrorDetails || reposError} onRetry={fetchRepos} compact />;
     }
     if (sortedRepos.length === 0) {
       return (
-        <Link to="/connect-repo" className="text-xs text-accent hover:underline">
-          No repos found — connect one →
-        </Link>
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <span className="text-white/50">No accessible repositories found.</span>
+          {oauthScope === 'public_repo' && (
+            <button type="button" onClick={() => login('repo')} className="text-accent hover:underline">
+              Include private repos
+            </button>
+          )}
+          <Link to="/connect-repo" className="text-accent hover:underline">
+            Connect repo &rarr;
+          </Link>
+        </div>
       );
     }
     return (

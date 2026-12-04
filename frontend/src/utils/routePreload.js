@@ -13,6 +13,7 @@ export const routeImporters = {
   '/cookies': () => import('../pages/Cookies'),
   '/refund': () => import('../pages/Refund'),
   '/data': () => import('../pages/DataPrivacy'),
+  '/status': () => import('../pages/Status'),
 };
 
 const preloaded = new Set();

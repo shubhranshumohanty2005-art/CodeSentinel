@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { getIdToken } from '../firebase';
+import { clearPersistedQueryCache } from '../queryClient';
 
 // Direct backend URL in production (no serverless proxy hop)
 const DEFAULT_PROD_API = 'https://codesentinel-backend-nk87.onrender.com/api';
@@ -32,26 +33,52 @@ apiClient.interceptors.request.use(async (config) => {
 apiClient.interceptors.response.use(
   (response) => response,
   (error) => {
-    const message = error.response?.data?.error ||
-                    error.response?.data?.message ||
-                    error.message ||
-                    'An unexpected error occurred';
+    const data = error.response?.data || {};
+    const status = error.response?.status;
+    const retryAfterHeader = error.response?.headers?.['retry-after'];
+    const retryAfter = data.retry_after || (retryAfterHeader ? parseInt(retryAfterHeader, 10) : undefined);
+    const message =
+      (typeof data.error === 'string' && data.error) ||
+      data.message ||
+      error.message ||
+      'An unexpected error occurred';
+
+    if (data.code === 'GITHUB_TOKEN_EXPIRED' || data.code === 'GITHUB_TOKEN_MISSING') {
+      clearPersistedQueryCache();
+    }
+
     console.error('API Error:', message);
-    return Promise.reject({ message, status: error.response?.status });
+    return Promise.reject({
+      message,
+      status,
+      code: data.code,
+      reconnect: Boolean(data.reconnect),
+      approvalUrl: data.approval_url,
+      retryAfter,
+    });
   }
 );
 
 // ── Auth ──────────────────────────────────────────────
-export function createSession(firebaseToken, githubToken, githubLogin) {
+export function createSession(firebaseToken, githubToken, githubLogin, oauthScope) {
   return apiClient.post('/auth/session/', {
     firebase_token: firebaseToken,
     github_token: githubToken,
     github_login: githubLogin,
+    oauth_scope: oauthScope,
   });
 }
 
 export function getCurrentUser() {
   return apiClient.get('/auth/me/');
+}
+
+export function getServiceStatus() {
+  return apiClient.get('/status/');
+}
+
+export function getDeepHealth() {
+  return apiClient.get('/health/?deep=true');
 }
 
 // ── GitHub ────────────────────────────────────────────
@@ -83,7 +110,15 @@ async function streamPost(path, body, { onProgress } = {}) {
 
   if (!response.ok) {
     const errJson = await response.json().catch(() => ({}));
-    throw { message: errJson.error || errJson.message || `Request failed (${response.status})`, status: response.status };
+    const retryAfter = errJson.retry_after || parseInt(response.headers.get('retry-after') || '0', 10) || undefined;
+    throw {
+      message: (typeof errJson.error === 'string' && errJson.error) || errJson.message || `Request failed (${response.status})`,
+      status: response.status,
+      code: errJson.code,
+      reconnect: Boolean(errJson.reconnect),
+      approvalUrl: errJson.approval_url,
+      retryAfter,
+    };
   }
 
   const contentType = response.headers.get('content-type') || '';
@@ -120,7 +155,14 @@ async function streamPost(path, body, { onProgress } = {}) {
       } else if (eventType === 'result') {
         finalResult = payload;
       } else if (eventType === 'error') {
-        throw { message: payload.error || 'Streaming job failed' };
+        throw {
+          message: payload.error || 'Streaming job failed',
+          status: payload.status_code,
+          code: payload.code,
+          reconnect: Boolean(payload.reconnect),
+          approvalUrl: payload.approval_url,
+          retryAfter: payload.retry_after,
+        };
       }
     }
   }

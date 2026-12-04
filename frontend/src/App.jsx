@@ -25,6 +25,7 @@ const Terms = lazy(routeImporters['/terms']);
 const Cookies = lazy(routeImporters['/cookies']);
 const Refund = lazy(routeImporters['/refund']);
 const DataPrivacy = lazy(routeImporters['/data']);
+const Status = lazy(routeImporters['/status']);
 
 // Lazy-load heavy WebGL background only after first paint on capable devices
 const BlackHoleBackground = lazy(() => import('./components/shared/BlackHoleBackground'));
@@ -142,12 +143,13 @@ function AppRoutes() {
               <Route path="/test-scaffold" element={<ProtectedRoute><TestScaffolding /></ProtectedRoute>} />
               <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
 
-              {/* Legal Pages */}
+              {/* Legal & Status Pages */}
               <Route path="/privacy" element={<Privacy />} />
               <Route path="/terms" element={<Terms />} />
               <Route path="/cookies" element={<Cookies />} />
               <Route path="/refund" element={<Refund />} />
               <Route path="/data" element={<ProtectedRoute><DataPrivacy /></ProtectedRoute>} />
+              <Route path="/status" element={<Status />} />
 
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>

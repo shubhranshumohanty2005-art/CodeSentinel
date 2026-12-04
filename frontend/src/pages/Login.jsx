@@ -2,16 +2,17 @@ import { useState } from 'react';
 import { Navigate, useNavigate, Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { useAuth } from '../hooks/useAuth';
+import { OAUTH_SCOPE_MODES } from '../firebase';
 import Loader from '../components/shared/Loader';
 
 export default function Login() {
-  const { login, user, loading: authLoading } = useAuth();
+  const { login, user, loading: authLoading, oauthScope } = useAuth();
   const navigate = useNavigate();
+  const [selectedScope, setSelectedScope] = useState(oauthScope || 'public_repo');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [consentAgreed, setConsentAgreed] = useState(false);
 
-  // While Firebase is resolving the auth state, show a loader
   if (authLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center">
@@ -20,7 +21,6 @@ export default function Login() {
     );
   }
 
-  // If already logged in, redirect declaratively
   if (user) {
     return <Navigate to="/dashboard" replace />;
   }
@@ -29,7 +29,7 @@ export default function Login() {
     setLoading(true);
     setError(null);
     try {
-      await login();
+      await login(selectedScope);
       navigate('/dashboard', { replace: true });
     } catch (e) {
       setError(e.message || 'Sign-in failed. Please try again.');
@@ -39,22 +39,56 @@ export default function Login() {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center px-4">
+    <div className="min-h-screen flex items-center justify-center px-4 py-10">
       <motion.div
         initial={{ opacity: 0, scale: 0.95 }}
         animate={{ opacity: 1, scale: 1 }}
         transition={{ duration: 0.5 }}
-        className="glass-card p-8 sm:p-12 max-w-md w-full text-center"
+        className="glass-card p-8 sm:p-10 max-w-lg w-full text-center"
       >
-        <div className="text-5xl mb-6">🛡️</div>
-        <h1 className="text-3xl font-bold text-white mb-2">Welcome back</h1>
-        <p className="text-white/50 mb-8">Sign in to CodeSentinel with your GitHub account</p>
+        <div className="text-5xl mb-4">🛡️</div>
+        <h1 className="text-3xl font-bold text-white mb-2">Welcome to CodeSentinel</h1>
+        <p className="text-white/50 mb-6 text-sm">
+          Sign in with any GitHub account to start analyzing pull requests and repositories
+        </p>
 
         {error && (
-          <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-4 mb-6 text-red-400 text-sm">
+          <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-4 mb-5 text-red-400 text-sm">
             {error}
           </div>
         )}
+
+        {/* OAuth scope choice */}
+        <div className="text-left mb-5 space-y-2">
+          <p className="text-xs font-semibold uppercase tracking-wider text-white/40">
+            Choose GitHub access level
+          </p>
+          {Object.values(OAUTH_SCOPE_MODES).map((mode) => (
+            <label
+              key={mode.id}
+              className={`block p-3 rounded-xl border cursor-pointer transition-colors ${
+                selectedScope === mode.id
+                  ? 'border-accent/60 bg-accent/10'
+                  : 'border-white/10 bg-white/5 hover:border-white/20'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                <input
+                  type="radio"
+                  name="oauth-scope"
+                  value={mode.id}
+                  checked={selectedScope === mode.id}
+                  onChange={() => setSelectedScope(mode.id)}
+                  className="mt-1 accent-accent"
+                />
+                <div>
+                  <div className="text-sm font-medium text-white">{mode.label}</div>
+                  <div className="text-xs text-white/50 mt-0.5">{mode.description}</div>
+                </div>
+              </div>
+            </label>
+          ))}
+        </div>
 
         <label className="flex items-start gap-3 mb-6 text-left cursor-pointer group">
           <input
@@ -63,16 +97,17 @@ export default function Login() {
             onChange={(e) => setConsentAgreed(e.target.checked)}
             className="mt-1 w-4 h-4 rounded accent-accent bg-white/5 border-white/20"
           />
-          <span className="text-sm text-white/60 group-hover:text-white/80 transition-colors">
+          <span className="text-xs text-white/60 group-hover:text-white/80 transition-colors leading-relaxed">
             I agree to the <Link to="/terms" className="text-accent hover:underline">Terms &amp; Conditions</Link> and{' '}
-            <Link to="/privacy" className="text-accent hover:underline">Privacy Policy</Link>.
+            <Link to="/privacy" className="text-accent hover:underline">Privacy Policy</Link>, including encrypted
+            OAuth token storage and sending requested code diffs to NVIDIA NIM, Google Gemini, or Groq for analysis.
           </span>
         </label>
 
         <button
           onClick={handleLogin}
           disabled={loading || !consentAgreed}
-          className="btn-accent w-full text-lg py-4 flex items-center justify-center gap-3 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="btn-accent w-full text-lg py-3.5 flex items-center justify-center gap-3 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {loading ? (
             <div className="w-5 h-5 border-2 border-navy-900/30 border-t-navy-900 rounded-full animate-spin" />
@@ -84,9 +119,18 @@ export default function Login() {
           {loading ? 'Signing in...' : 'Sign in with GitHub'}
         </button>
 
-        <p className="mt-6 text-xs text-white/30">
-          By signing in, you grant CodeSentinel read access to your repositories.
-        </p>
+        <div className="mt-5 flex items-center justify-center gap-4 text-xs text-white/40">
+          <Link to="/status" className="hover:text-white transition-colors">System Status</Link>
+          <span>•</span>
+          <a
+            href="https://github.com/shubhranshumohanty2005-art/CodeSentinel/issues/new"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-white transition-colors"
+          >
+            Report an Issue
+          </a>
+        </div>
       </motion.div>
     </div>
   );

@@ -18,7 +18,7 @@ export const privacyContent = {
 
 **Account information** — Your name, email address, profile picture, and unique user ID via Firebase Authentication and GitHub OAuth.
 
-**GitHub profile & repository metadata** — Your GitHub username, repository names, descriptions, branch names, and collaborator lists (read-only access via the \`repo\` and \`read:user\` OAuth scopes).
+**GitHub profile & repository metadata** — Your GitHub username, repository names, descriptions, and branch names (accessed via minimal \`read:user\` + \`public_repo\` OAuth scopes by default, or \`repo\` only if you explicitly choose private repository access).
 
 **Code content sent for analysis** — Pull request diffs, code snippets, file contents, commit messages, and issue descriptions that you submit to our five tools (PR Review, Docs & Changelog Generator, Bug Triage, Test Generator, and Repo Health Agent).
 
@@ -40,12 +40,13 @@ export const privacyContent = {
       id: 'github-oauth',
       title: '4. GitHub OAuth',
       body: `**Scopes requested:**
-- \`repo\` — Read access to your repositories, pull requests, issues, and commit history so that CodeSentinel can analyse PRs, generate docs, triage bugs, and scaffold tests.
 - \`read:user\` — Read your GitHub profile information (username, avatar) for display in the app.
+- \`public_repo\` *(Recommended minimum default)* — Read public repositories, analyze public PRs, and post review comments.
+- \`repo\` *(Optional, opt-in)* — Granted only if you select full repository access so CodeSentinel can analyze private repositories, comment on private PRs, or commit generated docs/tests.
 
 **Token storage:** Your GitHub access token is encrypted using Fernet symmetric encryption (AES-128-CBC) and stored in Google Cloud Firestore. The encryption key is held in a server-side environment variable and is never exposed to the frontend.
 
-**Revoking access:** You can revoke CodeSentinel's access to your GitHub account at any time by visiting [GitHub → Settings → Applications](${C.githubOAuthSettingsUrl}) and removing CodeSentinel. You can also disconnect your GitHub account from within CodeSentinel on the Data & Privacy page.`,
+**Revoking & deleting access:** You can revoke CodeSentinel's access at any time via [GitHub → Settings → Applications](${C.githubOAuthSettingsUrl}) or disconnect/delete all data (Firestore, Realtime Database, Redis caches, and browser storage) on the Data & Privacy page.`,
     },
     {
       id: 'third-parties',

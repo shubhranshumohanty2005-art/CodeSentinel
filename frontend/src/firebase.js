@@ -16,13 +16,31 @@ const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const rtdb = getDatabase(app);
 
-const githubProvider = new GithubAuthProvider();
-githubProvider.addScope('repo');
-githubProvider.addScope('read:user');
+export const OAUTH_SCOPE_MODES = {
+  public_repo: {
+    id: 'public_repo',
+    label: 'Public repos only (Recommended minimum)',
+    scopes: ['read:user', 'public_repo'],
+    description: 'Read public repos, analyze public PRs, and post review comments. Private repos remain inaccessible.',
+  },
+  repo: {
+    id: 'repo',
+    label: 'Full repository access (Public & Private)',
+    scopes: ['read:user', 'repo'],
+    description: 'Required to analyze private repositories, comment on private PRs, or commit generated docs/tests.',
+  },
+};
 
-export async function signInWithGithub() {
+export async function signInWithGithub(scopeMode = 'public_repo') {
+  const mode = OAUTH_SCOPE_MODES[scopeMode] ? scopeMode : 'public_repo';
+  const provider = new GithubAuthProvider();
+  for (const scope of OAUTH_SCOPE_MODES[mode].scopes) {
+    provider.addScope(scope);
+  }
+  provider.setCustomParameters({ allow_signup: 'true' });
+
   try {
-    const result = await signInWithPopup(auth, githubProvider);
+    const result = await signInWithPopup(auth, provider);
     const credential = GithubAuthProvider.credentialFromResult(result);
     const githubToken = credential?.accessToken;
     const user = result.user;
@@ -30,6 +48,7 @@ export async function signInWithGithub() {
     return {
       user,
       githubToken,
+      oauthScope: mode,
       firebaseToken: await user.getIdToken(),
     };
   } catch (error) {
@@ -46,15 +65,17 @@ export function getIdToken() {
   return auth.currentUser?.getIdToken();
 }
 
-// Realtime Database helpers
-export function subscribeToJobStatus(repoId, jobId, callback) {
-  const jobRef = ref(rtdb, `job_status/${repoId}/${jobId}`);
+// Realtime Database helpers (uid-scoped job_status)
+export function subscribeToJobStatus(uid, repoId, jobId, callback) {
+  if (!uid || !repoId || !jobId) return () => {};
+  const jobRef = ref(rtdb, `job_status/${uid}/${repoId}/${jobId}`);
   return onValue(jobRef, (snapshot) => {
     callback(snapshot.val());
   });
 }
 
 export function setupPresence(repoId, uid) {
+  if (!repoId || !uid) return () => {};
   const presenceRef = ref(rtdb, `presence/${repoId}/${uid}`);
   set(presenceRef, {
     online: true,

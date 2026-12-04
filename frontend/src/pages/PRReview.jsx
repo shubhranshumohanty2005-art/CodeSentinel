@@ -7,12 +7,13 @@ import RiskScoreGauge from '../components/shared/RiskScoreGauge';
 import EmptyState from '../components/shared/EmptyState';
 import SkeletonLoader from '../components/shared/SkeletonLoader';
 import RepoSelect from '../components/shared/RepoSelect';
+import ErrorNotice from '../components/shared/ErrorNotice';
 import { analyzePR, postPRToGithub } from '../api/client';
 import { useJobStatus } from '../hooks/useJobStatus';
 import { useRepos } from '../hooks/useRepos';
 
 export default function PRReview() {
-  const { repos, loading: reposLoading, error: reposError } = useRepos();
+  const { repos, loading: reposLoading, error: reposError, errorDetails: reposErrorDetails, fetchRepos } = useRepos();
   const [repo, setRepo] = useState('');
   const [prNumber, setPrNumber] = useState('');
   const [loading, setLoading] = useState(false);
@@ -21,13 +22,20 @@ export default function PRReview() {
   const [jobId, setJobId] = useState(null);
   const [streamStatus, setStreamStatus] = useState(null);
   const [posting, setPosting] = useState(false);
+  const [aiConsent, setAiConsent] = useState(() => {
+    try {
+      return window.localStorage?.getItem('cs_ai_diff_consent') === 'true';
+    } catch {
+      return false;
+    }
+  });
 
   const repoId = repo.replace('/', '_');
   const rtdbStatus = useJobStatus(repoId, jobId);
   const jobStatus = streamStatus || rtdbStatus;
 
   const handleAnalyze = async () => {
-    if (!repo || !prNumber) return;
+    if (!repo || !prNumber || !aiConsent) return;
     setLoading(true);
     setError(null);
     setReport(null);
@@ -41,7 +49,7 @@ export default function PRReview() {
       setJobId(res.data.job_id);
       setStreamStatus(null);
     } catch (e) {
-      setError(e.message || 'PR analysis failed');
+      setError(e);
       setStreamStatus(null);
     } finally {
       setLoading(false);
@@ -71,6 +79,8 @@ export default function PRReview() {
               repos={repos}
               loading={reposLoading}
               error={reposError}
+              errorDetails={reposErrorDetails}
+              onRetry={fetchRepos}
               value={repo}
               onChange={setRepo}
               perfMarkName="pr-review-repos-dropdown-render"
@@ -87,9 +97,29 @@ export default function PRReview() {
             />
           </div>
         </div>
+        <label className="flex items-start gap-2.5 mt-4 text-xs text-white/60 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={aiConsent}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              setAiConsent(checked);
+              try {
+                window.localStorage?.setItem('cs_ai_diff_consent', checked ? 'true' : 'false');
+              } catch {
+                // ignore storage errors
+              }
+            }}
+            className="mt-0.5 accent-accent"
+          />
+          <span>
+            I consent to sending this pull request&apos;s diffs and metadata to third-party AI providers
+            (NVIDIA NIM, Google Gemini, or Groq) for analysis (not used for model training).
+          </span>
+        </label>
         <button
           onClick={handleAnalyze}
-          disabled={loading || !repo || !prNumber}
+          disabled={loading || !repo || !prNumber || !aiConsent}
           className="btn-accent mt-4 disabled:opacity-50"
         >
           {loading ? 'Analyzing...' : 'Analyze PR'}
@@ -109,9 +139,9 @@ export default function PRReview() {
 
       {/* Error */}
       {error && (
-        <GlassCard className="mb-6 border-red-500/30">
-          <p className="text-red-400">{error}</p>
-        </GlassCard>
+        <div className="mb-6">
+          <ErrorNotice error={error} onRetry={handleAnalyze} />
+        </div>
       )}
 
       {/* Results */}
