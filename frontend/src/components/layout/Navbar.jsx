@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '../../hooks/useAuth';
+import { preloadRoute } from '../../utils/routePreload';
 
 const navLinks = [
   { to: '/dashboard', label: 'Dashboard', icon: '📊' },
@@ -38,6 +39,8 @@ export default function Navbar() {
                 <Link
                   key={link.to}
                   to={link.to}
+                  onMouseEnter={() => preloadRoute(link.to)}
+                  onFocus={() => preloadRoute(link.to)}
                   className={`px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
                     location.pathname === link.to
                       ? 'bg-accent/10 text-accent'
@@ -57,6 +60,10 @@ export default function Navbar() {
                   <img
                     src={user.photoURL || `https://ui-avatars.com/api/?name=${user.displayName || 'U'}&background=0B0E1A&color=00D4FF`}
                     alt="avatar"
+                    width={32}
+                    height={32}
+                    loading="lazy"
+                    decoding="async"
                     className="w-8 h-8 rounded-full border border-white/20"
                   />
                   <span className="text-sm text-white/60">{user.displayName || user.email}</span>
@@ -93,6 +100,8 @@ export default function Navbar() {
                 <Link
                   key={link.to}
                   to={link.to}
+                  onMouseEnter={() => preloadRoute(link.to)}
+                  onFocus={() => preloadRoute(link.to)}
                   onClick={() => setMobileOpen(false)}
                   className={`px-4 py-3 rounded-xl text-sm font-medium transition-colors ${
                     location.pathname === link.to

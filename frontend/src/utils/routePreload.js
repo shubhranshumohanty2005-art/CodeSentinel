@@ -1,0 +1,29 @@
+export const routeImporters = {
+  '/': () => import('../pages/Landing'),
+  '/login': () => import('../pages/Login'),
+  '/dashboard': () => import('../pages/Dashboard'),
+  '/connect-repo': () => import('../pages/ConnectRepo'),
+  '/pr-review': () => import('../pages/PRReview'),
+  '/docs': () => import('../pages/DocsGenerator'),
+  '/bug-triage': () => import('../pages/BugTriage'),
+  '/test-scaffold': () => import('../pages/TestScaffolding'),
+  '/settings': () => import('../pages/Settings'),
+  '/privacy': () => import('../pages/Privacy'),
+  '/terms': () => import('../pages/Terms'),
+  '/cookies': () => import('../pages/Cookies'),
+  '/refund': () => import('../pages/Refund'),
+  '/data': () => import('../pages/DataPrivacy'),
+};
+
+const preloaded = new Set();
+
+export function preloadRoute(path) {
+  if (!path || preloaded.has(path)) return;
+  const loader = routeImporters[path];
+  if (typeof loader === 'function') {
+    preloaded.add(path);
+    loader().catch(() => {
+      preloaded.delete(path);
+    });
+  }
+}

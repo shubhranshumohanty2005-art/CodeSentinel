@@ -1,24 +1,87 @@
+import { Suspense, lazy, useEffect, useState } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './hooks/useAuth';
-import { ConsentProvider, useConsent } from './hooks/useConsent';
+import { ConsentProvider } from './hooks/useConsent';
 import Navbar from './components/layout/Navbar';
 import CookieBanner from './components/shared/CookieBanner';
-import BlackHoleBackground from './components/shared/BlackHoleBackground';
-import Landing from './pages/Landing';
-import Login from './pages/Login';
-import Dashboard from './pages/Dashboard';
-import ConnectRepo from './pages/ConnectRepo';
-import PRReview from './pages/PRReview';
-import DocsGenerator from './pages/DocsGenerator';
-import BugTriage from './pages/BugTriage';
-import TestScaffolding from './pages/TestScaffolding';
-import Settings from './pages/Settings';
-import Privacy from './pages/Privacy';
-import Terms from './pages/Terms';
-import Cookies from './pages/Cookies';
-import Refund from './pages/Refund';
-import DataPrivacy from './pages/DataPrivacy';
 import Loader from './components/shared/Loader';
+import SkeletonLoader from './components/shared/SkeletonLoader';
+import { routeImporters } from './utils/routePreload';
+
+// Code-split every route so initial bundle stays small
+const Landing = lazy(routeImporters['/']);
+const Login = lazy(routeImporters['/login']);
+const Dashboard = lazy(routeImporters['/dashboard']);
+const ConnectRepo = lazy(routeImporters['/connect-repo']);
+const PRReview = lazy(routeImporters['/pr-review']);
+const DocsGenerator = lazy(routeImporters['/docs']);
+const BugTriage = lazy(routeImporters['/bug-triage']);
+const TestScaffolding = lazy(routeImporters['/test-scaffold']);
+const Settings = lazy(routeImporters['/settings']);
+const Privacy = lazy(routeImporters['/privacy']);
+const Terms = lazy(routeImporters['/terms']);
+const Cookies = lazy(routeImporters['/cookies']);
+const Refund = lazy(routeImporters['/refund']);
+const DataPrivacy = lazy(routeImporters['/data']);
+
+// Lazy-load heavy WebGL background only after first paint on capable devices
+const BlackHoleBackground = lazy(() => import('./components/shared/BlackHoleBackground'));
+
+function shouldSkipHeavyBackground() {
+  if (typeof window === 'undefined') return true;
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return true;
+  if (window.innerWidth < 768 || window.matchMedia?.('(pointer: coarse)').matches) return true;
+  if (navigator.connection?.saveData) return true;
+  const cores = navigator.hardwareConcurrency || 8;
+  const mem = navigator.deviceMemory || 8;
+  return cores <= 4 || mem <= 4;
+}
+
+function DeferredBackground() {
+  const [mountWebGL, setMountWebGL] = useState(false);
+
+  useEffect(() => {
+    if (shouldSkipHeavyBackground()) return undefined;
+
+    let cancelled = false;
+    const activate = () => {
+      if (!cancelled) setMountWebGL(true);
+    };
+
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(activate, { timeout: 1200 });
+      return () => {
+        cancelled = true;
+        window.cancelIdleCallback?.(id);
+      };
+    }
+
+    const timer = window.setTimeout(activate, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  return (
+    <>
+      {/* Instant CSS gradient fallback while WebGL loads or on low-power/mobile */}
+      <div
+        aria-hidden="true"
+        className="fixed inset-0 z-0 pointer-events-none"
+        style={{
+          background:
+            'radial-gradient(circle at 50% 35%, rgba(0, 212, 255, 0.10) 0%, rgba(26, 36, 102, 0.25) 38%, #0B0E1A 78%)',
+        }}
+      />
+      {mountWebGL && (
+        <Suspense fallback={null}>
+          <BlackHoleBackground />
+        </Suspense>
+      )}
+    </>
+  );
+}
 
 function ProtectedRoute({ children }) {
   const { user, loading } = useAuth();
@@ -38,43 +101,50 @@ function ProtectedRoute({ children }) {
   return children;
 }
 
-
+function RouteFallback() {
+  return (
+    <div className="pt-24 pb-12 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto">
+      <SkeletonLoader />
+    </div>
+  );
+}
 
 function AppRoutes() {
   const location = useLocation();
-  const { openPreferences } = useConsent();
 
-  // Show black hole background on all pages except Landing and Login
+  // Show background on all pages except Landing and Login
   const showBackground = location.pathname !== '/' && location.pathname !== '/login';
   // Hide default navbar on Landing page (Kage has its own nav)
   const showNavbar = location.pathname !== '/';
 
   return (
     <>
-      {showBackground && <BlackHoleBackground />}
+      {showBackground && <DeferredBackground />}
       {showNavbar && <Navbar />}
       <div className="relative z-10 flex flex-col min-h-screen">
         <div className="flex-grow">
-          <Routes>
-            <Route path="/" element={<Landing />} />
-            <Route path="/login" element={<Login />} />
-            <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
-            <Route path="/connect-repo" element={<ProtectedRoute><ConnectRepo /></ProtectedRoute>} />
-            <Route path="/pr-review" element={<ProtectedRoute><PRReview /></ProtectedRoute>} />
-            <Route path="/docs" element={<ProtectedRoute><DocsGenerator /></ProtectedRoute>} />
-            <Route path="/bug-triage" element={<ProtectedRoute><BugTriage /></ProtectedRoute>} />
-            <Route path="/test-scaffold" element={<ProtectedRoute><TestScaffolding /></ProtectedRoute>} />
-            <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
-            
-            {/* Legal Pages */}
-            <Route path="/privacy" element={<Privacy />} />
-            <Route path="/terms" element={<Terms />} />
-            <Route path="/cookies" element={<Cookies />} />
-            <Route path="/refund" element={<Refund />} />
-            <Route path="/data" element={<ProtectedRoute><DataPrivacy /></ProtectedRoute>} />
-            
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+          <Suspense fallback={<RouteFallback />}>
+            <Routes>
+              <Route path="/" element={<Landing />} />
+              <Route path="/login" element={<Login />} />
+              <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
+              <Route path="/connect-repo" element={<ProtectedRoute><ConnectRepo /></ProtectedRoute>} />
+              <Route path="/pr-review" element={<ProtectedRoute><PRReview /></ProtectedRoute>} />
+              <Route path="/docs" element={<ProtectedRoute><DocsGenerator /></ProtectedRoute>} />
+              <Route path="/bug-triage" element={<ProtectedRoute><BugTriage /></ProtectedRoute>} />
+              <Route path="/test-scaffold" element={<ProtectedRoute><TestScaffolding /></ProtectedRoute>} />
+              <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
+
+              {/* Legal Pages */}
+              <Route path="/privacy" element={<Privacy />} />
+              <Route path="/terms" element={<Terms />} />
+              <Route path="/cookies" element={<Cookies />} />
+              <Route path="/refund" element={<Refund />} />
+              <Route path="/data" element={<ProtectedRoute><DataPrivacy /></ProtectedRoute>} />
+
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
         </div>
       </div>
       <CookieBanner />

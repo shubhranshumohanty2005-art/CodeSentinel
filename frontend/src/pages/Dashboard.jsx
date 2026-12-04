@@ -8,6 +8,7 @@ import { useAuth } from '../hooks/useAuth';
 import { useRepos } from '../hooks/useRepos';
 import { runHealthAgent } from '../api/client';
 import { markOnce } from '../utils/perf';
+import { preloadRoute } from '../utils/routePreload';
 
 const tools = [
   { to: '/pr-review', icon: '🔍', title: 'PR Reviewer', description: 'Analyze pull requests for bugs, style, and security issues', color: '#00D4FF' },
@@ -101,7 +102,11 @@ export default function Dashboard() {
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: i * 0.1 }}
           >
-            <Link to={tool.to}>
+            <Link
+              to={tool.to}
+              onMouseEnter={() => preloadRoute(tool.to)}
+              onFocus={() => preloadRoute(tool.to)}
+            >
               <GlassCard hover className="flex items-start gap-4">
                 <div
                   className="w-14 h-14 rounded-xl flex items-center justify-center text-2xl flex-shrink-0"
@@ -166,10 +171,20 @@ export default function Dashboard() {
 
       {/* Quick links */}
       <div className="flex gap-4">
-        <Link to="/connect-repo" className="btn-ghost text-sm">
+        <Link
+          to="/connect-repo"
+          onMouseEnter={() => preloadRoute('/connect-repo')}
+          onFocus={() => preloadRoute('/connect-repo')}
+          className="btn-ghost text-sm"
+        >
           📁 Manage Repositories
         </Link>
-        <Link to="/settings" className="btn-ghost text-sm">
+        <Link
+          to="/settings"
+          onMouseEnter={() => preloadRoute('/settings')}
+          onFocus={() => preloadRoute('/settings')}
+          className="btn-ghost text-sm"
+        >
           ⚙️ Settings
         </Link>
       </div>

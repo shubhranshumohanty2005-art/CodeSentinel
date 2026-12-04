@@ -19,6 +19,10 @@ export default function Settings() {
           <img
             src={user?.photoURL || `https://ui-avatars.com/api/?name=${user?.displayName || 'U'}&background=0B0E1A&color=00D4FF`}
             alt="avatar"
+            width={64}
+            height={64}
+            loading="lazy"
+            decoding="async"
             className="w-16 h-16 rounded-full border-2 border-white/10"
           />
           <div>
