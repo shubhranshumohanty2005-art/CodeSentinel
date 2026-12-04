@@ -684,3 +684,146 @@ class SyntheticMultiUserEndToEndIsolationTests(TestCase):
                 many_res = client.get('/api/repos', HTTP_AUTHORIZATION='Bearer tok-new-m')
             self.assertEqual(many_res.status_code, 200)
             self.assertGreaterEqual(len(many_res.json()['repos']), 100)
+
+    def test_real_deletion_helper_erases_all_firestore_rtdb_and_redis_traces(self):
+        from apps.core import redis_client
+        from apps.github_integration import services as gh_services
+
+        fs_store = {
+            'users': {
+                'del-user': {
+                    'data': {'uid': 'del-user', 'githubLogin': 'deluser'},
+                    'collections': {
+                        'repos': {'octo_app': {'data': {'fullName': 'octo/app'}, 'collections': {}}},
+                        'pr_reviews': {'pr_1': {'data': {'summary': 'secret diff'}, 'collections': {}}},
+                        'consent_records': {'c_1': {'data': {'policyVersion': '2026-12-04'}, 'collections': {}}},
+                    },
+                },
+                'keep-user': {
+                    'data': {'uid': 'keep-user', 'githubLogin': 'keepuser'},
+                    'collections': {
+                        'repos': {'keep_repo': {'data': {'fullName': 'keep/repo'}, 'collections': {}}},
+                    },
+                },
+            },
+        }
+        rtdb_store = {
+            'job_status': {
+                'del-user': {'octo_app': {'j1': {'status': 'done'}}},
+                'keep-user': {'keep_repo': {'j2': {'status': 'done'}}},
+            },
+            'presence': {
+                'octo_app': {'del-user': {'active': True}, 'keep-user': {'active': True}},
+            },
+        }
+        redis_store = {
+            'gh_enc_tok:del-user': '{"enc":"secret-a"}',
+            'repos_swr:del-user': '{"repos":[]}',
+            'gh_enc_tok:keep-user': '{"enc":"secret-b"}',
+            'repos_swr:keep-user': '{"repos":[]}',
+        }
+
+        class FakeDocRef:
+            def __init__(self, tree, key):
+                self._tree = tree
+                self._key = key
+
+            def collections(self):
+                node = self._tree.get(self._key)
+                if not node:
+                    return []
+                return [FakeCollRef(node['collections'], cname) for cname in list(node['collections'].keys())]
+
+            def delete(self):
+                self._tree.pop(self._key, None)
+
+        class FakeDocSnap:
+            def __init__(self, tree, key):
+                self.reference = FakeDocRef(tree, key)
+
+        class FakeCollRef:
+            def __init__(self, parent, name):
+                self._tree = parent.setdefault(name, {})
+
+            def document(self, key):
+                return FakeDocRef(self._tree, key)
+
+            def stream(self):
+                return [FakeDocSnap(self._tree, k) for k in list(self._tree.keys())]
+
+        class FakeBatch:
+            def __init__(self):
+                self._ops = []
+
+            def delete(self, ref):
+                self._ops.append(ref)
+
+            def commit(self):
+                for ref in self._ops:
+                    ref.delete()
+                self._ops.clear()
+
+        class FakeFS:
+            def collection(self, name):
+                return FakeCollRef(fs_store, name)
+
+            def batch(self):
+                return FakeBatch()
+
+        class FakeRTDBRef:
+            def __init__(self, parts=()):
+                self._parts = list(parts)
+
+            def child(self, rel):
+                return FakeRTDBRef(self._parts + [p for p in rel.split('/') if p])
+
+            def get(self):
+                cur = rtdb_store
+                for part in self._parts:
+                    if not isinstance(cur, dict) or part not in cur:
+                        return None
+                    cur = cur[part]
+                return cur
+
+            def delete(self):
+                if not self._parts:
+                    return
+                cur = rtdb_store
+                for part in self._parts[:-1]:
+                    if not isinstance(cur, dict) or part not in cur:
+                        return
+                    cur = cur[part]
+                if isinstance(cur, dict):
+                    cur.pop(self._parts[-1], None)
+
+        fake_redis = MagicMock()
+        fake_redis.delete.side_effect = lambda *keys: sum(1 for k in keys if redis_store.pop(k, None) is not None)
+
+        with db._gh_token_cache_lock:
+            db._gh_token_cache['del-user'] = (time.time() + 60, 'gho_secret')
+        with gh_services._local_lock:
+            gh_services._local_repo_cache['del-user'] = (time.time() + 60, {'repos': []})
+
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'del-user'}), \
+             patch('apps.core.firebase_auth._get_firebase_app', return_value=None), \
+             patch.object(db, '_get_firestore_client', return_value=FakeFS()), \
+             patch.object(db, '_get_rtdb_ref', return_value=FakeRTDBRef()), \
+             patch.object(redis_client, '_redis_client', fake_redis), \
+             patch.object(redis_client, '_redis_down_until', 0.0):
+            resp = Client().delete('/api/auth/data/delete/', HTTP_AUTHORIZATION='Bearer tok-del')
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertNotIn('del-user', fs_store['users'])
+        self.assertNotIn('del-user', rtdb_store['job_status'])
+        self.assertNotIn('del-user', rtdb_store['presence']['octo_app'])
+        self.assertNotIn('gh_enc_tok:del-user', redis_store)
+        self.assertNotIn('repos_swr:del-user', redis_store)
+        self.assertNotIn('del-user', db._gh_token_cache)
+        self.assertNotIn('del-user', gh_services._local_repo_cache)
+        # Keep-user's Firestore, RTDB, and Redis data remain untouched
+        self.assertIn('keep-user', fs_store['users'])
+        self.assertIn('keep-user', rtdb_store['job_status'])
+        self.assertIn('keep-user', rtdb_store['presence']['octo_app'])
+        self.assertIn('gh_enc_tok:keep-user', redis_store)
+        self.assertIn('repos_swr:keep-user', redis_store)

@@ -1,0 +1,20 @@
+{
+  "firestore": {
+    "rules": "infra/firestore.rules",
+    "indexes": "infra/firestore.indexes.json"
+  },
+  "database": {
+    "rules": "infra/database.rules.json"
+  },
+  "emulators": {
+    "firestore": {
+      "host": "127.0.0.1",
+      "port": 8085
+    },
+    "database": {
+      "host": "127.0.0.1",
+      "port": 9000
+    },
+    "singleProjectMode": true
+  }
+}

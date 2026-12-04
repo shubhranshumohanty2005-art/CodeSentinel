@@ -70,3 +70,18 @@ jobs:
       - uses: actions/checkout@v5
       - name: Build Docker images
         run: docker compose build
+
+  firebase-rules:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: infra/package-lock.json
+      - name: Install rules test dependencies
+        run: npm --prefix infra ci
+      - name: Run Firestore & RTDB security rules tests in emulator
+        run: npx --yes firebase-tools emulators:exec --only firestore,database --project demo-codesentinel "node --test --test-force-exit --test-timeout=20000 infra/rules.test.mjs"
