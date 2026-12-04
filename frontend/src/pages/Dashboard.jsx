@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import PageShell from '../components/layout/PageShell';
@@ -6,6 +6,7 @@ import GlassCard from '../components/layout/GlassCard';
 import { useAuth } from '../hooks/useAuth';
 import { useRepos } from '../hooks/useRepos';
 import { runHealthAgent } from '../api/client';
+import { markOnce } from '../utils/perf';
 
 const tools = [
   { to: '/pr-review', icon: '🔍', title: 'PR Reviewer', description: 'Analyze pull requests for bugs, style, and security issues', color: '#00D4FF' },
@@ -23,6 +24,12 @@ export default function Dashboard() {
   // Show all repos, connected ones first
   const sortedRepos = [...repos].sort((a, b) => (b.connected ? 1 : 0) - (a.connected ? 1 : 0));
   const [selectedRepo, setSelectedRepo] = useState('');
+
+  useEffect(() => {
+    if (!reposLoading && repos.length > 0) {
+      markOnce('dashboard-repos-dropdown-render');
+    }
+  }, [reposLoading, repos.length]);
 
   const handleRunHealth = async () => {
     if (!selectedRepo) return;

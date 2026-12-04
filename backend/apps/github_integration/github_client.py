@@ -18,6 +18,7 @@ import hashlib
 import logging
 import requests
 from django.conf import settings
+from apps.core.timing import timed
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +58,8 @@ def _cached_get(url, token, params=None):
     # Try cache first
     if cache:
         try:
-            cached = cache.get(key)
+            with timed('redis_get'):
+                cached = cache.get(key)
             if cached:
                 logger.debug(f"Cache hit: {url}")
                 return json.loads(cached)
@@ -69,14 +71,16 @@ def _cached_get(url, token, params=None):
         "Authorization": f"token {token}",
         "Accept": "application/vnd.github.v3+json",
     }
-    response = requests.get(url, headers=headers, params=params, timeout=30)
+    with timed('github_api', desc=url.replace(GITHUB_API_BASE, '')):
+        response = requests.get(url, headers=headers, params=params, timeout=30)
     response.raise_for_status()
     data = response.json()
 
     # Cache the result
     if cache:
         try:
-            cache.setex(key, CACHE_TTL, json.dumps(data))
+            with timed('redis_set'):
+                cache.setex(key, CACHE_TTL, json.dumps(data))
         except Exception:
             pass
 
@@ -92,9 +96,10 @@ def _github_request(method, url, token, data=None, headers_extra=None):
     if headers_extra:
         headers.update(headers_extra)
 
-    response = requests.request(
-        method, url, headers=headers, json=data, timeout=30
-    )
+    with timed('github_api', desc=f"{method} {url.replace(GITHUB_API_BASE, '')}"):
+        response = requests.request(
+            method, url, headers=headers, json=data, timeout=30
+        )
     response.raise_for_status()
     if response.status_code == 204:
         return {}
@@ -152,7 +157,8 @@ def get_pr_diff(token, owner, repo, pr_number):
         "Authorization": f"token {token}",
         "Accept": "application/vnd.github.v3.diff",
     }
-    response = requests.get(url, headers=headers, timeout=30)
+    with timed('github_api', desc=f"/repos/{owner}/{repo}/pulls/{pr_number} diff"):
+        response = requests.get(url, headers=headers, timeout=30)
     response.raise_for_status()
     return response.text
 

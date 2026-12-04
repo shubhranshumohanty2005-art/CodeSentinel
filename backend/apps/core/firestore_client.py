@@ -7,6 +7,7 @@ import logging
 import json
 from datetime import datetime
 from django.conf import settings
+from apps.core.timing import timed
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +56,8 @@ def get_user(uid):
     db = _get_firestore_client()
     if not db:
         return None
-    doc = db.collection('users').document(uid).get()
+    with timed('firestore_get_user'):
+        doc = db.collection('users').document(uid).get()
     return doc.to_dict() if doc.exists else None
 
 
@@ -65,7 +67,8 @@ def create_or_update_user(uid, data):
     if not db:
         return False
     data['updatedAt'] = datetime.utcnow().isoformat()
-    db.collection('users').document(uid).set(data, merge=True)
+    with timed('firestore_write_user'):
+        db.collection('users').document(uid).set(data, merge=True)
     return True
 
 
@@ -74,8 +77,9 @@ def get_user_repos(uid):
     db = _get_firestore_client()
     if not db:
         return []
-    docs = db.collection('users').document(uid).collection('repos').stream()
-    return [{'id': doc.id, **doc.to_dict()} for doc in docs]
+    with timed('firestore_get_repos'):
+        docs = db.collection('users').document(uid).collection('repos').stream()
+        return [{'id': doc.id, **doc.to_dict()} for doc in docs]
 
 
 def connect_repo(uid, repo_id, repo_data):
@@ -228,8 +232,9 @@ def get_github_token(uid):
 
     try:
         from cryptography.fernet import Fernet
-        f = Fernet(key.encode() if isinstance(key, str) else key)
-        return f.decrypt(encrypted.encode() if isinstance(encrypted, str) else encrypted).decode()
+        with timed('fernet_decrypt'):
+            f = Fernet(key.encode() if isinstance(key, str) else key)
+            return f.decrypt(encrypted.encode() if isinstance(encrypted, str) else encrypted).decode()
     except Exception as e:
         logger.error(f"Failed to decrypt GitHub token: {e}")
         return None
@@ -268,7 +273,8 @@ def update_job_status(repo_id, job_id, status, percent=0, message=None):
         data['message'] = message
 
     try:
-        ref.child(f'job_status/{repo_id}/{job_id}').update(data)
+        with timed('rtdb_update'):
+            ref.child(f'job_status/{repo_id}/{job_id}').update(data)
     except Exception as e:
         logger.warning(f"Failed to update job status in RTDB: {e}")
 
@@ -280,6 +286,7 @@ def clear_job_status(repo_id, job_id):
         return
 
     try:
-        ref.child(f'job_status/{repo_id}/{job_id}').delete()
+        with timed('rtdb_clear'):
+            ref.child(f'job_status/{repo_id}/{job_id}').delete()
     except Exception as e:
         logger.warning(f"Failed to clear job status from RTDB: {e}")

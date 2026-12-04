@@ -103,7 +103,9 @@ class FirebaseAuthMiddleware:
                 )
 
             from firebase_admin import auth
-            decoded_token = auth.verify_id_token(token)
+            from apps.core.timing import timed
+            with timed('firebase_verify'):
+                decoded_token = auth.verify_id_token(token)
             request.user_id = decoded_token['uid']
             request.firebase_token = decoded_token
         except Exception as e:

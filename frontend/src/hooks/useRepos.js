@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { listRepos, connectRepo, disconnectRepo } from '../api/client';
+import { markPerf, measurePerf } from '../utils/perf';
 
 export function useRepos() {
   const [repos, setRepos] = useState([]);
@@ -9,9 +10,11 @@ export function useRepos() {
   const fetchRepos = async () => {
     setLoading(true);
     setError(null);
+    markPerf('repos-fetch-start');
     try {
       const res = await listRepos();
       setRepos(res.data.repos || []);
+      measurePerf('repos-fetch', 'repos-fetch-start', 'repos-fetch-end');
     } catch (e) {
       setError(e.message || 'Failed to load repos');
     } finally {

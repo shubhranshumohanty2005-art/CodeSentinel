@@ -13,6 +13,7 @@ import json
 import logging
 import time
 from django.conf import settings
+from apps.core.timing import timed
 
 logger = logging.getLogger(__name__)
 
@@ -209,7 +210,8 @@ def generate(prompt, system=None, json_mode=False):  # NOSONAR
             try:
                 logger.info(f"Trying AI provider: {provider_name}")
                 start = time.time()
-                content = provider_fn(prompt, system=system, json_mode=json_mode)
+                with timed(f'ai_{provider_name}'):
+                    content = provider_fn(prompt, system=system, json_mode=json_mode)
                 elapsed = time.time() - start
                 logger.info(f"AI provider {provider_name} responded in {elapsed:.2f}s")
 
