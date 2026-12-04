@@ -101,7 +101,7 @@ class RepoListServiceTests(TestCase):
 
     def test_api_repos_endpoint_headers_and_alias(self):
         client = Client()
-        with self.settings(DEBUG=True), \
+        with patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'user-1'}), \
              patch('apps.core.firestore_client.get_github_token', return_value='ghp_tok'), \
              patch('apps.github_integration.services.get_repos_for_user',
                    return_value={'repos': [{'id': '1', 'full_name': 'a/b', 'private': False,
