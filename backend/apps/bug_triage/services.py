@@ -17,9 +17,9 @@ logger = logging.getLogger(__name__)
 TRIAGE_CACHE_TTL = 3600
 
 
-def _report_progress(repo_id, job_id, progress_cb, status, percent, message):
+def _report_progress(repo_id, job_id, progress_cb, status, percent, message, uid=None):
     if job_id:
-        db.update_job_status(repo_id, job_id, status, percent, message)
+        db.update_job_status(repo_id, job_id, status, percent, message, uid=uid)
     if progress_cb:
         progress_cb(percent, status, message)
 
@@ -93,7 +93,7 @@ def _simple_duplicate_check(issue_title, existing_issues):
 
 def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progress_cb=None, uid='anonymous'):
     """Analyze a GitHub issue end-to-end with per-user Redis caching by updated_at."""
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching issue & open issues...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching issue & open issues...', uid=uid)
 
     # Fetch target issue and existing open issues in parallel
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -106,15 +106,15 @@ def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progre
     cache_key = f"ai_cache:triage:{uid}:{owner}/{repo}:{issue_number}:{updated_at}"
     cached = cache_get_json(cache_key)
     if cached is not None:
-        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Triage loaded from cache!')
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Triage loaded from cache!', uid=uid)
         if job_id:
-            db.clear_job_status(repo_id, job_id)
+            db.clear_job_status(repo_id, job_id, uid=uid)
         return cached
 
     issue_title = issue.get('title', '')
     issue_body = truncate_text(issue.get('body', ''), 8000)
 
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 35, 'Analyzing file references & duplicates...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 35, 'Analyzing file references & duplicates...', uid=uid)
 
     file_paths = _extract_file_paths(issue_body)
     file_authors = _find_file_authors(token, owner, repo, file_paths) if file_paths else {}
@@ -131,7 +131,7 @@ def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progre
         for author, count in file_authors.items()
     ])
 
-    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 60, 'AI analyzing issue...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 60, 'AI analyzing issue...', uid=uid)
 
     system, user_prompt = bug_triage_prompt(
         issue_title, issue_body, existing_issues_text, file_authors_text
@@ -139,7 +139,7 @@ def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progre
     result = generate_json(user_prompt, system=system)
     triage_data = result['data']
 
-    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving triage results...')
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving triage results...', uid=uid)
 
     report = {
         'labels': triage_data.get('labels', []),
@@ -154,12 +154,12 @@ def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progre
         'issueUrl': issue.get('html_url', ''),
     }
 
-    db.save_triage(repo_id, issue_number, report)
+    db.save_triage(repo_id, issue_number, report, uid=uid)
     cache_set_json(cache_key, report, TRIAGE_CACHE_TTL)
 
-    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Triage complete!')
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Triage complete!', uid=uid)
     if job_id:
-        db.clear_job_status(repo_id, job_id)
+        db.clear_job_status(repo_id, job_id, uid=uid)
 
     return report
 

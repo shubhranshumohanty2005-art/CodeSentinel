@@ -115,3 +115,52 @@ class RepoListServiceTests(TestCase):
 
             alias_resp = client.get('/api/github/repos/', HTTP_AUTHORIZATION='Bearer dev-tok')
             self.assertEqual(alias_resp.status_code, 200)
+
+    def test_zero_repos_new_user_returns_empty_list(self):
+        services.invalidate_user_repos_cache('user-zero')
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'user-zero'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value='ghp_zero'), \
+             patch('apps.core.firestore_client.get_user_repos', return_value=[]), \
+             patch('apps.github_integration.github_client.list_user_repos_page', return_value=([], '"e0"', False, 200)):
+            resp = Client().get('/api/repos', HTTP_AUTHORIZATION='Bearer fb-zero')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['repos'], [])
+
+    def test_expired_github_token_clears_token_and_returns_401_reconnect(self):
+        from apps.github_integration.github_client import GitHubTokenExpiredError
+        services.invalidate_user_repos_cache('user-exp')
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'user-exp'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value='ghp_bad'), \
+             patch('apps.core.firestore_client.clear_github_token', return_value=True) as mock_clear, \
+             patch('apps.github_integration.github_client.list_user_repos_page', side_effect=GitHubTokenExpiredError()):
+            resp = Client().get('/api/repos', HTTP_AUTHORIZATION='Bearer fb-exp')
+        self.assertEqual(resp.status_code, 401)
+        data = resp.json()
+        self.assertEqual(data['code'], 'GITHUB_TOKEN_EXPIRED')
+        self.assertTrue(data['reconnect'])
+        self.assertGreaterEqual(mock_clear.call_count, 1)
+
+    def test_org_restriction_and_rate_limit_return_structured_responses(self):
+        from apps.github_integration.github_client import GitHubOrgRestrictionError, GitHubRateLimitError
+        services.invalidate_user_repos_cache('user-org')
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'user-org'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value='ghp_org'), \
+             patch('apps.github_integration.github_client.list_user_repos_page',
+                   side_effect=GitHubOrgRestrictionError(approval_url='https://github.com/settings/connections/applications/123')):
+            org_resp = Client().get('/api/repos', HTTP_AUTHORIZATION='Bearer fb-org')
+        self.assertEqual(org_resp.status_code, 403)
+        self.assertEqual(org_resp.json()['code'], 'GITHUB_ORG_APPROVAL_REQUIRED')
+        self.assertIn('github.com/settings/connections/applications/123', org_resp.json()['approval_url'])
+
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'user-org'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value='ghp_org'), \
+             patch('apps.github_integration.github_client.list_user_repos_page',
+                   side_effect=GitHubRateLimitError(retry_after=120)):
+            rl_resp = Client().get('/api/repos', HTTP_AUTHORIZATION='Bearer fb-org')
+        self.assertEqual(rl_resp.status_code, 429)
+        self.assertEqual(rl_resp['Retry-After'], '120')
+        self.assertEqual(rl_resp.json()['code'], 'GITHUB_RATE_LIMIT')

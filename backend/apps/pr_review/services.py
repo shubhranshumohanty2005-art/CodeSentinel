@@ -20,9 +20,9 @@ MAX_TOTAL_DIFF_SIZE = 30000
 PR_CACHE_TTL = 3600  # 1 hour
 
 
-def _report_progress(repo_id, job_id, progress_cb, status, percent, message):
+def _report_progress(repo_id, job_id, progress_cb, status, percent, message, uid=None):
     if job_id:
-        db.update_job_status(repo_id, job_id, status, percent, message)
+        db.update_job_status(repo_id, job_id, status, percent, message, uid=uid)
     if progress_cb:
         progress_cb(percent, status, message)
 
@@ -74,7 +74,7 @@ def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=
     """
     Analyze a pull request end-to-end with per-user Redis caching by (uid, repo, pr_number, head_sha).
     """
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching PR metadata & diff...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching PR metadata & diff...', uid=uid)
 
     # Fetch PR info and diff in parallel
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -85,7 +85,7 @@ def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=
             diff_text = diff_future.result()
         except Exception as e:
             logger.error(f"Failed to fetch PR diff: {e}")
-            _report_progress(repo_id, job_id, progress_cb, 'error', 0, f'Failed to fetch diff: {e}')
+            _report_progress(repo_id, job_id, progress_cb, 'error', 0, f'Failed to fetch diff: {e}', uid=uid)
             raise
 
     head_sha = (pr_info.get('head') or {}).get('sha', 'unknown')
@@ -93,9 +93,9 @@ def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=
     cached_report = cache_get_json(cache_key)
     if cached_report is not None:
         logger.info(f"PR review cache hit: {cache_key}")
-        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Review loaded from cache!')
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Review loaded from cache!', uid=uid)
         if job_id:
-            db.clear_job_status(repo_id, job_id)
+            db.clear_job_status(repo_id, job_id, uid=uid)
         return cached_report
 
     context = f"PR #{pr_number}: {pr_info.get('title', '')}"
@@ -107,7 +107,7 @@ def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=
     if skipped_files:
         logger.info(f"Skipped {len(skipped_files)} lock/binary/minified/overflow files in PR #{pr_number}")
 
-    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 30, 'Analyzing diff with AI...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 30, 'Analyzing diff with AI...', uid=uid)
 
     all_chunks = []
     for file_path, file_diff in file_diffs:
@@ -132,7 +132,8 @@ def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=
             percent = 30 + int((processed / max(total_chunks, 1)) * 55)
             _report_progress(
                 repo_id, job_id, progress_cb, 'calling_ai', percent,
-                f'Analyzed {processed}/{total_chunks} chunks...'
+                f'Analyzed {processed}/{total_chunks} chunks...',
+                uid=uid,
             )
 
         try:
@@ -146,7 +147,7 @@ def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=
         for c in all_comments
     ))
 
-    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving review report...')
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving review report...', uid=uid)
 
     report = {
         'summary': diff_summary.get('summary', 'Review complete'),
@@ -161,12 +162,12 @@ def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=
         'headSha': head_sha,
     }
 
-    db.save_pr_review(repo_id, pr_number, report)
+    db.save_pr_review(repo_id, pr_number, report, uid=uid)
     cache_set_json(cache_key, report, PR_CACHE_TTL)
 
-    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Review complete!')
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Review complete!', uid=uid)
     if job_id:
-        db.clear_job_status(repo_id, job_id)
+        db.clear_job_status(repo_id, job_id, uid=uid)
 
     return report
 

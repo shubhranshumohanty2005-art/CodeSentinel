@@ -7,7 +7,9 @@ conditional ETag/If-None-Match support, and Redis caching.
 import hashlib
 import json
 import logging
+import os
 import threading
+import time
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -19,6 +21,104 @@ logger = logging.getLogger(__name__)
 
 GITHUB_API_BASE = "https://api.github.com"
 CACHE_TTL = 60  # seconds
+
+
+class GitHubAPIError(Exception):
+    """Base error for GitHub REST failures."""
+    def __init__(self, message, status_code=500, code='GITHUB_API_ERROR'):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+
+
+class GitHubTokenExpiredError(GitHubAPIError):
+    """Raised when GitHub rejects the OAuth token with 401 Unauthorized."""
+    def __init__(self, message='Your GitHub token has expired or been revoked. Please reconnect GitHub.'):
+        super().__init__(message, status_code=401, code='GITHUB_TOKEN_EXPIRED')
+
+
+class GitHubRateLimitError(GitHubAPIError):
+    """Raised when GitHub returns 403/429 due to API rate limiting."""
+    def __init__(self, retry_after=60, reset_at=None):
+        msg = f'GitHub API rate limit exceeded. Retry in {retry_after}s.'
+        super().__init__(msg, status_code=429, code='GITHUB_RATE_LIMIT')
+        self.retry_after = int(retry_after)
+        self.reset_at = reset_at
+
+
+class GitHubOrgRestrictionError(GitHubAPIError):
+    """Raised when a GitHub organization blocks third-party OAuth apps pending admin approval."""
+    def __init__(self, approval_url='', message=None):
+        default_msg = (
+            'Access to one or more repositories is restricted by GitHub organization OAuth app policy. '
+            'Request or grant organization approval and refresh.'
+        )
+        super().__init__(message or default_msg, status_code=403, code='GITHUB_ORG_APPROVAL_REQUIRED')
+        self.approval_url = approval_url
+
+
+class GitHubPermissionError(GitHubAPIError):
+    """Raised on 403/404 repository scope or permission errors."""
+    def __init__(self, message='Insufficient GitHub permissions for this repository.', status_code=403):
+        super().__init__(message, status_code=status_code, code='GITHUB_PERMISSION_ERROR')
+
+
+def _extract_sso_url(response):
+    sso = response.headers.get('X-GitHub-SSO') or response.headers.get('x-github-sso') or ''
+    if 'url=' in sso:
+        for part in sso.split(';'):
+            part = part.strip()
+            if part.startswith('url='):
+                return part[4:].strip()
+    client_id = getattr(settings, 'GITHUB_CLIENT_ID', '') or os.getenv('GITHUB_CLIENT_ID', '')
+    if client_id:
+        return f'https://github.com/settings/connections/applications/{client_id}'
+    return 'https://github.com/settings/applications'
+
+
+def _raise_github_error(response):
+    """Inspect a non-2xx GitHub HTTP response and raise a structured domain error."""
+    if 200 <= response.status_code < 300:
+        return
+
+    body_text = ''
+    try:
+        payload = response.json()
+        body_text = str(payload.get('message', ''))
+    except Exception:
+        body_text = (response.text or '')[:300]
+
+    lower = body_text.lower()
+    if response.status_code == 401:
+        raise GitHubTokenExpiredError()
+
+    if response.status_code in (403, 429):
+        remaining = response.headers.get('X-RateLimit-Remaining') or response.headers.get('x-ratelimit-remaining')
+        retry_after_hdr = response.headers.get('Retry-After') or response.headers.get('retry-after')
+        reset_hdr = response.headers.get('X-RateLimit-Reset') or response.headers.get('x-ratelimit-reset')
+
+        if response.status_code == 429 or remaining == '0' or 'rate limit' in lower:
+            retry_after = 60
+            reset_at = None
+            if retry_after_hdr and str(retry_after_hdr).isdigit():
+                retry_after = max(1, int(retry_after_hdr))
+            elif reset_hdr and str(reset_hdr).isdigit():
+                reset_at = int(reset_hdr)
+                retry_after = max(1, reset_at - int(time.time()))
+            raise GitHubRateLimitError(retry_after=retry_after, reset_at=reset_at)
+
+        if 'oauth app access restrictions' in lower or 'x-github-sso' in {k.lower() for k in response.headers}:
+            raise GitHubOrgRestrictionError(approval_url=_extract_sso_url(response))
+
+        raise GitHubPermissionError(body_text or 'GitHub access denied for this resource.', status_code=403)
+
+    if response.status_code == 404:
+        raise GitHubPermissionError(
+            'Repository or resource not found (or requires `repo` scope for private repositories).',
+            status_code=404,
+        )
+
+    response.raise_for_status()
 
 _session_lock = threading.Lock()
 _session = None
@@ -74,7 +174,7 @@ def _cached_get(url, token, params=None):
     session = get_session()
     with timed('github_api', desc=url.replace(GITHUB_API_BASE, '')):
         response = session.get(url, headers=headers, params=params, timeout=30)
-    response.raise_for_status()
+    _raise_github_error(response)
     data = response.json()
 
     cache_set_json(key, data, CACHE_TTL)
@@ -95,7 +195,7 @@ def _github_request(method, url, token, data=None, headers_extra=None):
         response = session.request(
             method, url, headers=headers, json=data, timeout=30
         )
-    response.raise_for_status()
+    _raise_github_error(response)
     if response.status_code == 204:
         return {}
     return response.json()
@@ -126,7 +226,7 @@ def list_user_repos_page(token, page=1, per_page=100, etag=None):
     if response.status_code == 304:
         return None, etag, False, 304
 
-    response.raise_for_status()
+    _raise_github_error(response)
     new_etag = response.headers.get("ETag") or response.headers.get("etag")
     link_header = response.headers.get("Link") or response.headers.get("link") or ""
     has_next = 'rel="next"' in link_header
@@ -185,7 +285,7 @@ def get_pr_diff(token, owner, repo, pr_number):
     session = get_session()
     with timed('github_api', desc=f"/repos/{owner}/{repo}/pulls/{pr_number} diff"):
         response = session.get(url, headers=headers, timeout=30)
-    response.raise_for_status()
+    _raise_github_error(response)
     return response.text
 
 

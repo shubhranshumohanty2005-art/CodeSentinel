@@ -1,17 +1,19 @@
 {
   "rules": {
     "job_status": {
-      "$repoId": {
-        "$jobId": {
-          ".read": "auth != null",
-          ".write": "auth != null"
+      "$uid": {
+        "$repoId": {
+          "$jobId": {
+            ".read": "auth != null && auth.uid === $uid",
+            ".write": false
+          }
         }
       }
     },
     "presence": {
       "$repoId": {
         "$uid": {
-          ".read": "auth != null",
+          ".read": "auth != null && auth.uid === $uid",
           ".write": "auth != null && auth.uid === $uid"
         }
       }

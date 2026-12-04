@@ -3,6 +3,8 @@ import logging
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from apps.core import firestore_client as db
+from apps.core.validation import parse_repo_full_name, parse_positive_int, InputValidationError
+from apps.core.view_helpers import handle_domain_exception
 from . import services
 
 logger = logging.getLogger(__name__)
@@ -22,7 +24,14 @@ def list_repos(request):
 
     token = db.get_github_token(uid)
     if not token:
-        return Response({'error': 'GitHub token not found. Please re-authenticate.'}, status=400)
+        return Response(
+            {
+                'error': 'GitHub token not found or expired. Please reconnect GitHub.',
+                'code': 'GITHUB_TOKEN_MISSING',
+                'reconnect': True,
+            },
+            status=401,
+        )
 
     try:
         result = services.get_repos_for_user(uid, token)
@@ -32,8 +41,7 @@ def list_repos(request):
         response['X-Cache-Status'] = result['cache_status']
         return response
     except Exception as e:
-        logger.error(f"Failed to list repos: {e}")
-        return Response({'error': str(e)}, status=500)
+        return handle_domain_exception(e, uid=uid, context='list_repos')
 
 
 @api_view(['POST'])
@@ -43,15 +51,16 @@ def connect_repo(request):
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
-    repo_id = request.data.get('repo_id')
-    full_name = request.data.get('full_name')
+    try:
+        repo_id = parse_positive_int(request.data.get('repo_id'), 'repo_id', max_value=10_000_000_000)
+        owner, repo_name, _ = parse_repo_full_name(request.data.get('full_name'))
+    except InputValidationError as exc:
+        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 
-    if not repo_id or not full_name:
-        return Response({'error': 'repo_id and full_name are required'}, status=400)
-
-    db.connect_repo(uid, str(repo_id), {'fullName': full_name})
+    clean_full = f"{owner}/{repo_name}"
+    db.connect_repo(uid, str(repo_id), {'fullName': clean_full})
     services.update_repo_connection_in_cache(uid, repo_id, True)
-    return Response({'message': f'Connected {full_name}'})
+    return Response({'message': f'Connected {clean_full}'})
 
 
 @api_view(['POST'])
@@ -61,9 +70,10 @@ def disconnect_repo(request):
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
-    repo_id = request.data.get('repo_id')
-    if not repo_id:
-        return Response({'error': 'repo_id is required'}, status=400)
+    try:
+        repo_id = parse_positive_int(request.data.get('repo_id'), 'repo_id', max_value=10_000_000_000)
+    except InputValidationError as exc:
+        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 
     db.disconnect_repo(uid, str(repo_id))
     services.update_repo_connection_in_cache(uid, repo_id, False)

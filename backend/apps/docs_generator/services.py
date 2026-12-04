@@ -19,9 +19,9 @@ MAX_FILE_SIZE = 5000
 DOCS_CACHE_TTL = 3600
 
 
-def _report_progress(repo_id, job_id, progress_cb, status, percent, message):
+def _report_progress(repo_id, job_id, progress_cb, status, percent, message, uid=None):
     if job_id:
-        db.update_job_status(repo_id, job_id, status, percent, message)
+        db.update_job_status(repo_id, job_id, status, percent, message, uid=uid)
     if progress_cb:
         progress_cb(percent, status, message)
 
@@ -96,12 +96,14 @@ def _get_key_files_content(token, owner, repo, tree_data):
 
 def generate_readme(token, owner, repo, repo_id, job_id=None, progress_cb=None, uid='anonymous'):
     """Generate a README.md for a repository."""
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Reading repository structure...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Reading repository structure...', uid=uid)
 
     tree_data = {'tree': [], 'sha': 'head'}
     try:
         tree_data = gh.get_repo_tree(token, owner, repo)
         file_tree = _build_file_tree_string(tree_data)
+    except gh.GitHubAPIError:
+        raise
     except Exception as e:
         logger.error(f"Failed to get repo tree: {e}")
         file_tree = "(File tree unavailable)"
@@ -110,19 +112,21 @@ def generate_readme(token, owner, repo, repo_id, job_id=None, progress_cb=None, 
     cache_key = f"ai_cache:docs:readme:{uid}:{owner}/{repo}:{tree_sha}"
     cached = cache_get_json(cache_key)
     if cached is not None:
-        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'README loaded from cache!')
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'README loaded from cache!', uid=uid)
         if job_id:
-            db.clear_job_status(repo_id, job_id)
+            db.clear_job_status(repo_id, job_id, uid=uid)
         return cached
 
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 30, 'Reading key files...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 30, 'Reading key files...', uid=uid)
 
     try:
         key_content = _get_key_files_content(token, owner, repo, tree_data)
+    except gh.GitHubAPIError:
+        raise
     except Exception:
         key_content = "(Key files unavailable)"
 
-    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 50, 'Generating README with AI...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 50, 'Generating README with AI...', uid=uid)
 
     repo_name = f"{owner}/{repo}"
     system, user_prompt = docs_readme_prompt(repo_name, file_tree, key_content)
@@ -135,15 +139,15 @@ def generate_readme(token, owner, repo, repo_id, job_id=None, progress_cb=None, 
         'aiProvider': result['provider'],
     }
 
-    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving generated docs...')
-    db.save_docs(repo_id, doc_id, doc_data)
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving generated docs...', uid=uid)
+    db.save_docs(repo_id, doc_id, doc_data, uid=uid)
 
     final = {**doc_data, 'id': doc_id}
     cache_set_json(cache_key, final, DOCS_CACHE_TTL)
 
-    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'README generated!')
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'README generated!', uid=uid)
     if job_id:
-        db.clear_job_status(repo_id, job_id)
+        db.clear_job_status(repo_id, job_id, uid=uid)
 
     return final
 
@@ -153,12 +157,12 @@ def generate_changelog(token, owner, repo, base_ref, head_ref, repo_id, job_id=N
     cache_key = f"ai_cache:docs:changelog:{uid}:{owner}/{repo}:{base_ref}:{head_ref}"
     cached = cache_get_json(cache_key)
     if cached is not None:
-        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Changelog loaded from cache!')
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Changelog loaded from cache!', uid=uid)
         if job_id:
-            db.clear_job_status(repo_id, job_id)
+            db.clear_job_status(repo_id, job_id, uid=uid)
         return cached
 
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching commits...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching commits...', uid=uid)
 
     try:
         compare_data = gh.get_commits_between(token, owner, repo, base_ref, head_ref)
@@ -167,11 +171,13 @@ def generate_changelog(token, owner, repo, base_ref, head_ref, repo_id, job_id=N
             f"- {c['commit']['message'].split(chr(10))[0]} ({c['sha'][:7]}) by {c['commit']['author']['name']}"
             for c in commits[:100]
         ])
+    except gh.GitHubAPIError:
+        raise
     except Exception as e:
         logger.error(f"Failed to fetch commits: {e}")
         commit_text = f"(Failed to fetch commits: {e})"
 
-    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 50, 'Generating changelog with AI...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 50, 'Generating changelog with AI...', uid=uid)
 
     repo_name = f"{owner}/{repo}"
     system, user_prompt = docs_changelog_prompt(repo_name, commit_text)
@@ -186,15 +192,15 @@ def generate_changelog(token, owner, repo, base_ref, head_ref, repo_id, job_id=N
         'headRef': head_ref,
     }
 
-    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving changelog...')
-    db.save_docs(repo_id, doc_id, doc_data)
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving changelog...', uid=uid)
+    db.save_docs(repo_id, doc_id, doc_data, uid=uid)
 
     final = {**doc_data, 'id': doc_id}
     cache_set_json(cache_key, final, 1800)
 
-    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Changelog generated!')
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Changelog generated!', uid=uid)
     if job_id:
-        db.clear_job_status(repo_id, job_id)
+        db.clear_job_status(repo_id, job_id, uid=uid)
 
     return final
 

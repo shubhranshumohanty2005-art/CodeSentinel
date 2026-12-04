@@ -169,6 +169,9 @@ def delete_user_data(uid):
     
     # Delete the user document itself
     user_ref.delete()
+
+    # Clear ephemeral RTDB nodes for this user (job_status/{uid} and presence/*/{uid})
+    clear_user_rtdb_data(uid)
     return True
 
 
@@ -192,71 +195,78 @@ def get_consent_records(uid):
     return [{'id': doc.id, **doc.to_dict()} for doc in docs]
 
 
-def save_pr_review(repo_id, pr_number, data):
-    """Save a PR review report to Firestore."""
+def _repo_doc_ref(db, repo_id, uid=None):
+    """Return user-isolated repo_data ref when uid is provided."""
+    if uid:
+        return db.collection('users').document(uid).collection('repo_data').document(repo_id)
+    return db.collection('repos').document(repo_id)
+
+
+def save_pr_review(repo_id, pr_number, data, uid=None):
+    """Save a PR review report to Firestore (scoped under users/{uid}/repo_data)."""
     db = _get_firestore_client()
     if not db:
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
-    db.collection('repos').document(repo_id).collection('pr_reviews').document(str(pr_number)).set(data)
+    _repo_doc_ref(db, repo_id, uid=uid).collection('pr_reviews').document(str(pr_number)).set(data)
     return True
 
 
-def get_pr_review(repo_id, pr_number):
-    """Get a PR review report from Firestore."""
+def get_pr_review(repo_id, pr_number, uid=None):
+    """Get a PR review report from Firestore (scoped under users/{uid}/repo_data)."""
     db = _get_firestore_client()
     if not db:
         return None
-    doc = db.collection('repos').document(repo_id).collection('pr_reviews').document(str(pr_number)).get()
+    doc = _repo_doc_ref(db, repo_id, uid=uid).collection('pr_reviews').document(str(pr_number)).get()
     return doc.to_dict() if doc.exists else None
 
 
-def save_docs(repo_id, doc_id, data):
+def save_docs(repo_id, doc_id, data, uid=None):
     """Save generated docs to Firestore."""
     db = _get_firestore_client()
     if not db:
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
-    db.collection('repos').document(repo_id).collection('docs').document(doc_id).set(data)
+    _repo_doc_ref(db, repo_id, uid=uid).collection('docs').document(doc_id).set(data)
     return True
 
 
-def save_triage(repo_id, issue_number, data):
+def save_triage(repo_id, issue_number, data, uid=None):
     """Save triage results to Firestore."""
     db = _get_firestore_client()
     if not db:
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
-    db.collection('repos').document(repo_id).collection('triage').document(str(issue_number)).set(data)
+    _repo_doc_ref(db, repo_id, uid=uid).collection('triage').document(str(issue_number)).set(data)
     return True
 
 
-def save_test(repo_id, test_id, data):
+def save_test(repo_id, test_id, data, uid=None):
     """Save generated tests to Firestore."""
     db = _get_firestore_client()
     if not db:
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
-    db.collection('repos').document(repo_id).collection('tests').document(test_id).set(data)
+    _repo_doc_ref(db, repo_id, uid=uid).collection('tests').document(test_id).set(data)
     return True
 
 
-def save_health_report(repo_id, report_id, data):
+def save_health_report(repo_id, report_id, data, uid=None):
     """Save a repo health report to Firestore."""
     db = _get_firestore_client()
     if not db:
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
-    db.collection('repos').document(repo_id).collection('health_reports').document(report_id).set(data)
+    _repo_doc_ref(db, repo_id, uid=uid).collection('health_reports').document(report_id).set(data)
     return True
 
 
-def get_latest_health_report(repo_id):
+def get_latest_health_report(repo_id, uid=None):
     """Get the most recent health report for a repo."""
     db = _get_firestore_client()
     if not db:
         return None
-    docs = (db.collection('repos').document(repo_id)
+    docs = (_repo_doc_ref(db, repo_id, uid=uid)
             .collection('health_reports')
             .order_by('createdAt', direction='DESCENDING')
             .limit(1)
@@ -264,6 +274,14 @@ def get_latest_health_report(repo_id):
     for doc in docs:
         return {'id': doc.id, **doc.to_dict()}
     return None
+
+
+def clear_github_token(uid):
+    """Clear a user's stored GitHub token and evict all token caches."""
+    if not uid:
+        return False
+    invalidate_github_token_cache(uid)
+    return create_or_update_user(uid, {'githubTokenEncrypted': '', 'githubLogin': ''})
 
 
 def invalidate_github_token_cache(uid):
@@ -339,8 +357,14 @@ def encrypt_github_token(token):
 
 # ── Realtime Database Operations ──────────────────────────────────
 
-def update_job_status(repo_id, job_id, status, percent=0, message=None):
-    """Update job progress in Realtime Database."""
+def _job_status_path(repo_id, job_id, uid=None):
+    if uid:
+        return f'job_status/{uid}/{repo_id}/{job_id}'
+    return f'job_status/{repo_id}/{job_id}'
+
+
+def update_job_status(repo_id, job_id, status, percent=0, message=None, uid=None):
+    """Update job progress in Realtime Database (scoped by uid when provided)."""
     ref = _get_rtdb_ref()
     if not ref:
         logger.warning("RTDB not available, skipping job status update")
@@ -351,17 +375,35 @@ def update_job_status(repo_id, job_id, status, percent=0, message=None):
         'percent': percent,
         'updatedAt': datetime.utcnow().isoformat(),
     }
+    if uid:
+        data['uid'] = uid
     if message:
         data['message'] = message
 
     try:
         with timed('rtdb_update'):
-            ref.child(f'job_status/{repo_id}/{job_id}').update(data)
+            ref.child(_job_status_path(repo_id, job_id, uid=uid)).update(data)
     except Exception as e:
         logger.warning(f"Failed to update job status in RTDB: {e}")
 
 
-def clear_job_status(repo_id, job_id):
+def get_job_status(uid, repo_id, job_id):
+    """Read a user's job progress from Realtime Database."""
+    if not uid:
+        return None
+    ref = _get_rtdb_ref()
+    if not ref:
+        return None
+    try:
+        with timed('rtdb_get'):
+            val = ref.child(_job_status_path(repo_id, job_id, uid=uid)).get()
+        return val if isinstance(val, dict) else None
+    except Exception as e:
+        logger.warning(f"Failed to read job status from RTDB: {e}")
+        return None
+
+
+def clear_job_status(repo_id, job_id, uid=None):
     """Clear a job status node from Realtime Database after completion."""
     ref = _get_rtdb_ref()
     if not ref:
@@ -369,6 +411,23 @@ def clear_job_status(repo_id, job_id):
 
     try:
         with timed('rtdb_clear'):
-            ref.child(f'job_status/{repo_id}/{job_id}').delete()
+            ref.child(_job_status_path(repo_id, job_id, uid=uid)).delete()
     except Exception as e:
         logger.warning(f"Failed to clear job status from RTDB: {e}")
+
+
+def clear_user_rtdb_data(uid):
+    """Remove all RTDB job_status and presence entries belonging to uid."""
+    if not uid:
+        return
+    ref = _get_rtdb_ref()
+    if not ref:
+        return
+    try:
+        ref.child(f'job_status/{uid}').delete()
+        presence_snapshot = ref.child('presence').get() or {}
+        if isinstance(presence_snapshot, dict):
+            for repo_key in presence_snapshot.keys():
+                ref.child(f'presence/{repo_key}/{uid}').delete()
+    except Exception as e:
+        logger.warning(f"Failed to clear RTDB data for uid={uid}: {e}")

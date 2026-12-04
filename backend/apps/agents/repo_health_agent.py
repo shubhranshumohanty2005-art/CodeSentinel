@@ -18,9 +18,9 @@ MAX_PRS_TO_REVIEW = 5
 MAX_ISSUES_TO_TRIAGE = 10
 
 
-def _report_progress(repo_id, job_id, progress_cb, status, percent, message):
+def _report_progress(repo_id, job_id, progress_cb, status, percent, message, uid=None):
     if job_id:
-        db.update_job_status(repo_id, job_id, status, percent, message)
+        db.update_job_status(repo_id, job_id, status, percent, message, uid=uid)
     if progress_cb:
         progress_cb(percent, status, message)
 
@@ -71,7 +71,7 @@ def run(repo_full, uid, job_id=None, progress_cb=None):
         raise ValueError("GitHub token not found for user")
 
     logger.info(f"[RepoHealthAgent] Starting health check for {repo_full}")
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching open PRs and issues...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching open PRs and issues...', uid=uid)
 
     # Fetch open PRs and issues in parallel
     prs = []
@@ -81,10 +81,14 @@ def run(repo_full, uid, job_id=None, progress_cb=None):
         issue_future = executor.submit(gh.list_issues, token, owner, repo_name, state='open')
         try:
             prs = pr_future.result()
+        except gh.GitHubTokenExpiredError:
+            raise
         except Exception as e:
             logger.error(f"[RepoHealthAgent] Failed to fetch PRs: {e}")
         try:
             issues = [i for i in issue_future.result() if 'pull_request' not in i]
+        except gh.GitHubTokenExpiredError:
+            raise
         except Exception as e:
             logger.error(f"[RepoHealthAgent] Failed to fetch issues: {e}")
 
@@ -92,13 +96,13 @@ def run(repo_full, uid, job_id=None, progress_cb=None):
     pr_targets = prs[:MAX_PRS_TO_REVIEW]
     pr_summaries = []
     if pr_targets:
-        _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 25, f'Reviewing {len(pr_targets)} open PRs...')
+        _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 25, f'Reviewing {len(pr_targets)} open PRs...', uid=uid)
         with ThreadPoolExecutor(max_workers=min(4, len(pr_targets))) as executor:
             futures = [executor.submit(_review_single_pr, token, owner, repo_name, pr) for pr in pr_targets]
             for idx, future in enumerate(as_completed(futures), start=1):
                 pr_summaries.append(future.result())
                 pct = 25 + int((idx / len(pr_targets)) * 35)
-                _report_progress(repo_id, job_id, progress_cb, 'calling_ai', pct, f'Reviewed {idx}/{len(pr_targets)} PRs...')
+                _report_progress(repo_id, job_id, progress_cb, 'calling_ai', pct, f'Reviewed {idx}/{len(pr_targets)} PRs...', uid=uid)
 
     issue_summaries = [
         {
@@ -112,7 +116,7 @@ def run(repo_full, uid, job_id=None, progress_cb=None):
         for issue in issues[:MAX_ISSUES_TO_TRIAGE]
     ]
 
-    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 75, 'Generating health summary...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 75, 'Generating health summary...', uid=uid)
 
     summary_prompt = f"""Analyze this repository health data and provide a comprehensive health report.
 
@@ -145,7 +149,7 @@ Provide:
         health_summary = f"Health summary generation failed: {e}"
         summary_provider = 'none'
 
-    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving health report...')
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving health report...', uid=uid)
 
     report_id = f"health_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
     report = {
@@ -159,10 +163,10 @@ Provide:
         'generatedAt': datetime.utcnow().isoformat(),
     }
 
-    db.save_health_report(repo_id, report_id, report)
+    db.save_health_report(repo_id, report_id, report, uid=uid)
 
-    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Health report complete!')
-    db.clear_job_status(repo_id, job_id)
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Health report complete!', uid=uid)
+    db.clear_job_status(repo_id, job_id, uid=uid)
 
     return {**report, 'id': report_id}
 

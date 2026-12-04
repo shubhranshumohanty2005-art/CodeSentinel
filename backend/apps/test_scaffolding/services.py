@@ -56,9 +56,9 @@ FRAMEWORK_DETECTORS = {
 }
 
 
-def _report_progress(repo_id, job_id, progress_cb, status, percent, message):
+def _report_progress(repo_id, job_id, progress_cb, status, percent, message, uid=None):
     if job_id:
-        db.update_job_status(repo_id, job_id, status, percent, message)
+        db.update_job_status(repo_id, job_id, status, percent, message, uid=uid)
     if progress_cb:
         progress_cb(percent, status, message)
 
@@ -109,7 +109,7 @@ def _detect_test_framework_fast(token, owner, repo, language, tree_paths):
 
 def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, job_id=None, progress_cb=None, uid='anonymous'):
     """Generate unit tests for a file or function with per-user Redis caching by file SHA."""
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching source file & repo structure...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching source file & repo structure...', uid=uid)
 
     language = _detect_language(file_path)
     if language == 'unknown':
@@ -132,15 +132,15 @@ def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, j
     cache_key = f"ai_cache:tests:{uid}:{owner}/{repo}:{file_path}:{file_sha}:{function_name or ''}"
     cached = cache_get_json(cache_key)
     if cached is not None:
-        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Tests loaded from cache!')
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Tests loaded from cache!', uid=uid)
         if job_id:
-            db.clear_job_status(repo_id, job_id)
+            db.clear_job_status(repo_id, job_id, uid=uid)
         return cached
 
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 35, 'Detecting test framework...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 35, 'Detecting test framework...', uid=uid)
     test_framework = _detect_test_framework_fast(token, owner, repo, language, tree_paths)
 
-    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 55, f'Generating {test_framework} tests with AI...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 55, f'Generating {test_framework} tests with AI...', uid=uid)
 
     system, user_prompt = test_scaffolding_prompt(
         file_content, file_path, language, test_framework, function_name
@@ -157,15 +157,15 @@ def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, j
         'aiProvider': result['provider'],
     }
 
-    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving generated tests...')
-    db.save_test(repo_id, test_id, test_data)
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving generated tests...', uid=uid)
+    db.save_test(repo_id, test_id, test_data, uid=uid)
 
     final = {**test_data, 'id': test_id}
     cache_set_json(cache_key, final, TESTS_CACHE_TTL)
 
-    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Tests generated!')
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Tests generated!', uid=uid)
     if job_id:
-        db.clear_job_status(repo_id, job_id)
+        db.clear_job_status(repo_id, job_id, uid=uid)
 
     return final
 
