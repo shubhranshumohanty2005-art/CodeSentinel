@@ -103,12 +103,14 @@ async function measureVisit(context, path, profile, cacheLabel) {
   });
 
   await page.goto(`${BASE_URL}${path}`, { waitUntil: 'domcontentloaded' });
+  // Wait briefly for auth resolution / dropdown mark if authenticated
   await page
     .waitForFunction(
       () =>
         performance
           .getEntriesByType('mark')
           .some((m) => m.name.endsWith('repos-dropdown-render')),
+      undefined,
       { timeout: 3500 }
     )
     .catch(() => null);
@@ -158,8 +160,11 @@ try {
       await seedFirebaseIndexedDb(context, AUTH_TOKEN, API_KEY);
     }
 
+    // Cold localStorage cache visits
     await measureVisit(context, '/dashboard', profile, 'cold-cache');
     await measureVisit(context, '/pr-review', profile, 'cold-cache');
+
+    // Warm persisted cache visits (second load in same context)
     await measureVisit(context, '/dashboard', profile, 'warm-cache');
     await measureVisit(context, '/pr-review', profile, 'warm-cache');
 
@@ -168,3 +173,4 @@ try {
 } finally {
   await browser.close();
 }
+
