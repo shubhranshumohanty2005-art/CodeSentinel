@@ -43,13 +43,13 @@ async function auditRoute(browser, path) {
   page.on('request', (req) => {
     const u = req.url();
     if (u.includes('/assets/') && u.endsWith('.js')) {
-      requestedChunks.push(u.split('/').pop());
+      requestedChunks.push({ file: u.split('/').pop(), t: Math.round(performance.now() - navStart) });
     }
   });
 
   const navStart = performance.now();
   await page.goto(`${BASE_URL}${path}`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(800);
+  await page.waitForTimeout(1200);
 
   const metrics = await page.evaluate(() => {
     const paints = performance.getEntriesByType('paint').reduce((acc, p) => {
@@ -68,7 +68,9 @@ async function auditRoute(browser, path) {
   });
 
   const elapsedMs = Math.round(performance.now() - navStart);
-  const forbiddenOnFirstPaint = requestedChunks.filter((c) =>
+  const fcp = metrics.paints['first-contentful-paint'] ?? Infinity;
+  const beforeFcpChunks = requestedChunks.filter((c) => c.t <= fcp).map((c) => c.file);
+  const forbiddenOnFirstPaint = beforeFcpChunks.filter((c) =>
     /BlackHoleBackground|three|markdown/i.test(c)
   );
 
@@ -76,8 +78,8 @@ async function auditRoute(browser, path) {
   console.log('  Paints:', metrics.paints);
   console.log('  perf.js marks:', metrics.marks);
   console.log('  perf.js measures:', metrics.measures);
-  console.log('  Loaded JS chunks:', requestedChunks);
-  console.log('  Forbidden heavy chunks on first paint:', forbiddenOnFirstPaint);
+  console.log('  Loaded JS chunks:', requestedChunks.map((c) => c.file));
+  console.log('  Forbidden heavy chunks before FCP:', forbiddenOnFirstPaint);
 
   await context.close();
 }

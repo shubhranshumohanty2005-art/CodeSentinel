@@ -113,9 +113,14 @@ function RouteFallback() {
 
 function AppRoutes() {
   const location = useLocation();
+  const { user, loading: authLoading } = useAuth();
 
-  // Show background on all pages except Landing and Login
-  const showBackground = location.pathname !== '/' && location.pathname !== '/login';
+  // Show background on all authenticated/content pages except Landing and Login
+  const showBackground =
+    !authLoading &&
+    Boolean(user) &&
+    location.pathname !== '/' &&
+    location.pathname !== '/login';
   // Hide default navbar on Landing page (Kage has its own nav)
   const showNavbar = location.pathname !== '/';
 
