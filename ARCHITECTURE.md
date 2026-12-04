@@ -182,13 +182,13 @@ Trigger (API or scheduled) → repo_health_agent.run(repo_id)
 
 ```
 Request → ai_client.generate() (10s per-provider timeout, Redis+memory circuit breaker)
-  ├── Try: NVIDIA NIM API (meta/llama-3.2-11b-vision-instruct)
+  ├── Try: NVIDIA NIM API (nvidia/nemotron-3.5-bolt-e4b)
   │   ├── Success → reset circuit, return {content, provider: "nvidia"}
   │   └── Fail (timeout/429/5xx) → trip circuit (60s) & fail fast
-  ├── Try: Google Gemini API (gemini-2.0-flash)
+  ├── Try: Google Gemini API (gemini-2.5-flash)
   │   ├── Success → reset circuit, return {content, provider: "gemini"}
   │   └── Fail → trip circuit (60s) & fail fast
-  ├── Try: Groq API (llama-3.3-70b-versatile)
+  ├── Try: Groq API (qwen/qwen3.8-27b)
   │   ├── Success → reset circuit, return {content, provider: "groq"}
   │   └── Fail → trip circuit (60s), raise RuntimeError
   └── All failed → RuntimeError("All AI providers failed")

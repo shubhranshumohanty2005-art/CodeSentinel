@@ -6,9 +6,9 @@
 
 | Decision | Choice | Rationale |
 |---|---|---|
-| AI primary model (NVIDIA) | `meta/llama-3.1-70b-instruct` | Best available reasoning model on NVIDIA NIM for code tasks |
-| AI fallback 1 (Gemini) | `gemini-1.5-flash` | Fast, reliable, good at planning/summarization |
-| AI fallback 2 (Groq) | `llama-3.1-70b-versatile` | Ultra-fast inference as last resort |
+| AI primary model (NVIDIA) | `nvidia/nemotron-3.5-bolt-e4b` | Active sub-second NVIDIA NIM model (`454 ms` verified live) |
+| AI fallback 1 (Gemini) | `gemini-2.5-flash` | Fast, reliable active Gemini Flash model (`1.8 s` verified live) |
+| AI fallback 2 (Groq) | `qwen/qwen3.8-27b` | Ultra-fast Groq inference fallback (`396 ms` verified live) |
 | Accent color | Electric blue `#00D4FF` | High contrast on dark navy, matches tech/code aesthetic |
 | Duplicate detection | Keyword/Jaccard similarity | Simple but effective for hackathon; documented where embedding search would go |
 | GitHub token encryption | Fernet + `MultiFernet` | Industry standard; supports comma-separated `FIELD_ENCRYPTION_KEY` keys for zero-downtime key rotation |

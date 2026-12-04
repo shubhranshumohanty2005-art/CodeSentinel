@@ -201,8 +201,8 @@ def reset_all_circuits():
 
 @functools.lru_cache(maxsize=1)
 def get_nvidia_model():
-    """Return the preferred NVIDIA NIM model (optional discovery if AI_DISCOVER_MODELS=true)."""
-    default_model = "meta/llama-3.2-11b-vision-instruct"
+    """Return the preferred NVIDIA NIM model (override via NVIDIA_MODEL or AI_DISCOVER_MODELS=true)."""
+    default_model = os.getenv("NVIDIA_MODEL", "").strip() or "nvidia/nemotron-3.5-bolt-e4b"
     api_key = settings.NVIDIA_API_KEY
     if not api_key or os.getenv("AI_DISCOVER_MODELS", "false").lower() != "true":
         return default_model
@@ -215,9 +215,9 @@ def get_nvidia_model():
         if res.status_code == 200:
             models = [m['id'] for m in res.json().get('data', [])]
             prefs = [
-                "meta/llama-3.3-11b-vision-instruct",
-                "meta/llama-3.2-11b-vision-instruct",
-                "meta/llama-3.3-70b-instruct",
+                "nvidia/nemotron-3.5-bolt-e4b",
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "mistralai/mistral-large-4-1t-a52b",
             ]
             for p in prefs:
                 if p in models:
@@ -229,8 +229,8 @@ def get_nvidia_model():
 
 @functools.lru_cache(maxsize=1)
 def get_groq_model():
-    """Return the preferred Groq model (optional discovery if AI_DISCOVER_MODELS=true)."""
-    default_model = "llama-3.3-70b-versatile"
+    """Return the preferred Groq model (override via GROQ_MODEL or AI_DISCOVER_MODELS=true)."""
+    default_model = os.getenv("GROQ_MODEL", "").strip() or "qwen/qwen3.8-27b"
     api_key = settings.GROQ_API_KEY
     if not api_key or os.getenv("AI_DISCOVER_MODELS", "false").lower() != "true":
         return default_model
@@ -242,7 +242,7 @@ def get_groq_model():
         )
         if res.status_code == 200:
             models = [m['id'] for m in res.json().get('data', [])]
-            prefs = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+            prefs = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
             for p in prefs:
                 if p in models:
                     return p
@@ -253,8 +253,8 @@ def get_groq_model():
 
 @functools.lru_cache(maxsize=4)
 def get_gemini_model(api_key):
-    """Return the preferred Gemini Flash model (optional discovery if AI_DISCOVER_MODELS=true)."""
-    default_model = "gemini-2.0-flash"
+    """Return the preferred Gemini Flash model (override via GEMINI_MODEL or AI_DISCOVER_MODELS=true)."""
+    default_model = os.getenv("GEMINI_MODEL", "").strip() or "gemini-2.5-flash"
     if not api_key or os.getenv("AI_DISCOVER_MODELS", "false").lower() != "true":
         return default_model
     try:
@@ -264,7 +264,7 @@ def get_gemini_model(api_key):
         )
         if res.status_code == 200:
             models = [m['name'].replace('models/', '') for m in res.json().get('models', [])]
-            prefs = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash-latest", "gemini-1.5-flash"]
+            prefs = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite"]
             for p in prefs:
                 if p in models:
                     return p
@@ -334,7 +334,10 @@ def _call_nvidia(prompt, system=None, json_mode=False):
         kwargs["response_format"] = {"type": "json_object"}
 
     response = client.chat.completions.create(**kwargs)
-    return response.choices[0].message.content
+    content = response.choices[0].message.content
+    if not content:
+        raise RuntimeError("NVIDIA NIM returned empty content")
+    return content
 
 
 def _call_gemini(prompt, system=None, json_mode=False):
@@ -360,6 +363,8 @@ def _call_gemini(prompt, system=None, json_mode=False):
         contents=prompt,
         config=types.GenerateContentConfig(**config_kwargs),
     )
+    if not response.text:
+        raise RuntimeError("Gemini returned empty content")
     return response.text
 
 
@@ -385,7 +390,10 @@ def _call_groq(prompt, system=None, json_mode=False):
         kwargs["response_format"] = {"type": "json_object"}
 
     response = client.chat.completions.create(**kwargs)
-    return response.choices[0].message.content
+    content = response.choices[0].message.content
+    if not content:
+        raise RuntimeError("Groq returned empty content")
+    return content
 
 
 # Ordered fallback chain — late-bound so unittest.mock.patch works seamlessly.
