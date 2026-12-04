@@ -11,6 +11,8 @@ from apps.core.validation import (
     parse_repo_full_name,
     sanitize_repo_path,
     validate_git_ref,
+    require_ai_consent,
+    ConsentRequiredError,
     InputValidationError,
 )
 from apps.core.view_helpers import handle_domain_exception, error_payload_from_exception
@@ -24,12 +26,17 @@ logger = logging.getLogger(__name__)
 def generate_docs_view(request):
     """
     POST /api/docs/generate/
-    Body: { "repo": "owner/name", "mode": "readme"|"changelog", "base_ref?": "...", "head_ref?": "..." }
+    Body: { "repo": "owner/name", "mode": "readme"|"changelog", "base_ref?": "...", "head_ref?": "...", "ai_consent": true }
     """
     uid = getattr(request, 'user_id', None)
     if not uid:
         logger.warning("Docs generate: no user_id on request")
         return Response({'error': 'Not authenticated'}, status=401)
+
+    try:
+        require_ai_consent(request.data)
+    except ConsentRequiredError as exc:
+        return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
 
     mode = request.data.get('mode', 'readme')
     if mode not in ('readme', 'changelog'):

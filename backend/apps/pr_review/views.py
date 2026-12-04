@@ -11,6 +11,8 @@ from apps.core.validation import (
     parse_repo_full_name,
     parse_positive_int,
     validate_repo_id,
+    require_ai_consent,
+    ConsentRequiredError,
     InputValidationError,
 )
 from apps.core.view_helpers import handle_domain_exception, error_payload_from_exception
@@ -24,7 +26,7 @@ logger = logging.getLogger(__name__)
 def analyze_pr_view(request):
     """
     POST /api/pr-review/analyze/
-    Body: { "repo": "owner/name", "pr_number": 123 }
+    Body: { "repo": "owner/name", "pr_number": 123, "ai_consent": true }
     Supports SSE streaming when `?stream=true` or `Accept: text/event-stream`.
     """
     uid = getattr(request, 'user_id', None)
@@ -32,8 +34,11 @@ def analyze_pr_view(request):
         return Response({'error': 'Not authenticated'}, status=401)
 
     try:
+        require_ai_consent(request.data)
         owner, repo_name, repo_id = parse_repo_full_name(request.data.get('repo', ''))
         pr_number = parse_positive_int(request.data.get('pr_number'), 'pr_number')
+    except ConsentRequiredError as exc:
+        return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
     except InputValidationError as exc:
         return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 

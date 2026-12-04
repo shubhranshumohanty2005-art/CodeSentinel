@@ -11,6 +11,27 @@ class InputValidationError(ValueError):
     """Raised when user-supplied request fields fail validation."""
 
 
+class ConsentRequiredError(InputValidationError):
+    """Raised when explicit user AI processing consent is missing or false."""
+
+
+AI_CONSENT_VERSION = '2026-12-04'
+
+
+def require_ai_consent(data):
+    """Ensure request payload carries explicit `ai_consent: true` before invoking AI."""
+    if not isinstance(data, dict) or data.get('ai_consent') is not True:
+        raise ConsentRequiredError(
+            'Explicit consent is required before sending code or metadata to third-party AI providers.'
+        )
+    version = data.get('ai_consent_version') or AI_CONSENT_VERSION
+    consented_at = data.get('ai_consent_at') or ''
+    return {
+        'version': str(version)[:32],
+        'consented_at': str(consented_at)[:64],
+    }
+
+
 def parse_repo_full_name(repo_full):
     """Validate and split `owner/repo` into `(owner, repo_name, repo_id)`."""
     if not isinstance(repo_full, str):

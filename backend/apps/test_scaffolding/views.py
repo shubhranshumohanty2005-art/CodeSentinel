@@ -7,7 +7,13 @@ from apps.core import firestore_client as db
 from apps.core import metrics
 from apps.core.streaming import wants_stream, sse_job_response
 from apps.core.throttling import AIGenerationHourlyThrottle, AIGenerationDailyThrottle, IPBurstRateThrottle
-from apps.core.validation import parse_repo_full_name, sanitize_repo_path, InputValidationError
+from apps.core.validation import (
+    parse_repo_full_name,
+    sanitize_repo_path,
+    require_ai_consent,
+    ConsentRequiredError,
+    InputValidationError,
+)
 from apps.core.view_helpers import handle_domain_exception, error_payload_from_exception
 from . import services
 
@@ -19,7 +25,7 @@ logger = logging.getLogger(__name__)
 def generate_tests_view(request):
     """
     POST /api/test-scaffolding/generate/
-    Body: { "repo": "owner/name", "file_path": "src/utils.py", "function_name?": "my_func" }
+    Body: { "repo": "owner/name", "file_path": "src/utils.py", "function_name?": "my_func", "ai_consent": true }
     """
     uid = getattr(request, 'user_id', None)
     if not uid:
@@ -27,8 +33,11 @@ def generate_tests_view(request):
 
     function_name = request.data.get('function_name')
     try:
+        require_ai_consent(request.data)
         owner, repo_name, repo_id = parse_repo_full_name(request.data.get('repo', ''))
         file_path = sanitize_repo_path(request.data.get('file_path', ''), 'file_path')
+    except ConsentRequiredError as exc:
+        return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
     except InputValidationError as exc:
         return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 

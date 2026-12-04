@@ -7,7 +7,13 @@ from apps.core import firestore_client as db
 from apps.core import metrics
 from apps.core.streaming import wants_stream, sse_job_response
 from apps.core.throttling import AIGenerationHourlyThrottle, AIGenerationDailyThrottle, IPBurstRateThrottle
-from apps.core.validation import parse_repo_full_name, validate_repo_id, InputValidationError
+from apps.core.validation import (
+    parse_repo_full_name,
+    validate_repo_id,
+    require_ai_consent,
+    ConsentRequiredError,
+    InputValidationError,
+)
 from apps.core.view_helpers import handle_domain_exception, error_payload_from_exception
 from . import repo_health_agent
 
@@ -19,14 +25,17 @@ logger = logging.getLogger(__name__)
 def run_health_agent_view(request):
     """
     POST /api/agents/repo-health/run/
-    Body: { "repo": "owner/name" }
+    Body: { "repo": "owner/name", "ai_consent": true }
     """
     uid = getattr(request, 'user_id', None)
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
     try:
+        require_ai_consent(request.data)
         owner, repo_name, repo_id = parse_repo_full_name(request.data.get('repo', ''))
+    except ConsentRequiredError as exc:
+        return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
     except InputValidationError as exc:
         return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 

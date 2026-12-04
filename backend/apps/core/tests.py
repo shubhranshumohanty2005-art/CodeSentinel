@@ -263,13 +263,13 @@ class MultiUserIsolationAndSecurityTests(TestCase):
              patch('apps.core.firestore_client.get_github_token', return_value='ghp_test'):
             bad_repo = self.client.post(
                 '/api/pr-review/analyze/',
-                data='{"repo":"../etc/passwd","pr_number":1}',
+                data='{"repo":"../etc/passwd","pr_number":1,"ai_consent":true}',
                 content_type='application/json',
                 **self._auth_headers('user-a'),
             )
             bad_path = self.client.post(
                 '/api/test-scaffolding/generate/',
-                data='{"repo":"octo/app","file_path":"../../.env"}',
+                data='{"repo":"octo/app","file_path":"../../.env","ai_consent":true}',
                 content_type='application/json',
                 **self._auth_headers('user-a'),
             )
@@ -356,13 +356,13 @@ class RateLimitBudgetAndObservabilityTests(TestCase):
                 pass
             r1 = client.post(
                 '/api/pr-review/analyze/',
-                data='{"repo":"octo/app","pr_number":1}',
+                data='{"repo":"octo/app","pr_number":1,"ai_consent":true}',
                 content_type='application/json',
                 HTTP_AUTHORIZATION='Bearer tok-throttle',
             )
             r2 = client.post(
                 '/api/pr-review/analyze/',
-                data='{"repo":"octo/app","pr_number":1}',
+                data='{"repo":"octo/app","pr_number":1,"ai_consent":true}',
                 content_type='application/json',
                 HTTP_AUTHORIZATION='Bearer tok-throttle',
             )
@@ -435,3 +435,32 @@ class FirebaseAuthErrorClassificationTests(TestCase):
                 ok_res = client.get('/api/repos', HTTP_AUTHORIZATION='Bearer fresh-token')
             self.assertEqual(ok_res.status_code, 200)
             mock_verify.assert_called_once_with('fresh-token', check_revoked=False)
+
+
+class AiConsentRequirementTests(TestCase):
+    """Verify all 5 AI generation endpoints return HTTP 400 CONSENT_REQUIRED without explicit ai_consent=True."""
+
+    def test_all_ai_routes_reject_missing_or_false_consent(self):
+        client = Client()
+        endpoints = [
+            ('/api/pr-review/analyze/', {'repo': 'octo/app', 'pr_number': 1}),
+            ('/api/docs/generate/', {'repo': 'octo/app', 'mode': 'readme'}),
+            ('/api/bug-triage/analyze/', {'repo': 'octo/app', 'issue_number': 2}),
+            ('/api/test-scaffolding/generate/', {'repo': 'octo/app', 'file_path': 'src/app.py'}),
+            ('/api/agents/repo-health/run/', {'repo': 'octo/app'}),
+        ]
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'consent-u'}), \
+             patch('apps.core.throttling.AIGenerationHourlyThrottle.allow_request', return_value=True), \
+             patch('apps.core.throttling.AIGenerationDailyThrottle.allow_request', return_value=True):
+            for url, body in endpoints:
+                for extra in ({}, {'ai_consent': False}, {'ai_consent': 'true'}):
+                    import json as _json
+                    resp = client.post(
+                        url,
+                        data=_json.dumps({**body, **extra}),
+                        content_type='application/json',
+                        HTTP_AUTHORIZATION='Bearer tok-consent',
+                    )
+                    self.assertEqual(resp.status_code, 400, f'Expected 400 on {url} with {extra}')
+                    self.assertEqual(resp.json().get('code'), 'CONSENT_REQUIRED')

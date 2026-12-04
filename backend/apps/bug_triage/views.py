@@ -7,7 +7,13 @@ from apps.core import firestore_client as db
 from apps.core import metrics
 from apps.core.streaming import wants_stream, sse_job_response
 from apps.core.throttling import AIGenerationHourlyThrottle, AIGenerationDailyThrottle, IPBurstRateThrottle
-from apps.core.validation import parse_repo_full_name, parse_positive_int, InputValidationError
+from apps.core.validation import (
+    parse_repo_full_name,
+    parse_positive_int,
+    require_ai_consent,
+    ConsentRequiredError,
+    InputValidationError,
+)
 from apps.core.view_helpers import handle_domain_exception, error_payload_from_exception
 from . import services
 
@@ -19,15 +25,18 @@ logger = logging.getLogger(__name__)
 def analyze_issue_view(request):
     """
     POST /api/bug-triage/analyze/
-    Body: { "repo": "owner/name", "issue_number": 42 }
+    Body: { "repo": "owner/name", "issue_number": 42, "ai_consent": true }
     """
     uid = getattr(request, 'user_id', None)
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
     try:
+        require_ai_consent(request.data)
         owner, repo_name, repo_id = parse_repo_full_name(request.data.get('repo', ''))
         issue_number = parse_positive_int(request.data.get('issue_number'), 'issue_number')
+    except ConsentRequiredError as exc:
+        return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
     except InputValidationError as exc:
         return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 
