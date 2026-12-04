@@ -1,18 +1,22 @@
-name: Keep Alive
+name: Keep Alive & Health Smoke Check
 
-# Ping the backend lightweight health endpoint every 5 minutes to prevent
-# free-tier sleep/cold starts (Render spins down after 15 min of inactivity).
+# - Free-tier hosts (Render free): pings /api/health every 5 minutes to reduce cold starts.
+# - Always-warm hosts (Cloud Run --min-instances=1 / Render paid): set repository variable
+#   MIN_INSTANCES_ENABLED=true so the 5-minute keep-warm pings are skipped and only a
+#   daily / manual smoke check runs against /api/health.
 
 on:
   schedule:
     - cron: '*/5 * * * *'
+    - cron: '0 6 * * *'
   workflow_dispatch:
 
 jobs:
   ping:
+    if: ${{ vars.MIN_INSTANCES_ENABLED != 'true' || github.event.schedule == '0 6 * * *' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Ping backend health endpoint
+      - name: Smoke check backend /api/health
         env:
           HEALTH_URL: ${{ vars.BACKEND_HEALTH_URL || 'https://codesentinel-backend-nk87.onrender.com/api/health' }}
         run: |
@@ -20,7 +24,8 @@ jobs:
           response=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 "$HEALTH_URL" || true)
           echo "Response code: $response"
           if [ "$response" = "200" ]; then
-            echo "Backend is alive"
+            echo "Backend is healthy"
           else
-            echo "Backend returned $response (may be waking up from cold start)"
+            echo "Backend returned $response"
+            exit 1
           fi

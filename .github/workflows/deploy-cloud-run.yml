@@ -1,0 +1,74 @@
+name: Deploy Backend to Cloud Run
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/deploy-cloud-run.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  REGION: asia-south1
+  SERVICE_NAME: codesentinel-backend
+  AR_REPO: codesentinel
+
+jobs:
+  deploy:
+    if: ${{ vars.GCP_PROJECT_ID != '' && vars.GCP_WIF_PROVIDER != '' && vars.GCP_WIF_SERVICE_ACCOUNT != '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev --quiet
+
+      - name: Build and push backend image
+        env:
+          IMAGE: ${{ env.REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.AR_REPO }}/backend:${{ github.sha }}
+          IMAGE_LATEST: ${{ env.REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.AR_REPO }}/backend:latest
+        run: |
+          docker build -t "$IMAGE" -t "$IMAGE_LATEST" ./backend
+          docker push "$IMAGE"
+          docker push "$IMAGE_LATEST"
+
+      - name: Deploy to Cloud Run (asia-south1 Mumbai)
+        env:
+          IMAGE: ${{ env.REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.AR_REPO }}/backend:${{ github.sha }}
+        run: |
+          gcloud run deploy "${{ env.SERVICE_NAME }}" \
+            --image="$IMAGE" \
+            --region="${{ env.REGION }}" \
+            --platform=managed \
+            --allow-unauthenticated \
+            --port=8000 \
+            --cpu=1 \
+            --memory=512Mi \
+            --concurrency=8 \
+            --min-instances=1 \
+            --max-instances=4 \
+            --cpu-boost \
+            --timeout=120 \
+            --set-env-vars="DJANGO_DEBUG=False,DJANGO_ALLOWED_HOSTS=.run.app,FIREBASE_PROJECT_ID=${{ vars.FIREBASE_PROJECT_ID }},FIREBASE_RTDB_URL=${{ vars.FIREBASE_RTDB_URL }},CORS_ALLOWED_ORIGINS=https://code-sentinel-seven.vercel.app,GUNICORN_WORKERS=2,GUNICORN_THREADS=4,AI_PROVIDER_TIMEOUT=10" \
+            --set-secrets="DJANGO_SECRET_KEY=DJANGO_SECRET_KEY:latest,FIELD_ENCRYPTION_KEY=FIELD_ENCRYPTION_KEY:latest,REDIS_URL=REDIS_URL:latest,GITHUB_CLIENT_ID=GITHUB_CLIENT_ID:latest,GITHUB_CLIENT_SECRET=GITHUB_CLIENT_SECRET:latest,NVIDIA_API_KEY=NVIDIA_API_KEY:latest,GEMINI_API_KEY=GEMINI_API_KEY:latest,GROQ_API_KEY=GROQ_API_KEY:latest,FIREBASE_ADMIN_SDK_JSON=FIREBASE_ADMIN_SDK_JSON:latest"
+
+      - name: Smoke check /api/health
+        run: |
+          SERVICE_URL=$(gcloud run services describe "${{ env.SERVICE_NAME }}" --region="${{ env.REGION }}" --format='value(status.url)')
+          echo "Checking $SERVICE_URL/api/health"
+          curl -sf --max-time 30 "$SERVICE_URL/api/health"
