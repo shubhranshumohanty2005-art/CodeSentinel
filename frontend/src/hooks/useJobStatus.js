@@ -2,12 +2,12 @@ import { useState, useEffect } from 'react';
 import { subscribeToJobStatus } from '../firebase';
 import { useAuth } from './useAuth';
 
-export function useJobStatus(repoId, jobId) {
+export function useJobStatus(repoId, jobId, enabled = true) {
   const { user } = useAuth();
   const [status, setStatus] = useState(null);
 
   useEffect(() => {
-    if (!user?.uid || !repoId || !jobId) return;
+    if (!enabled || !user?.uid || !repoId || !jobId) return;
 
     const unsubscribe = subscribeToJobStatus(user.uid, repoId, jobId, (data) => {
       setStatus(data);
@@ -16,7 +16,7 @@ export function useJobStatus(repoId, jobId) {
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
     };
-  }, [user?.uid, repoId, jobId]);
+  }, [enabled, user?.uid, repoId, jobId]);
 
   return status;
 }

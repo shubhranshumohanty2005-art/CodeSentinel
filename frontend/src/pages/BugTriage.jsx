@@ -31,7 +31,7 @@ export default function BugTriage() {
   const [actionMsg, setActionMsg] = useState(null);
 
   const repoId = repo.replace('/', '_');
-  const rtdbStatus = useJobStatus(repoId, jobId);
+  const rtdbStatus = useJobStatus(repoId, jobId, loading && !streamStatus);
   const jobStatus = streamStatus || rtdbStatus;
 
   const handleAnalyze = async () => {

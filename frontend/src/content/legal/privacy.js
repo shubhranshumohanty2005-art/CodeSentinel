@@ -56,10 +56,12 @@ export const privacyContent = {
 | Service | Data Shared | Purpose | Privacy Policy |
 |---------|-------------|---------|----------------|
 | Firebase / Google Cloud | Account info, encrypted tokens, analysis results | Authentication, data storage | [Link](${C.firebasePrivacyUrl}) |
+| Upstash Redis | Short-lived repository lists, encrypted token cache, rate-limit counters | Ephemeral caching & rate limiting (fails open on quota) | [Upstash Privacy](https://upstash.com/trust/privacy.pdf) |
 | GitHub API | OAuth token, repo metadata, PRs, issues | Source code access | [Link](${C.githubPrivacyUrl}) |
 | NVIDIA NIM | Code snippets, PR diffs (primary AI provider) | AI-powered analysis | [Link](${C.nvidiaPrivacyUrl}) |
 | Google Gemini | Code snippets, PR diffs (fallback #1) | AI-powered analysis | [Link](${C.googlePrivacyUrl}) |
 | Groq | Code snippets, PR diffs (fallback #2) | AI-powered analysis | [Link](${C.groqPrivacyUrl}) |
+| Sentry (optional) | PII-scrubbed stack traces, hashed user ID | Error diagnostics & stability monitoring | [Sentry Privacy](https://sentry.io/privacy/) |
 
 **Important:** When you use any CodeSentinel tool, the relevant code content (PR diffs, file snippets, issue descriptions) is sent to one of the AI providers listed above for processing. The AI provider chain is NVIDIA NIM → Gemini → Groq; only one provider processes each request.`,
     },
