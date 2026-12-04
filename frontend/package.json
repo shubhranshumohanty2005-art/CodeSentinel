@@ -27,6 +27,9 @@
     "react-syntax-highlighter": "^16.1.2",
     "three": "^0.159.0"
   },
+  "overrides": {
+    "@grpc/grpc-js": "^1.14.7"
+  },
   "devDependencies": {
     "@types/react": "^18.2.0",
     "@vitejs/plugin-react": "^4.2.0",
