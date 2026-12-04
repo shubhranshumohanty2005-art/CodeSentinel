@@ -11,7 +11,7 @@
 | AI fallback 2 (Groq) | `llama-3.1-70b-versatile` | Ultra-fast inference as last resort |
 | Accent color | Electric blue `#00D4FF` | High contrast on dark navy, matches tech/code aesthetic |
 | Duplicate detection | Keyword/Jaccard similarity | Simple but effective for hackathon; documented where embedding search would go |
-| GitHub token encryption | Fernet symmetric encryption | Industry standard; key from `FIELD_ENCRYPTION_KEY` env var |
+| GitHub token encryption | Fernet + `MultiFernet` | Industry standard; supports comma-separated `FIELD_ENCRYPTION_KEY` keys for zero-downtime key rotation |
 | Redis cache TTL | 5m fresh + 30m SWR (`repos_swr`), 1h AI result caches | Balances freshness, stampede protection, and instant UI loads |
 | RTDB cleanup | Backend deletes job_status after Firestore write | Ensures RTDB stays ephemeral per spec |
 | WSGI concurrency | Gunicorn `gthread` (`2` workers × `8` threads, `preload_app=True`) | Supports 16 concurrent I/O handlers per container without gRPC/Firestore monkey-patching issues; matches Cloud Run `--concurrency=16` |
@@ -26,12 +26,16 @@
 
 ### Hosting & Region Strategy (Updated 2026-12-04)
 
-- The currently deployed backend (`codesentinel-backend-nk87.onrender.com`) runs on Render free tier in `oregon` (US-West). Measured live `/api/health` on 2026-12-04: pre-optimization cold start **31,146.4 ms**; post-optimization cold/first **1,077.1 ms**, warm `p50` **374.3 ms**, `p95` **873.4 ms** (`Server-Timing: total;dur=0.37–0.69` ms; remaining ~370 ms is Oregon RTT).
-- **Target hosting & cutover status (as of 2026-12-04):** Backend cutover to **Google Cloud Run (`asia-south1`, Mumbai)** via `.github/workflows/deploy-cloud-run.yml` is configured with `--min-instances=1`, `--max-instances=10`, `--concurrency=16`, `--cpu-boost`, deep `/api/health?deep=true` verification, and automatic previous-revision rollback (cutover date pending user cloud account execution).
-- **Upstash Redis plan sizing:** Upstash Free allows 10,000 commands/day (~200 active user analyses or ~1,500 `/api/repos` SWR requests/day with L1 LRU absorbing repeat checks). For public multi-user launch, **Upstash Pay-as-you-go** (`ap-south-1`, `\$0.20 / 100K commands`, supports 1,000+ concurrent connections) avoids hitting a hard 10K/day cap.
-- **Vercel plan note:** Vercel **Hobby** is strictly for personal/non-commercial projects (100 GB bandwidth/month, 6,000 build minutes/month). For public commercial or multi-user SaaS launch, upgrade to **Vercel Pro** (`\$20/seat/month`, 1 TB fast data transfer, commercial license).
-- `keep-alive.yml` skips 5-minute wakeup pings and switches to a daily/manual `/api/health` smoke check once `MIN_INSTANCES_ENABLED=true`.
-- Live Vercel (`https://code-sentinel-seven.vercel.app`) verified on 2026-12-04: entry JS **18.67 kB** (**6.19 kB** gzip, Brotli served with `Cache-Control: public, max-age=31536000, immutable`), CORS `Access-Control-Expose-Headers: Server-Timing, X-Response-Time-Ms, X-Cache-Status`.
+- **Cutover completed (2026-12-04):** Migrated off Render Free Oregon (`codesentinel-backend-nk87` + `codesentinel-redis`, both deleted) to **Render Free Singapore (`CodeSentinel-1` / `https://codesentinel-1-w52d.onrender.com`, hardened Docker container, `1×12` gthread)** + **Upstash Redis Free Mumbai (`ap-south-1`, `rediss://` TLS)** + **Vercel (`https://code-sentinel-seven.vercel.app`)**.
+- **Measured live `/api/health` latency comparison (`bench.mjs --runs 20` from India):**
+  - Previous Render Oregon (`us-west`): cold sleep **35,362 ms** (post-opt first **1,077.1 ms**), warm `p50` **328.7 ms**, `p95` **809.5 ms**.
+  - Current Render Singapore (`ap-southeast-1`) + Upstash Mumbai (`ap-south-1`): first **376.0 ms**, warm `p50` **141.7 ms**, `p95` **155.4 ms**, min **127.3 ms** (`Server-Timing` `0.41–0.60 ms`; `/api/health?deep=true` `redis: ok 79.7 ms`, `firebase: ok`).
+- **Keep-alive strategy:** **UptimeRobot** HTTP(s) monitor hitting `/api/health` every **5 minutes** acts as the primary keep-alive so the Render Free service avoids 15-minute idle sleep; `.github/workflows/keep-alive.yml` acts as a secondary check (`BACKEND_HEALTH_URL` set to Singapore).
+- **Render Free & Upstash Free capacity limits & upgrade triggers:**
+  - **Render Free (`$0/mo`, no card):** 512 MB RAM, 0.1 shared CPU, 1 container instance (no horizontal autoscale), 750 free instance-hours/month workspace quota (~720h/mo with one 24/7 service — do not run a second active Render web service). **Upgrade trigger:** Move to **Render Starter (`$7/mo`: 0.5 CPU, 512 MB, no spin-down)** or **Cloud Run Mumbai (`asia-south1`, `--min-instances=1 --max-instances=10`, requires GCP billing)** once concurrent traffic exceeds 1 container / 0.1 CPU or approaches 750h/mo.
+  - **Upstash Redis Free (`$0/mo`, `ap-south-1`):** 10,000 commands/day (~200 active user analyses or ~1,500 `/api/repos` SWR requests/day with L1 LRU absorbing repeat checks). **Upgrade trigger:** Switch to **Upstash Pay-as-you-go (`\$0.20 / 100K commands`)** when daily commands approach 10K.
+  - **Vercel Hobby (`$0/mo`):** Personal/non-commercial projects only (100 GB bandwidth/mo). Upgrade to **Vercel Pro (`\$20/seat/mo`)** before commercial launch.
+- Live Vercel (`https://code-sentinel-seven.vercel.app`) verified on 2026-12-04: entry JS **~18.9 kB** (`6.3 kB` gz, Brotli served with `Cache-Control: public, max-age=31536000, immutable`), CORS `Access-Control-Expose-Headers: Server-Timing, X-Response-Time-Ms, X-Cache-Status, X-Request-ID, Retry-After`, `/login`, `/status`, `/privacy`, `/terms` verified with **0 console errors**.
 
 ### Tool Substitutions
 
@@ -72,7 +76,7 @@
 - `.env` file is in `.gitignore`
 - GitHub tokens encrypted at rest in Firestore
 - Firebase ID tokens verified on every backend request
-- **WARNING**: The `.env.example` file contains the user's actual API keys for convenience during the hackathon. In production, these should be replaced with placeholders.
+- `.env.example` contains placeholder templates only; real `.env` and `backend/firebase-service-account.json` are excluded via `.gitignore` and have zero commits in git history.
 
 ### CI/CD
 

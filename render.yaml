@@ -1,35 +1,35 @@
 # ============================================================
-# Render Blueprint — CodeSentinel
+# Render Blueprint — CodeSentinel (Singapore + External Upstash Redis)
 # https://docs.render.com/infrastructure-as-code
-#
-# Deploy:  Push to main → Render auto-deploys via Blueprint
-#          Or manually: Dashboard → New → Blueprint → point to this repo
 # ============================================================
 
 services:
-  # ── Backend (Django + Gunicorn) ─────────────────────────
+  # ── Backend (Django + Gunicorn in hardened Docker container) ──
   - type: web
-    name: codesentinel-backend
-    runtime: python
+    name: CodeSentinel-1
+    runtime: docker
     region: singapore
     plan: free
-    rootDir: backend
-    buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn codesentinel.wsgi:application -c gunicorn.conf.py
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
     healthCheckPath: /api/health
     envVars:
-      - key: PYTHON_VERSION
-        value: "3.11.9"
       - key: DJANGO_SECRET_KEY
         generateValue: true
       - key: DJANGO_DEBUG
         value: "False"
       - key: DJANGO_ALLOWED_HOSTS
         value: ".onrender.com"
+      - key: CORS_ALLOWED_ORIGINS
+        value: "https://code-sentinel-seven.vercel.app,http://localhost:5173,http://127.0.0.1:5173"
+      - key: GUNICORN_WORKERS
+        value: "1"
+      - key: GUNICORN_THREADS
+        value: "12"
       - key: FIREBASE_PROJECT_ID
-        sync: false  # set manually in Render dashboard
-      - key: FIREBASE_ADMIN_SDK_JSON_PATH
-        sync: false
+        sync: false  # set manually in Render dashboard (devlog-ai-a07cf)
+      - key: FIREBASE_ADMIN_SDK_JSON
+        sync: false  # raw service-account JSON
       - key: FIREBASE_RTDB_URL
         sync: false
       - key: NVIDIA_API_KEY
@@ -39,18 +39,15 @@ services:
       - key: GROQ_API_KEY
         sync: false
       - key: FIELD_ENCRYPTION_KEY
-        sync: false
+        sync: false  # supports comma-separated MultiFernet keys for rotation
       - key: GITHUB_CLIENT_ID
         sync: false
       - key: GITHUB_CLIENT_SECRET
         sync: false
       - key: REDIS_URL
-        fromService:
-          name: codesentinel-redis
-          type: redis
-          property: connectionString
+        sync: false  # Upstash Redis Mumbai (ap-south-1): rediss://default:<token>@<endpoint>.upstash.io:6379
 
-  # ── Frontend (Vite Static Site) ─────────────────────────
+  # ── Optional Frontend Static Site (Primary production runs on Vercel) ──
   - type: web
     name: codesentinel-frontend
     runtime: static
@@ -65,7 +62,6 @@ services:
         name: Cache-Control
         value: public, max-age=31536000, immutable
     routes:
-      # SPA fallback — all routes serve index.html
       - type: rewrite
         source: /*
         destination: /index.html
@@ -74,7 +70,7 @@ services:
         value: "20"
       - key: VITE_API_BASE_URL
         fromService:
-          name: codesentinel-backend
+          name: CodeSentinel-1
           type: web
           envVarKey: RENDER_EXTERNAL_URL
       - key: VITE_FIREBASE_API_KEY
@@ -93,11 +89,3 @@ services:
         sync: false
       - key: VITE_GITHUB_CLIENT_ID
         sync: false
-
-  # ── Redis ───────────────────────────────────────────────
-  - type: redis
-    name: codesentinel-redis
-    region: singapore
-    plan: free
-    maxmemoryPolicy: allkeys-lru
-    ipAllowList: []  # internal only

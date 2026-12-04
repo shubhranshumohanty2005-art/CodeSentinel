@@ -1,6 +1,6 @@
-# CodeSentinel Backend Migration Checklist (Render Oregon -> Cloud Run Mumbai `asia-south1`)
+# CodeSentinel Backend Migration Checklist (Optional Upgrade -> Cloud Run Mumbai `asia-south1`)
 
-Follow these steps in order to cut over from Render Free (Oregon, ~329 ms warm RTT, ~35 s sleep cold starts) to Google Cloud Run (`asia-south1`, `--min-instances=1`).
+> **Current Production Status (2026-12-04):** Backend cut over from Render Oregon (`codesentinel-backend-nk87`, retired/deleted) to **Render Free Singapore (`CodeSentinel-1` / `https://codesentinel-1-w52d.onrender.com`, `141.7 ms` warm p50)** paired with **Upstash Redis Mumbai (`ap-south-1`, `rediss://`)** and **UptimeRobot 5-minute keep-alive**. Follow steps 2+ below if/when upgrading from Render Free to Google Cloud Run (`asia-south1`, `--min-instances=1`).
 
 1. **Provision Upstash Redis (Mumbai `ap-south-1` or Singapore `ap-southeast-1`)**
    - In the [Upstash Console](https://console.upstash.com/), create a Redis database in `ap-south-1` (closest to Cloud Run `asia-south1`) or `ap-southeast-1` with TLS enabled.
