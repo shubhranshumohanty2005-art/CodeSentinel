@@ -429,23 +429,8 @@ function Wordmark() {
 
   // Create text using simple box geometry letters as silhouette
   // Each letter is a group of thin boxes
-  const letterWidth = 1.1;
   const letterHeight = 2.0;
   const thickness = 0.06;
-  const spacing = 0.15;
-
-  // Simplified geometric letter outlines for "KAGE"
-  // Using basic box primitives to create letter shapes
-  const letters = useMemo(() => {
-    const mat = new THREE.MeshStandardMaterial({
-      color: BONE,
-      transparent: true,
-      opacity: 0.04,
-      roughness: 1,
-      metalness: 0,
-    });
-    return mat;
-  }, []);
 
   return (
     <group ref={groupRef} position={[0, -0.3, -8]} scale={[1.8, 1.8, 1]}>

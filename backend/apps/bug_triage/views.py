@@ -109,7 +109,11 @@ def apply_labels_view(request):
     token = db.get_github_token(uid)
     if not token:
         return Response(
-            {'error': 'GitHub token not found. Please reconnect GitHub.', 'code': 'GITHUB_TOKEN_MISSING', 'reconnect': True},
+            {
+                'error': 'GitHub token not found. Please reconnect GitHub.',
+                'code': 'GITHUB_TOKEN_MISSING',
+                'reconnect': True,
+            },
             status=401,
         )
 

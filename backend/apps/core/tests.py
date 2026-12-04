@@ -96,7 +96,10 @@ class FirebaseAuthCacheTests(TestCase):
                 verify_firebase_token('tok-rev', check_revoked=True)
 
         self.assertEqual(fake_auth.verify_id_token.call_count, 2)
-        self.assertEqual(fake_auth.verify_id_token.call_args_list[1][1], {'clock_skew_seconds': 10, 'check_revoked': True})
+        self.assertEqual(
+            fake_auth.verify_id_token.call_args_list[1][1],
+            {'clock_skew_seconds': 10, 'check_revoked': True},
+        )
         mock_del.assert_called_once()
 
         client = Client()
@@ -109,7 +112,9 @@ class FirebaseAuthCacheTests(TestCase):
         mock_v.assert_called_once_with('tok-abc', check_revoked=True)
 
     def test_firebase_credential_source_file_and_raw_env_fallback(self):
-        import json, os, tempfile
+        import json
+        import os
+        import tempfile
         import apps.core.firebase_auth as fb_mod
 
         fake_creds = MagicMock()
@@ -127,7 +132,12 @@ class FirebaseAuthCacheTests(TestCase):
         try:
             # 1) Existing file path wins
             fb_mod._firebase_app = None
-            with self.settings(FIREBASE_ADMIN_SDK_JSON_PATH=tmp_path, FIREBASE_ADMIN_SDK_JSON='{"project_id":"p2"}', FIREBASE_PROJECT_ID='p1', FIREBASE_RTDB_URL=''), \
+            with self.settings(
+                     FIREBASE_ADMIN_SDK_JSON_PATH=tmp_path,
+                     FIREBASE_ADMIN_SDK_JSON='{"project_id":"p2"}',
+                     FIREBASE_PROJECT_ID='p1',
+                     FIREBASE_RTDB_URL='',
+                 ), \
                  patch.dict(sys.modules, {'firebase_admin': fake_fb}), \
                  self.assertLogs('apps.core.firebase_auth', level='INFO') as cm:
                 fb_mod._get_firebase_app()
@@ -137,7 +147,12 @@ class FirebaseAuthCacheTests(TestCase):
             # 2) Missing file path falls back to FIREBASE_ADMIN_SDK_JSON env var
             fb_mod._firebase_app = None
             fake_creds.Certificate.reset_mock()
-            with self.settings(FIREBASE_ADMIN_SDK_JSON_PATH='/nonexistent/sa.json', FIREBASE_ADMIN_SDK_JSON='{"project_id":"p2"}', FIREBASE_PROJECT_ID='p1', FIREBASE_RTDB_URL=''), \
+            with self.settings(
+                     FIREBASE_ADMIN_SDK_JSON_PATH='/nonexistent/sa.json',
+                     FIREBASE_ADMIN_SDK_JSON='{"project_id":"p2"}',
+                     FIREBASE_PROJECT_ID='p1',
+                     FIREBASE_RTDB_URL='',
+                 ), \
                  patch.dict(sys.modules, {'firebase_admin': fake_fb}), \
                  self.assertLogs('apps.core.firebase_auth', level='INFO') as cm:
                 fb_mod._get_firebase_app()
@@ -182,7 +197,10 @@ class GithubTokenCacheTests(TestCase):
             encrypted = db.encrypt_github_token('ghp_secret123')
             with patch('apps.core.firestore_client.cache_get_json', return_value=None), \
                  patch('apps.core.firestore_client.cache_set_json', return_value=True), \
-                 patch('apps.core.firestore_client.get_user', return_value={'githubTokenEncrypted': encrypted}) as mock_get_user:
+                 patch(
+                     'apps.core.firestore_client.get_user',
+                     return_value={'githubTokenEncrypted': encrypted},
+                 ) as mock_get_user:
                 t1 = db.get_github_token('u-cache-test')
                 t2 = db.get_github_token('u-cache-test')
 
@@ -429,9 +447,15 @@ class FirebaseAuthErrorClassificationTests(TestCase):
                 self.assertEqual(res.json()['code'], expected_code)
 
             # Subsequent call with a refreshed token succeeds cleanly
-            with patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'refreshed-u'}) as mock_verify, \
+            with patch(
+                     'apps.core.firebase_auth.verify_firebase_token',
+                     return_value={'uid': 'refreshed-u'},
+                 ) as mock_verify, \
                  patch('apps.core.firestore_client.get_github_token', return_value='gho_valid'), \
-                 patch('apps.github_integration.services.get_repos_for_user', return_value={'repos': [], 'cache_status': 'MISS'}):
+                 patch(
+                     'apps.github_integration.services.get_repos_for_user',
+                     return_value={'repos': [], 'cache_status': 'MISS'},
+                 ):
                 ok_res = client.get('/api/repos', HTTP_AUTHORIZATION='Bearer fresh-token')
             self.assertEqual(ok_res.status_code, 200)
             mock_verify.assert_called_once_with('fresh-token', check_revoked=False)
@@ -550,7 +574,10 @@ class FirestoreL1CacheAndIOCounterTests(TestCase):
         client = Client()
         with self.assertLogs('codesentinel.timing', level='INFO') as cm, \
              patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-log'}), \
-             patch('apps.core.views.db.get_user', side_effect=lambda uid: (record_fs_io(reads=2, writes=1) or {'uid': uid})):
+             patch(
+                 'apps.core.views.db.get_user',
+                 side_effect=lambda uid: (record_fs_io(reads=2, writes=1) or {'uid': uid}),
+             ):
             resp = client.get('/api/auth/me/', HTTP_AUTHORIZATION='Bearer tok-log')
 
         self.assertEqual(resp.status_code, 200)
@@ -580,14 +607,39 @@ class SyntheticMultiUserEndToEndIsolationTests(TestCase):
         with self.settings(DEBUG=False), \
              patch('apps.core.firebase_auth.verify_firebase_token', side_effect=fake_verify), \
              patch('apps.core.firestore_client.get_github_token', side_effect=fake_get_gh), \
-             patch('apps.github_integration.views.db.connect_repo', side_effect=lambda uid, rid, data: seen_calls.append(('connect', uid, rid))), \
-             patch('apps.github_integration.views.db.disconnect_repo', side_effect=lambda uid, rid: seen_calls.append(('disconnect', uid, rid))), \
+             patch(
+                 'apps.github_integration.views.db.connect_repo',
+                 side_effect=lambda uid, rid, data: seen_calls.append(('connect', uid, rid)),
+             ), \
+             patch(
+                 'apps.github_integration.views.db.disconnect_repo',
+                 side_effect=lambda uid, rid: seen_calls.append(('disconnect', uid, rid)),
+             ), \
              patch('apps.github_integration.services.update_repo_connection_in_cache'), \
-             patch('apps.pr_review.views.db.get_pr_review', side_effect=lambda rid, pr, uid=None: saved_pr_reports.get((uid, rid, pr))), \
-             patch('apps.pr_review.services.post_review_to_github', side_effect=lambda tok, o, r, pr, rep: seen_calls.append(('post_pr', tok, o, r, pr))), \
-             patch('apps.docs_generator.services.commit_docs_to_github', side_effect=lambda tok, o, r, fp, c, m: seen_calls.append(('commit_docs', tok, o, r, fp)) or {'ok': True}), \
-             patch('apps.bug_triage.services.apply_labels_to_github', side_effect=lambda tok, o, r, num, lbl: seen_calls.append(('labels', tok, o, r, num))), \
-             patch('apps.test_scaffolding.services.commit_test_to_github', side_effect=lambda tok, o, r, tp, c, m: seen_calls.append(('commit_test', tok, o, r, tp)) or {'ok': True}):
+             patch(
+                 'apps.pr_review.views.db.get_pr_review',
+                 side_effect=lambda rid, pr, uid=None: saved_pr_reports.get((uid, rid, pr)),
+             ), \
+             patch(
+                 'apps.pr_review.services.post_review_to_github',
+                 side_effect=lambda tok, o, r, pr, rep: seen_calls.append(('post_pr', tok, o, r, pr)),
+             ), \
+             patch(
+                 'apps.docs_generator.services.commit_docs_to_github',
+                 side_effect=lambda tok, o, r, fp, c, m: (
+                     seen_calls.append(('commit_docs', tok, o, r, fp)) or {'ok': True}
+                 ),
+             ), \
+             patch(
+                 'apps.bug_triage.services.apply_labels_to_github',
+                 side_effect=lambda tok, o, r, num, lbl: seen_calls.append(('labels', tok, o, r, num)),
+             ), \
+             patch(
+                 'apps.test_scaffolding.services.commit_test_to_github',
+                 side_effect=lambda tok, o, r, tp, c, m: (
+                     seen_calls.append(('commit_test', tok, o, r, tp)) or {'ok': True}
+                 ),
+             ):
 
             # Connect / disconnect bind strictly to caller uid
             r1 = client.post(
@@ -638,7 +690,11 @@ class SyntheticMultiUserEndToEndIsolationTests(TestCase):
             )
             r7 = client.post(
                 '/api/test-scaffolding/commit/',
-                data=_json.dumps({'repo': 'beta/repo', 'test_path': 'tests/test_a.py', 'content': 'def test_x(): pass'}),
+                data=_json.dumps({
+                    'repo': 'beta/repo',
+                    'test_path': 'tests/test_a.py',
+                    'content': 'def test_x(): pass',
+                }),
                 content_type='application/json',
                 HTTP_AUTHORIZATION='Bearer tok-b',
             )
@@ -667,7 +723,10 @@ class SyntheticMultiUserEndToEndIsolationTests(TestCase):
                 self.assertEqual(me_res.status_code, 404)
 
                 with patch('apps.core.firestore_client.get_github_token', return_value='gho_new0'), \
-                     patch('apps.github_integration.github_client.list_user_repos_page', return_value=([], '"e0"', False, 200)):
+                     patch(
+                         'apps.github_integration.github_client.list_user_repos_page',
+                         return_value=([], '"e0"', False, 200),
+                     ):
                     zero_res = client.get('/api/repos', HTTP_AUTHORIZATION='Bearer tok-new-0')
                 self.assertEqual(zero_res.status_code, 200)
                 self.assertEqual(zero_res.json()['repos'], [])

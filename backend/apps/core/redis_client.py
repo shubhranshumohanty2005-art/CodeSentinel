@@ -111,7 +111,7 @@ def cache_mget_json(keys):
             raw_values = client.mget(keys)
         return {
             k: json.loads(v)
-            for k, v in zip(keys, raw_values)
+            for k, v in zip(keys, raw_values, strict=False)
             if v is not None
         }
     except Exception as e:

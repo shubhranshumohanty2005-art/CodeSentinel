@@ -114,7 +114,10 @@ def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progre
     issue_title = issue.get('title', '')
     issue_body = truncate_text(issue.get('body', ''), 8000)
 
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 35, 'Analyzing file references & duplicates...', uid=uid)
+    _report_progress(
+        repo_id, job_id, progress_cb, 'fetching_diff', 35,
+        'Analyzing file references & duplicates...', uid=uid,
+    )
 
     file_paths = _extract_file_paths(issue_body)
     file_authors = _find_file_authors(token, owner, repo, file_paths) if file_paths else {}
