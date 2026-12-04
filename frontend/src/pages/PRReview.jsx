@@ -1,48 +1,72 @@
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
-import Loader, { ProgressBar } from '../components/shared/Loader';
+import { ProgressBar } from '../components/shared/Loader';
 import Badge from '../components/shared/Badge';
 import RiskScoreGauge from '../components/shared/RiskScoreGauge';
 import EmptyState from '../components/shared/EmptyState';
 import SkeletonLoader from '../components/shared/SkeletonLoader';
 import RepoSelect from '../components/shared/RepoSelect';
 import ErrorNotice from '../components/shared/ErrorNotice';
+import ConsentCheckbox from '../components/shared/ConsentCheckbox';
 import { analyzePR, postPRToGithub } from '../api/client';
 import { useJobStatus } from '../hooks/useJobStatus';
 import { useRepos } from '../hooks/useRepos';
+import { useAiConsent } from '../hooks/useAiConsent';
+import { validatePositiveNumberInput } from '../utils/aiConsent';
 
 export default function PRReview() {
   const { repos, loading: reposLoading, error: reposError, errorDetails: reposErrorDetails, fetchRepos } = useRepos();
+  const { consented, consentRecord, setConsented } = useAiConsent();
+  const consentRef = useRef(null);
+
   const [repo, setRepo] = useState('');
   const [prNumber, setPrNumber] = useState('');
+  const [fieldErrors, setFieldErrors] = useState({});
   const [loading, setLoading] = useState(false);
   const [report, setReport] = useState(null);
   const [error, setError] = useState(null);
   const [jobId, setJobId] = useState(null);
   const [streamStatus, setStreamStatus] = useState(null);
   const [posting, setPosting] = useState(false);
-  const [aiConsent, setAiConsent] = useState(() => {
-    try {
-      return window.localStorage?.getItem('cs_ai_diff_consent') === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [actionMsg, setActionMsg] = useState(null);
 
   const repoId = repo.replace('/', '_');
   const rtdbStatus = useJobStatus(repoId, jobId);
   const jobStatus = streamStatus || rtdbStatus;
 
   const handleAnalyze = async () => {
-    if (!repo || !prNumber || !aiConsent) return;
+    const nextErrors = {};
+    if (!repo) {
+      nextErrors.repo = 'Please select a repository from the dropdown.';
+    }
+    const prErr = validatePositiveNumberInput(prNumber, 'PR number');
+    if (prErr) {
+      nextErrors.prNumber = prErr;
+    }
+    if (!consented) {
+      nextErrors.consent = 'Please tick the AI consent box before running PR analysis.';
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      if (nextErrors.consent && consentRef.current) {
+        consentRef.current.focus();
+        consentRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      }
+      return;
+    }
+
+    setFieldErrors({});
     setLoading(true);
     setError(null);
+    setActionMsg(null);
     setReport(null);
     setStreamStatus({ status: 'queued', percent: 5, message: 'Starting PR review...' });
 
     try {
-      const res = await analyzePR(repo, parseInt(prNumber), {
+      const res = await analyzePR(repo, parseInt(prNumber, 10), {
+        consent: consentRecord,
         onProgress: (p) => setStreamStatus(p),
       });
       setReport(res.data.report);
@@ -58,11 +82,12 @@ export default function PRReview() {
 
   const handlePostToGithub = async () => {
     setPosting(true);
+    setActionMsg(null);
     try {
-      await postPRToGithub(repo, parseInt(prNumber));
-      alert('Review posted to GitHub successfully!');
+      await postPRToGithub(repo, parseInt(prNumber, 10));
+      setActionMsg({ type: 'success', text: 'Review posted to GitHub successfully!' });
     } catch (e) {
-      alert(e.message || 'Failed to post review');
+      setActionMsg({ type: 'error', text: e.message || 'Failed to post review' });
     } finally {
       setPosting(false);
     }
@@ -82,44 +107,54 @@ export default function PRReview() {
               errorDetails={reposErrorDetails}
               onRetry={fetchRepos}
               value={repo}
-              onChange={setRepo}
+              onChange={(val) => {
+                setRepo(val);
+                if (fieldErrors.repo) setFieldErrors((p) => ({ ...p, repo: null }));
+              }}
               perfMarkName="pr-review-repos-dropdown-render"
             />
+            {fieldErrors.repo && (
+              <p role="alert" className="text-xs text-red-300 mt-1.5">{fieldErrors.repo}</p>
+            )}
           </div>
           <div>
-            <label className="text-xs text-white/40 mb-1 block">PR Number</label>
+            <label htmlFor="pr-number-input" className="text-xs text-white/40 mb-1 block">PR Number</label>
             <input
-              type="number"
+              id="pr-number-input"
+              type="text"
+              inputMode="numeric"
               placeholder="#123"
               value={prNumber}
-              onChange={(e) => setPrNumber(e.target.value)}
+              aria-invalid={Boolean(fieldErrors.prNumber)}
+              onChange={(e) => {
+                setPrNumber(e.target.value);
+                if (fieldErrors.prNumber) setFieldErrors((p) => ({ ...p, prNumber: null }));
+              }}
               className="glass-input w-full"
             />
+            {fieldErrors.prNumber && (
+              <p role="alert" className="text-xs text-red-300 mt-1.5">{fieldErrors.prNumber}</p>
+            )}
           </div>
         </div>
-        <label className="flex items-start gap-2.5 mt-4 text-xs text-white/60 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={aiConsent}
-            onChange={(e) => {
-              const checked = e.target.checked;
-              setAiConsent(checked);
-              try {
-                window.localStorage?.setItem('cs_ai_diff_consent', checked ? 'true' : 'false');
-              } catch {
-                // ignore storage errors
-              }
-            }}
-            className="mt-0.5 accent-accent"
-          />
-          <span>
-            I consent to sending this pull request&apos;s diffs and metadata to third-party AI providers
-            (NVIDIA NIM, Google Gemini, or Groq) for analysis (not used for model training).
-          </span>
-        </label>
+
+        <ConsentCheckbox
+          className="mt-4"
+          checked={consented}
+          inputRef={consentRef}
+          error={fieldErrors.consent}
+          onChange={(checked) => {
+            setConsented(checked);
+            if (checked && fieldErrors.consent) {
+              setFieldErrors((p) => ({ ...p, consent: null }));
+            }
+          }}
+        />
+
         <button
+          type="button"
           onClick={handleAnalyze}
-          disabled={loading || !repo || !prNumber || !aiConsent}
+          disabled={loading}
           className="btn-accent mt-4 disabled:opacity-50"
         >
           {loading ? 'Analyzing...' : 'Analyze PR'}
@@ -147,7 +182,6 @@ export default function PRReview() {
       {/* Results */}
       {report && (
         <div className="space-y-6">
-          {/* Summary row */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <GlassCard className="flex justify-center">
               <RiskScoreGauge score={report.riskScore || 0} />
@@ -164,11 +198,11 @@ export default function PRReview() {
             </GlassCard>
           </div>
 
-          {/* Comments */}
           <GlassCard>
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-lg font-semibold text-white">Review Comments</h3>
               <button
+                type="button"
                 onClick={handlePostToGithub}
                 disabled={posting}
                 className="btn-ghost text-sm disabled:opacity-50"
@@ -176,6 +210,14 @@ export default function PRReview() {
                 {posting ? 'Posting...' : '📤 Post to GitHub'}
               </button>
             </div>
+            {actionMsg && (
+              <p
+                role="alert"
+                className={`text-xs mb-3 ${actionMsg.type === 'success' ? 'text-green-400' : 'text-red-300'}`}
+              >
+                {actionMsg.text}
+              </p>
+            )}
             {report.comments?.length === 0 ? (
               <EmptyState icon="✅" title="No issues found" message="This PR looks clean!" />
             ) : (

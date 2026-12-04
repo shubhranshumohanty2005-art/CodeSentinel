@@ -1,7 +1,8 @@
 import axios from 'axios';
-import { getIdToken } from '../firebase';
+import { auth, getIdToken } from '../firebase';
 import { clearPersistedQueryCache } from '../queryClient';
 import { isFirebaseAuth401, retryWithFreshToken } from '../utils/authRetry';
+import { AI_CONSENT_VERSION, readAiConsent } from '../utils/aiConsent';
 
 // Direct backend URL in production (no serverless proxy hop)
 const DEFAULT_PROD_API = 'https://codesentinel-1-w52d.onrender.com/api';
@@ -201,12 +202,23 @@ async function streamPost(path, body, { onProgress } = {}) {
   return { data: finalResult };
 }
 
+function withAiConsent(body, opts) {
+  const consentRecord = opts?.consent || readAiConsent(auth.currentUser?.uid);
+  return {
+    ...body,
+    ai_consent: Boolean(consentRecord?.consented),
+    ai_consent_version: consentRecord?.version || AI_CONSENT_VERSION,
+    ai_consent_at: consentRecord?.timestamp || '',
+  };
+}
+
 // ── PR Review ─────────────────────────────────────────
 export function analyzePR(repo, prNumber, opts) {
+  const payload = withAiConsent({ repo, pr_number: prNumber }, opts);
   if (opts?.onProgress) {
-    return streamPost('/pr-review/analyze/', { repo, pr_number: prNumber }, opts);
+    return streamPost('/pr-review/analyze/', payload, opts);
   }
-  return apiClient.post('/pr-review/analyze/', { repo, pr_number: prNumber });
+  return apiClient.post('/pr-review/analyze/', payload);
 }
 
 export function postPRToGithub(repo, prNumber) {
@@ -219,10 +231,11 @@ export function getPRReport(repoId, prNumber) {
 
 // ── Docs Generator ────────────────────────────────────
 export function generateDocs(repo, mode, baseRef, headRef, opts) {
+  const payload = withAiConsent({ repo, mode, base_ref: baseRef, head_ref: headRef }, opts);
   if (opts?.onProgress) {
-    return streamPost('/docs/generate/', { repo, mode, base_ref: baseRef, head_ref: headRef }, opts);
+    return streamPost('/docs/generate/', payload, opts);
   }
-  return apiClient.post('/docs/generate/', { repo, mode, base_ref: baseRef, head_ref: headRef });
+  return apiClient.post('/docs/generate/', payload);
 }
 
 export function commitDocs(repo, filePath, content, message) {
@@ -231,10 +244,11 @@ export function commitDocs(repo, filePath, content, message) {
 
 // ── Bug Triage ────────────────────────────────────────
 export function analyzeIssue(repo, issueNumber, opts) {
+  const payload = withAiConsent({ repo, issue_number: issueNumber }, opts);
   if (opts?.onProgress) {
-    return streamPost('/bug-triage/analyze/', { repo, issue_number: issueNumber }, opts);
+    return streamPost('/bug-triage/analyze/', payload, opts);
   }
-  return apiClient.post('/bug-triage/analyze/', { repo, issue_number: issueNumber });
+  return apiClient.post('/bug-triage/analyze/', payload);
 }
 
 export function applyLabels(repo, issueNumber, labels) {
@@ -243,14 +257,13 @@ export function applyLabels(repo, issueNumber, labels) {
 
 // ── Test Scaffolding ──────────────────────────────────
 export function generateTests(repo, filePath, functionName, opts) {
-  if (opts?.onProgress) {
-    return streamPost('/test-scaffolding/generate/', {
-      repo, file_path: filePath, function_name: functionName,
-    }, opts);
-  }
-  return apiClient.post('/test-scaffolding/generate/', {
+  const payload = withAiConsent({
     repo, file_path: filePath, function_name: functionName,
-  });
+  }, opts);
+  if (opts?.onProgress) {
+    return streamPost('/test-scaffolding/generate/', payload, opts);
+  }
+  return apiClient.post('/test-scaffolding/generate/', payload);
 }
 
 export function commitTest(repo, testPath, content, message) {
@@ -261,10 +274,11 @@ export function commitTest(repo, testPath, content, message) {
 
 // ── Agents ────────────────────────────────────────────
 export function runHealthAgent(repo, opts) {
+  const payload = withAiConsent({ repo }, opts);
   if (opts?.onProgress) {
-    return streamPost('/agents/repo-health/run/', { repo }, opts);
+    return streamPost('/agents/repo-health/run/', payload, opts);
   }
-  return apiClient.post('/agents/repo-health/run/', { repo });
+  return apiClient.post('/agents/repo-health/run/', payload);
 }
 
 export function getHealthReport(repoId) {

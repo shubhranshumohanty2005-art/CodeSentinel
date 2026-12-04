@@ -1,48 +1,74 @@
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
-import Loader, { ProgressBar } from '../components/shared/Loader';
+import { ProgressBar } from '../components/shared/Loader';
 import EmptyState from '../components/shared/EmptyState';
 import SkeletonLoader from '../components/shared/SkeletonLoader';
 import RepoSelect from '../components/shared/RepoSelect';
+import ErrorNotice from '../components/shared/ErrorNotice';
+import ConsentCheckbox from '../components/shared/ConsentCheckbox';
 import { generateDocs, commitDocs } from '../api/client';
 import { useJobStatus } from '../hooks/useJobStatus';
 import { useRepos } from '../hooks/useRepos';
+import { useAiConsent } from '../hooks/useAiConsent';
 
 export default function DocsGenerator() {
-  const { repos, loading: reposLoading, error: reposError } = useRepos();
+  const { repos, loading: reposLoading, error: reposError, errorDetails: reposErrorDetails, fetchRepos } = useRepos();
+  const { consented, consentRecord, setConsented } = useAiConsent();
+  const consentRef = useRef(null);
+
   const [repo, setRepo] = useState('');
   const [mode, setMode] = useState('readme');
   const [baseRef, setBaseRef] = useState('');
   const [headRef, setHeadRef] = useState('');
+  const [fieldErrors, setFieldErrors] = useState({});
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [jobId, setJobId] = useState(null);
   const [streamStatus, setStreamStatus] = useState(null);
   const [committing, setCommitting] = useState(false);
+  const [actionMsg, setActionMsg] = useState(null);
 
   const repoId = repo.replace('/', '_');
   const rtdbStatus = useJobStatus(repoId, jobId);
   const jobStatus = streamStatus || rtdbStatus;
 
   const handleGenerate = async () => {
-    if (!repo) return;
+    const nextErrors = {};
+    if (!repo) {
+      nextErrors.repo = 'Please select a repository from the dropdown.';
+    }
+    if (!consented) {
+      nextErrors.consent = 'Please tick the AI consent box before generating documentation.';
+    }
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      if (nextErrors.consent && consentRef.current) {
+        consentRef.current.focus();
+        consentRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      }
+      return;
+    }
+
+    setFieldErrors({});
     setLoading(true);
     setError(null);
+    setActionMsg(null);
     setResult(null);
     setStreamStatus({ status: 'queued', percent: 5, message: `Starting ${mode} generation...` });
 
     try {
       const res = await generateDocs(repo, mode, baseRef || undefined, headRef || undefined, {
+        consent: consentRecord,
         onProgress: (p) => setStreamStatus(p),
       });
       setResult(res.data.result);
       setJobId(res.data.job_id);
       setStreamStatus(null);
     } catch (e) {
-      setError(e.message || 'Generation failed');
+      setError(e);
       setStreamStatus(null);
     } finally {
       setLoading(false);
@@ -52,12 +78,13 @@ export default function DocsGenerator() {
   const handleCommit = async () => {
     if (!result) return;
     setCommitting(true);
+    setActionMsg(null);
     try {
       const filePath = mode === 'changelog' ? 'CHANGELOG.md' : 'README.md';
       await commitDocs(repo, filePath, result.content, `docs: update ${filePath}`);
-      alert(`${filePath} committed to ${repo}!`);
+      setActionMsg({ type: 'success', text: `${filePath} committed to ${repo}!` });
     } catch (e) {
-      alert(e.message || 'Failed to commit');
+      setActionMsg({ type: 'error', text: e.message || 'Failed to commit' });
     } finally {
       setCommitting(false);
     }
@@ -65,7 +92,7 @@ export default function DocsGenerator() {
 
   const copyToClipboard = () => {
     navigator.clipboard.writeText(result?.content || '');
-    alert('Copied to clipboard!');
+    setActionMsg({ type: 'success', text: 'Copied to clipboard!' });
   };
 
   return (
@@ -79,10 +106,18 @@ export default function DocsGenerator() {
               repos={repos}
               loading={reposLoading}
               error={reposError}
+              errorDetails={reposErrorDetails}
+              onRetry={fetchRepos}
               value={repo}
-              onChange={setRepo}
+              onChange={(val) => {
+                setRepo(val);
+                if (fieldErrors.repo) setFieldErrors((p) => ({ ...p, repo: null }));
+              }}
               perfMarkName="docs-repos-dropdown-render"
             />
+            {fieldErrors.repo && (
+              <p role="alert" className="text-xs text-red-300 mt-1.5">{fieldErrors.repo}</p>
+            )}
           </div>
           <div>
             <label className="text-xs text-white/40 mb-1 block">Mode</label>
@@ -122,9 +157,23 @@ export default function DocsGenerator() {
           </div>
         )}
 
+        <ConsentCheckbox
+          className="mb-4"
+          checked={consented}
+          inputRef={consentRef}
+          error={fieldErrors.consent}
+          onChange={(checked) => {
+            setConsented(checked);
+            if (checked && fieldErrors.consent) {
+              setFieldErrors((p) => ({ ...p, consent: null }));
+            }
+          }}
+        />
+
         <button
+          type="button"
           onClick={handleGenerate}
-          disabled={loading || !repo}
+          disabled={loading}
           className="btn-accent disabled:opacity-50"
         >
           {loading ? 'Generating...' : `Generate ${mode === 'changelog' ? 'Changelog' : 'README'}`}
@@ -139,9 +188,9 @@ export default function DocsGenerator() {
       )}
 
       {error && (
-        <GlassCard className="mb-6 border-red-500/30">
-          <p className="text-red-400">{error}</p>
-        </GlassCard>
+        <div className="mb-6">
+          <ErrorNotice error={error} onRetry={handleGenerate} />
+        </div>
       )}
 
       {/* Result */}
@@ -150,12 +199,20 @@ export default function DocsGenerator() {
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-lg font-semibold text-white">Generated {mode === 'changelog' ? 'Changelog' : 'README'}</h3>
             <div className="flex gap-2">
-              <button onClick={copyToClipboard} className="btn-ghost text-sm">📋 Copy</button>
-              <button onClick={handleCommit} disabled={committing} className="btn-accent text-sm disabled:opacity-50">
+              <button type="button" onClick={copyToClipboard} className="btn-ghost text-sm">📋 Copy</button>
+              <button type="button" onClick={handleCommit} disabled={committing} className="btn-accent text-sm disabled:opacity-50">
                 {committing ? 'Committing...' : '📤 Commit to Repo'}
               </button>
             </div>
           </div>
+          {actionMsg && (
+            <p
+              role="alert"
+              className={`text-xs mb-3 ${actionMsg.type === 'success' ? 'text-green-400' : 'text-red-300'}`}
+            >
+              {actionMsg.text}
+            </p>
+          )}
           <div className="p-4 bg-navy-800 rounded-xl border border-white/5 prose prose-invert prose-sm max-w-none overflow-auto max-h-[600px]">
             <ReactMarkdown>{result.content}</ReactMarkdown>
           </div>

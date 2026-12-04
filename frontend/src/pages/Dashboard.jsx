@@ -1,12 +1,14 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { RepoDropdownSkeleton } from '../components/shared/SkeletonLoader';
 import ErrorNotice from '../components/shared/ErrorNotice';
+import ConsentCheckbox from '../components/shared/ConsentCheckbox';
 import { useAuth } from '../hooks/useAuth';
 import { useRepos } from '../hooks/useRepos';
+import { useAiConsent } from '../hooks/useAiConsent';
 import { runHealthAgent } from '../api/client';
 import { markOnce } from '../utils/perf';
 import { preloadRoute } from '../utils/routePreload';
@@ -20,9 +22,14 @@ const tools = [
 
 export default function Dashboard() {
   const { user, oauthScope, login } = useAuth();
+  const { consented, consentRecord, setConsented } = useAiConsent();
+  const consentRef = useRef(null);
+
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthProgress, setHealthProgress] = useState(null);
   const [healthReport, setHealthReport] = useState(null);
+  const [healthError, setHealthError] = useState(null);
+  const [fieldErrors, setFieldErrors] = useState({});
 
   const { repos, loading: reposLoading, error: reposError, errorDetails: reposErrorDetails, fetchRepos } = useRepos();
   // Show all repos, connected ones first
@@ -36,16 +43,34 @@ export default function Dashboard() {
   }, [reposLoading, repos.length]);
 
   const handleRunHealth = async () => {
-    if (!selectedRepo) return;
+    const nextErrors = {};
+    if (!selectedRepo) {
+      nextErrors.repo = 'Please select a repository before running the Health Agent.';
+    }
+    if (!consented) {
+      nextErrors.consent = 'Please tick the AI consent box before running the Health Agent.';
+    }
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      if (nextErrors.consent && consentRef.current) {
+        consentRef.current.focus();
+        consentRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      }
+      return;
+    }
+
+    setFieldErrors({});
+    setHealthError(null);
     setHealthLoading(true);
     setHealthProgress('Starting health agent...');
     try {
       const res = await runHealthAgent(selectedRepo, {
+        consent: consentRecord,
         onProgress: (p) => setHealthProgress(`${p.message || p.status} (${p.percent || 0}%)`),
       });
       setHealthReport(res.data.report);
     } catch (e) {
-      alert(e.message || 'Health agent failed');
+      setHealthError(e);
     } finally {
       setHealthLoading(false);
       setHealthProgress(null);
@@ -76,9 +101,13 @@ export default function Dashboard() {
     }
     return (
       <>
-        <select 
-          value={selectedRepo} 
-          onChange={e => setSelectedRepo(e.target.value)}
+        <select
+          value={selectedRepo}
+          aria-invalid={Boolean(fieldErrors.repo)}
+          onChange={(e) => {
+            setSelectedRepo(e.target.value);
+            if (fieldErrors.repo) setFieldErrors((p) => ({ ...p, repo: null }));
+          }}
           className="glass-input text-sm py-1.5 px-3"
         >
           <option value="">Select a repo...</option>
@@ -87,8 +116,9 @@ export default function Dashboard() {
           ))}
         </select>
         <button
+          type="button"
           onClick={handleRunHealth}
-          disabled={healthLoading || !selectedRepo}
+          disabled={healthLoading}
           className="btn-accent text-sm py-1.5 px-4 disabled:opacity-50"
         >
           {healthLoading ? 'Running...' : 'Run Health Check'}
@@ -140,7 +170,7 @@ export default function Dashboard() {
         transition={{ delay: 0.4 }}
       >
         <GlassCard className="mb-8">
-          <div className="flex items-center justify-between mb-4">
+          <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
             <div>
               <h3 className="text-xl font-semibold text-white flex items-center gap-2">
                 🤖 Repo Health Agent
@@ -154,8 +184,31 @@ export default function Dashboard() {
             </div>
           </div>
 
+          {fieldErrors.repo && (
+            <p role="alert" className="text-xs text-red-300 mb-3">{fieldErrors.repo}</p>
+          )}
+
+          <ConsentCheckbox
+            className="mb-4"
+            checked={consented}
+            inputRef={consentRef}
+            error={fieldErrors.consent}
+            onChange={(checked) => {
+              setConsented(checked);
+              if (checked && fieldErrors.consent) {
+                setFieldErrors((p) => ({ ...p, consent: null }));
+              }
+            }}
+          />
+
           {healthProgress && (
             <div className="mb-3 text-xs text-accent animate-pulse">{healthProgress}</div>
+          )}
+
+          {healthError && (
+            <div className="mb-4">
+              <ErrorNotice error={healthError} onRetry={handleRunHealth} compact />
+            </div>
           )}
 
           {healthReport && (

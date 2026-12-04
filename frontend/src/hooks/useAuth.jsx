@@ -3,6 +3,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { auth, signInWithGithub, logOut } from '../firebase';
 import { createSession } from '../api/client';
 import { prefetchRepos, clearReposCache } from './useRepos';
+import { clearAllAiConsent } from '../utils/aiConsent';
 
 const OAUTH_SCOPE_KEY = 'cs_oauth_scope';
 const AuthContext = createContext(null);
@@ -63,6 +64,7 @@ export function AuthProvider({ children }) {
 
   const logout = async () => {
     clearReposCache();
+    clearAllAiConsent();
     await logOut();
     setUser(null);
   };

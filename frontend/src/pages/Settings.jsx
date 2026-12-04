@@ -1,10 +1,12 @@
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { useAuth } from '../hooks/useAuth';
+import { useAiConsent } from '../hooks/useAiConsent';
 import { Link } from 'react-router-dom';
 
 export default function Settings() {
   const { user } = useAuth();
+  const { consented, consentRecord, withdrawConsent } = useAiConsent();
 
   return (
     <PageShell title="⚙️ Settings" subtitle="Manage your CodeSentinel preferences">
@@ -58,6 +60,24 @@ export default function Settings() {
             <span className="text-xs text-white/30">Fallback #2</span>
           </div>
         </div>
+      </GlassCard>
+
+      <GlassCard className="mb-6">
+        <h3 className="text-lg font-semibold text-white mb-2">AI Analysis Consent</h3>
+        <p className="text-xs text-white/50 mb-4">
+          {consented
+            ? `Active consent recorded on ${new Date(consentRecord.timestamp).toLocaleString()} (v${consentRecord.version}).`
+            : 'No active consent stored. You will be asked to consent before running your next AI analysis.'}
+        </p>
+        {consented && (
+          <button
+            type="button"
+            onClick={withdrawConsent}
+            className="btn-ghost text-xs py-2 px-4 border-red-500/30 text-red-300 hover:bg-red-500/10"
+          >
+            Withdraw AI Consent
+          </button>
+        )}
       </GlassCard>
 
       <GlassCard>

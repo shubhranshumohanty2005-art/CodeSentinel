@@ -4,9 +4,11 @@ import { Link } from 'react-router-dom';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { useAuth } from '../hooks/useAuth';
+import { useAiConsent } from '../hooks/useAiConsent';
 import LEGAL_CONFIG from '../content/legal/config';
 import { downloadMyData, deleteMyAccount, disconnectGitHub } from '../api/client';
 import { clearReposCache } from '../hooks/useRepos';
+import { clearAllAiConsent } from '../utils/aiConsent';
 
 const C = LEGAL_CONFIG;
 
@@ -71,6 +73,7 @@ const NEVER_COLLECTED = [
 
 export default function DataPrivacy() {
   const { user, logout } = useAuth();
+  const { consented, consentRecord, withdrawConsent } = useAiConsent();
   const [loading, setLoading] = useState(null); // 'download' | 'delete' | 'disconnect'
   const [message, setMessage] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -105,9 +108,9 @@ export default function DataPrivacy() {
     try {
       await deleteMyAccount();
       clearReposCache();
+      clearAllAiConsent();
       try {
         window.localStorage?.removeItem('cs_oauth_scope');
-        window.localStorage?.removeItem('cs_ai_diff_consent');
         window.localStorage?.removeItem('codesentinel_consent');
       } catch {
         // Ignore storage errors
@@ -243,6 +246,26 @@ export default function DataPrivacy() {
             >
               {loading === 'disconnect' ? '⏳ Disconnecting...' : '🔌 Disconnect GitHub'}
             </button>
+
+            <div className="pt-2 border-t border-white/10">
+              <p className="text-xs text-white/50 mb-2">
+                {consented
+                  ? `AI code-sharing consent active (v${consentRecord.version}, granted ${new Date(consentRecord.timestamp).toLocaleString()}).`
+                  : 'AI code-sharing consent is currently not active.'}
+              </p>
+              {consented && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    withdrawConsent();
+                    setMessage({ type: 'success', text: 'AI analysis consent withdrawn for this browser session.' });
+                  }}
+                  className="btn-ghost w-full sm:w-auto text-sm py-2 px-4 border-amber-500/30 text-amber-300 hover:bg-amber-500/10"
+                >
+                  Withdraw AI Consent
+                </button>
+              )}
+            </div>
 
             {!confirmDelete ? (
               <button
