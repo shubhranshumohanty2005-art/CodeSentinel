@@ -60,10 +60,16 @@ async function seedFirebaseIndexedDb(context, token, apiKey) {
   const uid = claims?.user_id || claims?.sub || 'bench-user';
   const expMs = (claims?.exp || Math.floor(Date.now() / 1000) + 3600) * 1000;
   const key = `firebase:authUser:${apiKey}:[DEFAULT]`;
+  const nowStr = String(Date.now());
   const value = {
     uid,
     email: claims?.email || '',
+    emailVerified: true,
+    isAnonymous: false,
     displayName: claims?.name || 'Benchmark User',
+    providerData: [{ providerId: 'github.com', uid: '12345', displayName: claims?.name || 'Benchmark User', email: claims?.email || '' }],
+    createdAt: nowStr,
+    lastLoginAt: nowStr,
     stsTokenManager: {
       accessToken: token,
       expirationTime: expMs,
