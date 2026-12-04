@@ -3,13 +3,15 @@ Django settings for CodeSentinel project.
 """
 import os
 from pathlib import Path
-from dotenv import load_dotenv
+from django.middleware.gzip import GZipMiddleware
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Load environment variables from root project directory
+# Load environment variables from root project directory (local dev only; skipped in Docker/Render)
 env_path = BASE_DIR.parent / '.env'
-load_dotenv(dotenv_path=env_path)
+if env_path.is_file():
+    from dotenv import load_dotenv
+    load_dotenv(dotenv_path=env_path)
 
 SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', 'dev-secret-key-change-in-production')
 DEBUG = os.getenv('DJANGO_DEBUG', 'True').lower() in ('true', '1', 'yes')
@@ -32,13 +34,26 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'apps.core.timing.TimingMiddleware',
+    'codesentinel.settings.SSEAwareGZipMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'codesentinel.settings.ApiSecurityHeadersMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',
+    'django.middleware.http.ConditionalGetMiddleware',
     'apps.core.firebase_auth.FirebaseAuthMiddleware',
 ]
+
+
+class SSEAwareGZipMiddleware(GZipMiddleware):
+    """Compress non-streaming responses >= 200 bytes while preserving SSE streaming."""
+
+    def process_response(self, request, response):
+        if getattr(response, 'streaming', False) or (
+            response.get('Content-Type', '').startswith('text/event-stream')
+        ):
+            return response
+        return super().process_response(request, response)
 
 # Security Headers (CSP, HSTS, X-Frame-Options, Cookies)
 SECURE_BROWSER_XSS_FILTER = True
@@ -121,7 +136,7 @@ else:
         'http://127.0.0.1:5173',
     ]
 CORS_ALLOW_CREDENTIALS = True
-CORS_EXPOSE_HEADERS = ['Server-Timing', 'X-Response-Time-Ms', 'X-Cache-Status', 'X-Request-ID', 'Retry-After']
+CORS_EXPOSE_HEADERS = ['Server-Timing', 'X-Response-Time-Ms', 'X-Cache-Status', 'X-Request-ID', 'Retry-After', 'ETag']
 if not CORS_ALLOW_ALL_ORIGINS:
     CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
 

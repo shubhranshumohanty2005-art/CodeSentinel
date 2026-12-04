@@ -70,6 +70,8 @@ def timed(name, desc=None):
 
 def format_server_timing(timings, total_ms):
     """Aggregate timings by metric name and format a Server-Timing header value."""
+    if not timings:
+        return f"total;dur={total_ms:.2f}", {}
     aggregated = {}
     order = []
     for name, dur_ms, desc in timings:
@@ -92,6 +94,9 @@ def format_server_timing(timings, total_ms):
     return ', '.join(parts), {k: round(v['dur'], 2) for k, v in aggregated.items()}
 
 
+_HEALTH_PATHS = frozenset(('/api/health', '/api/health/'))
+
+
 class TimingMiddleware:
     """Django middleware that logs per-request duration and sets Server-Timing."""
 
@@ -99,6 +104,21 @@ class TimingMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        if (
+            request.path in _HEALTH_PATHS
+            and 'deep=true' not in request.META.get('QUERY_STRING', '').lower()
+        ):
+            t0 = time.perf_counter()
+            response = self.get_response(request)
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            if response is not None:
+                response['Server-Timing'] = f"total;dur={total_ms:.2f}"
+                response['X-Response-Time-Ms'] = f"{total_ms:.2f}"
+                req_id = request.META.get('HTTP_X_REQUEST_ID')
+                if req_id:
+                    response['X-Request-ID'] = req_id
+            return response
+
         request_id = request.META.get('HTTP_X_REQUEST_ID') or uuid.uuid4().hex[:12]
         request.request_id = request_id
         start_request_timings()

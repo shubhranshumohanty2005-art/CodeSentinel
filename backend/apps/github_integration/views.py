@@ -1,5 +1,6 @@
 """GitHub integration views — slim repo listing with SWR caching and connection management."""
 import logging
+from django.http import JsonResponse
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from apps.core import firestore_client as db
@@ -35,7 +36,7 @@ def list_repos(request):
 
     try:
         result = services.get_repos_for_user(uid, token)
-        response = Response({'repos': result['repos']})
+        response = JsonResponse({'repos': result['repos']}, json_dumps_params={'separators': (',', ':')})
         response['Cache-Control'] = 'private, max-age=60, stale-while-revalidate=240'
         response['Vary'] = 'Authorization'
         response['X-Cache-Status'] = result['cache_status']

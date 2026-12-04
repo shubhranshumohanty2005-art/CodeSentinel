@@ -1,16 +1,17 @@
 """
 Core views — session creation, user profile, and health check.
 """
+from datetime import datetime, timezone
 import logging
-from rest_framework.decorators import api_view, throttle_classes
+import time
+from django.http import JsonResponse
+from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from . import firestore_client as db
 
 logger = logging.getLogger(__name__)
 
 
-@api_view(['GET'])
-@throttle_classes([])
 def health_check(request):
     """
     GET /api/health (or /api/health/)
@@ -18,13 +19,13 @@ def health_check(request):
     Lightweight liveness check with zero DB/Redis/Firebase work by default.
     Pass ?deep=true to verify Redis and Firebase connectivity.
     """
-    from datetime import datetime, timezone
+    if request.method not in ('GET', 'HEAD'):
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
 
-    deep = request.query_params.get('deep', 'false').lower() == 'true'
+    deep = request.GET.get('deep', 'false').lower() == 'true'
     checks = {}
 
     if deep:
-        import time
         from apps.core.redis_client import get_redis
 
         try:
@@ -59,7 +60,7 @@ def health_check(request):
             checks['firebase'] = {'status': 'error', 'message': str(e)}
 
     all_ok = all(c.get('status') in ('ok', 'not_configured') for c in checks.values())
-    response = Response({
+    response = JsonResponse({
         'status': 'healthy' if all_ok else 'degraded',
         'service': 'codesentinel-backend',
         'timestamp': datetime.now(timezone.utc).isoformat(),
@@ -154,19 +155,19 @@ def get_current_user(request):
     })
 
 
-@api_view(['GET'])
-@throttle_classes([])
 def public_status(request):
     """
     GET /api/status (or /api/status/)
 
     Public lightweight service status + aggregate anonymous daily usage counts (zero PII).
     """
-    from datetime import datetime, timezone
+    if request.method not in ('GET', 'HEAD'):
+        return JsonResponse({'error': 'Method not allowed'}, status=405)
+
     from apps.ai.ai_client import get_ai_guard_status
     from apps.core import metrics
 
-    resp = Response({
+    resp = JsonResponse({
         'status': 'operational',
         'service': 'codesentinel-backend',
         'timestamp': datetime.now(timezone.utc).isoformat(),
@@ -176,7 +177,7 @@ def public_status(request):
             'analyses_today': metrics.get_daily_count('analyses'),
         },
     })
-    resp['Cache-Control'] = 'no-store'
+    resp['Cache-Control'] = 'public, max-age=30'
     return resp
 
 

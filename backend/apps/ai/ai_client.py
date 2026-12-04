@@ -15,7 +15,6 @@ import os
 import sys
 import threading
 import time
-import requests
 from django.conf import settings
 from apps.core.redis_client import get_redis
 from apps.core.timing import timed
@@ -208,6 +207,7 @@ def get_nvidia_model():
     if not api_key or os.getenv("AI_DISCOVER_MODELS", "false").lower() != "true":
         return default_model
     try:
+        import requests
         res = requests.get(
             "https://integrate.api.nvidia.com/v1/models",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -236,6 +236,7 @@ def get_groq_model():
     if not api_key or os.getenv("AI_DISCOVER_MODELS", "false").lower() != "true":
         return default_model
     try:
+        import requests
         res = requests.get(
             "https://api.groq.com/openai/v1/models",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -259,6 +260,7 @@ def get_gemini_model(api_key):
     if not api_key or os.getenv("AI_DISCOVER_MODELS", "false").lower() != "true":
         return default_model
     try:
+        import requests
         res = requests.get(
             f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
             timeout=3,

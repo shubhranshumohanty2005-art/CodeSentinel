@@ -970,3 +970,167 @@ class SecurityHeadersAndCorsTests(TestCase):
         self.assertTrue(prod['SECURE_HSTS_INCLUDE_SUBDOMAINS'])
         self.assertTrue(prod['SESSION_COOKIE_SECURE'])
         self.assertTrue(prod['CSRF_COOKIE_SECURE'])
+
+
+class CompressionCachingAndStartupTests(TestCase):
+    """Verify SSE-safe GZip, ETag/304 conditional GET, Cache-Control, and lazy SDK imports."""
+
+    def test_gzip_compresses_large_repos_json_and_skips_small_health(self):
+        import gzip
+        import json
+
+        repos = [
+            {
+                'id': str(i),
+                'full_name': f'octo/repo-{i}',
+                'private': False,
+                'default_branch': 'main',
+                'updated_at': '2026-10-01T00:00:00Z',
+                'connected': i % 2 == 0,
+            }
+            for i in range(1, 12)
+        ]
+        client = Client()
+        with patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-gzip'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value='ghp_tok'), \
+             patch(
+                 'apps.github_integration.services.get_repos_for_user',
+                 return_value={'repos': repos, 'cache_status': 'hit'},
+             ):
+            resp = client.get(
+                '/api/repos',
+                HTTP_AUTHORIZATION='Bearer tok-gzip',
+                HTTP_ACCEPT_ENCODING='gzip',
+            )
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get('Content-Encoding'), 'gzip')
+        self.assertIn('Accept-Encoding', resp.get('Vary', ''))
+        self.assertIn('Authorization', resp.get('Vary', ''))
+        self.assertTrue(resp.get('ETag', '').startswith('W/"'))
+        decompressed = json.loads(gzip.decompress(resp.content).decode('utf-8'))
+        self.assertEqual(len(decompressed['repos']), 11)
+
+        health_resp = client.get('/api/health', HTTP_ACCEPT_ENCODING='gzip')
+        self.assertEqual(health_resp.status_code, 200)
+        self.assertNotIn('Content-Encoding', health_resp)
+
+    def test_sse_streaming_bypasses_gzip(self):
+        from django.test import RequestFactory
+        from apps.core.streaming import sse_job_response
+        from codesentinel.settings import SSEAwareGZipMiddleware
+
+        def _worker(emit):
+            emit('progress', {'percent': 50, 'padding': 'x' * 250})
+            emit('result', {'ok': True})
+
+        req = RequestFactory().get('/api/pr-review/analyze/?stream=true', HTTP_ACCEPT_ENCODING='gzip')
+        middleware = SSEAwareGZipMiddleware(lambda r: sse_job_response(_worker))
+        resp = middleware(req)
+
+        self.assertNotIn('Content-Encoding', resp)
+        self.assertTrue(resp['Content-Type'].startswith('text/event-stream'))
+        body = b''.join(resp.streaming_content).decode('utf-8')
+        self.assertIn('event: progress', body)
+        self.assertIn('event: result', body)
+
+    def test_repos_etag_and_conditional_304(self):
+        client = Client()
+        repos_v1 = [
+            {
+                'id': '1',
+                'full_name': 'octo/one',
+                'private': False,
+                'default_branch': 'main',
+                'updated_at': '2026-10-01T00:00:00Z',
+                'connected': False,
+            }
+        ]
+        repos_v2 = [{**repos_v1[0], 'connected': True}]
+
+        with patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-etag'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value='ghp_tok'):
+            with patch(
+                'apps.github_integration.services.get_repos_for_user',
+                return_value={'repos': repos_v1, 'cache_status': 'hit'},
+            ):
+                first = client.get('/api/repos', HTTP_AUTHORIZATION='Bearer tok-etag')
+                self.assertEqual(first.status_code, 200)
+                self.assertEqual(first['Cache-Control'], 'private, max-age=60, stale-while-revalidate=240')
+                self.assertIn('Authorization', first['Vary'])
+                etag = first.get('ETag')
+                self.assertTrue(etag)
+
+                not_mod = client.get(
+                    '/api/repos',
+                    HTTP_AUTHORIZATION='Bearer tok-etag',
+                    HTTP_IF_NONE_MATCH=etag,
+                )
+                self.assertEqual(not_mod.status_code, 304)
+                self.assertEqual(not_mod.content, b'')
+                self.assertEqual(not_mod['Cache-Control'], 'private, max-age=60, stale-while-revalidate=240')
+
+            with patch(
+                'apps.github_integration.services.get_repos_for_user',
+                return_value={'repos': repos_v2, 'cache_status': 'hit'},
+            ):
+                updated = client.get(
+                    '/api/repos',
+                    HTTP_AUTHORIZATION='Bearer tok-etag',
+                    HTTP_IF_NONE_MATCH=etag,
+                )
+                self.assertEqual(updated.status_code, 200)
+                self.assertTrue(updated.json()['repos'][0]['connected'])
+                self.assertNotEqual(updated.get('ETag'), etag)
+
+    def test_public_status_cache_control_and_etag(self):
+        client = Client()
+        resp = client.get('/api/status')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp['Cache-Control'], 'public, max-age=30')
+        self.assertTrue(resp.get('ETag'))
+
+    def test_shallow_health_skips_timing_log_and_etag(self):
+        import logging
+        client = Client()
+        timing_logger = logging.getLogger('codesentinel.timing')
+        captured = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                captured.append(record)
+
+        handler = _Capture()
+        timing_logger.addHandler(handler)
+        try:
+            resp = client.get('/api/health')
+        finally:
+            timing_logger.removeHandler(handler)
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp['Cache-Control'], 'no-store')
+        self.assertIn('Server-Timing', resp)
+        self.assertIn('X-Response-Time-Ms', resp)
+        self.assertNotIn('ETag', resp)
+        self.assertEqual(captured, [])
+        self.assertEqual(client.post('/api/health').status_code, 405)
+
+    def test_ai_client_has_no_top_level_heavy_sdk_imports(self):
+        import ast
+        import os
+        from django.conf import settings
+
+        ai_client_path = os.path.join(settings.BASE_DIR, 'apps', 'ai', 'ai_client.py')
+        with open(ai_client_path, encoding='utf-8') as f:
+            tree = ast.parse(f.read(), filename=ai_client_path)
+
+        top_level_modules = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top_level_modules.add(alias.name.split('.')[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top_level_modules.add(node.module.split('.')[0])
+
+        for heavy in ('openai', 'groq', 'google', 'requests', 'firebase_admin', 'cryptography'):
+            self.assertNotIn(heavy, top_level_modules)
