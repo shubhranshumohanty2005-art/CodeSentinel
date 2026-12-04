@@ -42,6 +42,12 @@ MIDDLEWARE = [
 SECURE_BROWSER_XSS_FILTER = True
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = 'DENY'
+SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
+DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv('DATA_UPLOAD_MAX_MEMORY_SIZE', str(2 * 1024 * 1024)))
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
 # CSP for the API endpoints (mostly to prevent execution if someone opens an API URL in browser)
 CSP_DEFAULT_SRC = ("'none'",)
 CSP_STYLE_SRC = ("'self'",)
@@ -87,12 +93,22 @@ else:
         'http://127.0.0.1:5173',
     ]
 CORS_ALLOW_CREDENTIALS = True
-CORS_EXPOSE_HEADERS = ['Server-Timing', 'X-Response-Time-Ms', 'X-Cache-Status']
+CORS_EXPOSE_HEADERS = ['Server-Timing', 'X-Response-Time-Ms', 'X-Cache-Status', 'X-Request-ID', 'Retry-After']
+if not CORS_ALLOW_ALL_ORIGINS:
+    CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
 
 # REST Framework
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [],
     'DEFAULT_PERMISSION_CLASSES': [],
+    'DEFAULT_THROTTLE_CLASSES': [
+        'apps.core.throttling.IPBurstRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'ip_burst': os.getenv('API_IP_RATE_LIMIT', '120/min'),
+        'ai_hourly': os.getenv('AI_RATE_LIMIT_HOURLY', '10/hour'),
+        'ai_daily': os.getenv('AI_RATE_LIMIT_DAILY', '50/day'),
+    },
     'DEFAULT_RENDERER_CLASSES': [
         'rest_framework.renderers.JSONRenderer',
     ],
@@ -135,6 +151,9 @@ TIME_ZONE = 'UTC'
 USE_TZ = True
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
+_log_format = os.getenv('LOG_FORMAT', 'simple' if DEBUG else 'json').lower()
+_default_formatter = 'json' if _log_format == 'json' else 'simple'
+
 # Structured stdout logging so startup diagnostics (e.g. Firebase credential source)
 # and per-request timing logs appear in Docker, Cloud Run, and Render container logs.
 LOGGING = {
@@ -144,15 +163,23 @@ LOGGING = {
         'simple': {
             'format': '%(levelname)s %(name)s: %(message)s',
         },
+        'json': {
+            '()': 'apps.core.logging_utils.JsonLogFormatter',
+        },
     },
     'handlers': {
         'console': {
             'class': 'logging.StreamHandler',
-            'formatter': 'simple',
+            'formatter': _default_formatter,
         },
     },
     'loggers': {
         'apps': {
+            'handlers': ['console'],
+            'level': os.getenv('DJANGO_LOG_LEVEL', 'INFO'),
+            'propagate': False,
+        },
+        'codesentinel.timing': {
             'handlers': ['console'],
             'level': os.getenv('DJANGO_LOG_LEVEL', 'INFO'),
             'propagate': False,

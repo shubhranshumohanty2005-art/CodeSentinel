@@ -8,7 +8,9 @@ and AI provider calls) and exposes them via the standard `Server-Timing` header.
 import logging
 import threading
 import time
+import uuid
 from contextlib import contextmanager
+from apps.core.logging_utils import hash_uid
 
 logger = logging.getLogger('codesentinel.timing')
 
@@ -83,8 +85,11 @@ class TimingMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        request_id = request.META.get('HTTP_X_REQUEST_ID') or uuid.uuid4().hex[:12]
+        request.request_id = request_id
         start_request_timings()
         t0 = time.perf_counter()
+        response = None
         try:
             response = self.get_response(request)
         finally:
@@ -96,13 +101,26 @@ class TimingMiddleware:
         if response is not None:
             response['Server-Timing'] = header_value
             response['X-Response-Time-Ms'] = f"{total_ms:.2f}"
+            response['X-Request-ID'] = request_id
 
+        uid_hash = hash_uid(getattr(request, 'user_id', None))
         logger.info(
-            '[TIMING] %s %s status=%s total=%.2fms breakdown=%s',
+            '[TIMING] %s %s status=%s total=%.2fms request_id=%s uid_hash=%s breakdown=%s',
             request.method,
             request.path,
             getattr(response, 'status_code', '?'),
             total_ms,
+            request_id,
+            uid_hash or 'anon',
             breakdown,
+            extra={
+                'request_id': request_id,
+                'uid_hash': uid_hash,
+                'method': request.method,
+                'path': request.path,
+                'status': getattr(response, 'status_code', None),
+                'latency_ms': round(total_ms, 2),
+                'breakdown': breakdown,
+            },
         )
         return response

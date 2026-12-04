@@ -89,6 +89,8 @@ def create_session(request):
         logger.warning(f"Token verification failed in session creation: {e}")
         return Response({'error': 'Invalid Firebase token'}, status=401)
 
+    existing_user = db.get_user(uid)
+
     # Encrypt and store GitHub token
     encrypted_token = db.encrypt_github_token(github_token) if github_token else ''
 
@@ -96,8 +98,15 @@ def create_session(request):
         'githubLogin': github_login,
         'githubTokenEncrypted': encrypted_token,
     }
+    oauth_scope = request.data.get('oauth_scope')
+    if oauth_scope in ('public_repo', 'repo'):
+        user_data['oauthScope'] = oauth_scope
 
     db.create_or_update_user(uid, user_data)
+
+    if not existing_user:
+        from apps.core import metrics
+        metrics.increment('signups')
 
     if github_token:
         from apps.github_integration.services import warm_repos_cache_async
@@ -133,3 +142,54 @@ def get_current_user(request):
         'uid': uid,
         **user,
     })
+
+
+@api_view(['GET'])
+def public_status(request):
+    """
+    GET /api/status (or /api/status/)
+
+    Public lightweight service status + aggregate anonymous daily usage counts (zero PII).
+    """
+    from datetime import datetime, timezone
+    from apps.ai.ai_client import get_ai_guard_status
+    from apps.core import metrics
+
+    resp = Response({
+        'status': 'operational',
+        'service': 'codesentinel-backend',
+        'timestamp': datetime.now(timezone.utc).isoformat(),
+        'ai': get_ai_guard_status(),
+        'metrics': {
+            'signups_today': metrics.get_daily_count('signups'),
+            'analyses_today': metrics.get_daily_count('analyses'),
+        },
+    })
+    resp['Cache-Control'] = 'no-store'
+    return resp
+
+
+@api_view(['GET'])
+def get_job_status_view(request, repo_id, job_id):
+    """
+    GET /api/jobs/<repo_id>/<job_id>/
+
+    Return job progress strictly scoped to the authenticated caller `uid`.
+    Returns 404 when not found or owned by another user.
+    """
+    uid = getattr(request, 'user_id', None)
+    if not uid:
+        return Response({'error': 'Not authenticated'}, status=401)
+
+    from apps.core.validation import validate_repo_id, validate_job_id, InputValidationError
+    try:
+        clean_repo_id = validate_repo_id(repo_id)
+        clean_job_id = validate_job_id(job_id)
+    except InputValidationError as exc:
+        return Response({'error': str(exc)}, status=400)
+
+    job = db.get_job_status(uid, clean_repo_id, clean_job_id)
+    if not job:
+        return Response({'error': 'Job not found'}, status=404)
+
+    return Response({'job': job})

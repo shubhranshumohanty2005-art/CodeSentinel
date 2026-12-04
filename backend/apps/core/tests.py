@@ -194,3 +194,192 @@ class GithubTokenCacheTests(TestCase):
                 t3 = db.get_github_token('u-cache-test')
                 self.assertEqual(t3, 'ghp_secret123')
                 self.assertEqual(mock_get_user.call_count, 2)
+
+
+class MultiUserIsolationAndSecurityTests(TestCase):
+    """Verify uid isolation across Firestore/RTDB/endpoints, input validation, and data deletion."""
+
+    def setUp(self):
+        self.client = Client()
+
+    def _auth_headers(self, uid):
+        return {'HTTP_AUTHORIZATION': f'Bearer tok-{uid}'}
+
+    def test_cross_user_cannot_read_other_users_reports_or_jobs(self):
+        def _fake_verify(token, check_revoked=False):
+            return {'uid': token.replace('tok-', '')}
+
+        seen_report_uids = []
+        seen_job_uids = []
+
+        def _fake_get_pr_review(repo_id, pr_number, uid=None):
+            seen_report_uids.append(uid)
+            return {'summary': 'secret'} if uid == 'user-a' else None
+
+        def _fake_get_health(repo_id, uid=None):
+            seen_report_uids.append(uid)
+            return {'healthSummary': 'secret'} if uid == 'user-a' else None
+
+        def _fake_get_job(uid, repo_id, job_id):
+            seen_job_uids.append(uid)
+            return {'status': 'done'} if uid == 'user-a' else None
+
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', side_effect=_fake_verify), \
+             patch('apps.core.firestore_client.get_pr_review', side_effect=_fake_get_pr_review), \
+             patch('apps.core.firestore_client.get_latest_health_report', side_effect=_fake_get_health), \
+             patch('apps.core.firestore_client.get_job_status', side_effect=_fake_get_job):
+            r_a = self.client.get('/api/pr-review/report/octo_private/7/', **self._auth_headers('user-a'))
+            r_b = self.client.get('/api/pr-review/report/octo_private/7/', **self._auth_headers('user-b'))
+            h_b = self.client.get('/api/agents/repo-health/report/octo_private/', **self._auth_headers('user-b'))
+            j_a = self.client.get('/api/jobs/octo_private/pr_review_7_1234abcd/', **self._auth_headers('user-a'))
+            j_b = self.client.get('/api/jobs/octo_private/pr_review_7_1234abcd/', **self._auth_headers('user-b'))
+
+        self.assertEqual(r_a.status_code, 200)
+        self.assertEqual(r_b.status_code, 404)
+        self.assertEqual(h_b.status_code, 404)
+        self.assertEqual(j_a.status_code, 200)
+        self.assertEqual(j_b.status_code, 404)
+        self.assertEqual(seen_report_uids, ['user-a', 'user-b', 'user-b'])
+        self.assertEqual(seen_job_uids, ['user-a', 'user-b'])
+
+    def test_input_validation_rejects_traversal_and_malformed_repo(self):
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'user-a'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value='ghp_test'):
+            bad_repo = self.client.post(
+                '/api/pr-review/analyze/',
+                data='{"repo":"../etc/passwd","pr_number":1}',
+                content_type='application/json',
+                **self._auth_headers('user-a'),
+            )
+            bad_path = self.client.post(
+                '/api/test-scaffolding/generate/',
+                data='{"repo":"octo/app","file_path":"../../.env"}',
+                content_type='application/json',
+                **self._auth_headers('user-a'),
+            )
+
+        self.assertEqual(bad_repo.status_code, 400)
+        self.assertEqual(bad_path.status_code, 400)
+
+    def test_anonymous_request_blocked_on_ai_routes(self):
+        with self.settings(DEBUG=False):
+            resp = self.client.post(
+                '/api/pr-review/analyze/',
+                data='{"repo":"octo/app","pr_number":1}',
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 401)
+
+    def test_delete_my_account_clears_firestore_rtdb_and_redis(self):
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'user-del'}), \
+             patch('apps.core.firestore_client.delete_user_data', return_value=True) as mock_del_fs, \
+             patch('apps.core.firestore_client.invalidate_github_token_cache') as mock_inv_tok, \
+             patch('apps.github_integration.services.invalidate_user_repos_cache') as mock_inv_repos, \
+             patch('apps.core.firebase_auth._get_firebase_app', return_value=None):
+            resp = self.client.delete('/api/auth/data/delete/', **self._auth_headers('user-del'))
+
+        self.assertEqual(resp.status_code, 200)
+        mock_del_fs.assert_called_once_with('user-del')
+        mock_inv_tok.assert_called_once_with('user-del')
+        mock_inv_repos.assert_called_once_with('user-del')
+
+    def test_first_login_creates_user_and_increments_signup_metric(self):
+        from apps.core import metrics
+        before = metrics.get_daily_count('signups')
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'new-user-1'}), \
+             patch('apps.core.firestore_client.get_user', return_value=None), \
+             patch('apps.core.firestore_client.create_or_update_user', return_value=True) as mock_create, \
+             patch('apps.github_integration.services.warm_repos_cache_async'):
+            resp = self.client.post(
+                '/api/auth/session/',
+                data='{"firebase_token":"fb-tok","github_token":"gh-tok","github_login":"newbie","oauth_scope":"public_repo"}',
+                content_type='application/json',
+            )
+        self.assertEqual(resp.status_code, 200)
+        mock_create.assert_called_once()
+        self.assertGreaterEqual(metrics.get_daily_count('signups'), before + 1)
+
+
+class RateLimitBudgetAndObservabilityTests(TestCase):
+    """Verify AI kill-switch, global budget, DRF 429 Retry-After, JSON logs, and /api/status."""
+
+    def setUp(self):
+        from apps.core.throttling import AIGenerationHourlyThrottle
+        AIGenerationHourlyThrottle._fallback_history.clear()
+
+    def test_ai_kill_switch_and_global_budget_return_friendly_errors(self):
+        import os
+        from apps.ai import ai_client
+
+        with patch.dict(os.environ, {'AI_KILL_SWITCH': 'true'}):
+            with self.assertRaises(ai_client.AIServiceUnavailableError):
+                ai_client.generate('hello')
+
+        with patch.dict(os.environ, {'AI_KILL_SWITCH': 'false', 'AI_DAILY_GLOBAL_BUDGET': '1'}), \
+             patch('apps.ai.ai_client.get_redis', return_value=None), \
+             patch('apps.ai.ai_client._call_nvidia', return_value='ok'):
+            ai_client._local_daily_budget.clear()
+            self.assertEqual(ai_client.generate('one')['content'], 'ok')
+            with self.assertRaises(ai_client.AIRateLimitError):
+                ai_client.generate('two')
+
+    def test_drf_throttle_returns_429_with_retry_after(self):
+        import os
+        from django.core.cache import cache
+        client = Client()
+        with self.settings(DEBUG=False), \
+             patch.dict(os.environ, {'AI_RATE_LIMIT_HOURLY': '1/hour'}), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'throttle-u'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value=None):
+            # Missing token returns 401 AFTER DRF throttle passes; 2nd request hits 429
+            try:
+                cache.clear()
+            except Exception:
+                pass
+            r1 = client.post(
+                '/api/pr-review/analyze/',
+                data='{"repo":"octo/app","pr_number":1}',
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-throttle',
+            )
+            r2 = client.post(
+                '/api/pr-review/analyze/',
+                data='{"repo":"octo/app","pr_number":1}',
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-throttle',
+            )
+        self.assertEqual(r1.status_code, 401)
+        self.assertEqual(r2.status_code, 429)
+        self.assertIn('Retry-After', r2)
+
+    def test_public_status_endpoint_and_json_log_scrubbing(self):
+        import json
+        import logging
+        from apps.core.logging_utils import JsonLogFormatter, scrub_sentry_event
+
+        rec = logging.LogRecord('apps.core', logging.INFO, __file__, 1, 'Bearer ghp_secretToken123 failed', (), None)
+        rec.request_id = 'req123'
+        rec.uid_hash = 'abc123def456'
+        formatted = json.loads(JsonLogFormatter().format(rec))
+        self.assertNotIn('ghp_secretToken123', formatted['message'])
+        self.assertEqual(formatted['request_id'], 'req123')
+        self.assertEqual(formatted['uid_hash'], 'abc123def456')
+
+        ev = scrub_sentry_event({
+            'request': {'headers': {'Authorization': 'Bearer secret'}, 'data': {'github_token': 'ghp_xxx'}},
+            'user': {'id': 'raw-uid-1', 'email': 'u@example.com'},
+        }, None)
+        self.assertEqual(ev['request']['headers']['Authorization'], '[REDACTED]')
+        self.assertEqual(ev['request']['data']['github_token'], '[REDACTED]')
+        self.assertNotIn('email', ev['user'])
+
+        resp = Client().get('/api/status')
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn('X-Request-ID', resp)
+        data = resp.json()
+        self.assertEqual(data['status'], 'operational')
+        self.assertIn('signups_today', data['metrics'])

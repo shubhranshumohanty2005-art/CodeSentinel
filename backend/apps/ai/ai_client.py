@@ -6,6 +6,8 @@ Tries providers in order: NVIDIA NIM -> Gemini -> Groq
 Catches timeouts, 429 rate limits, and 5xx errors, trips a short-lived circuit
 breaker for failing providers, and fails fast to the next healthy provider.
 """
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import functools
 import json
 import logging
@@ -23,6 +25,119 @@ logger = logging.getLogger(__name__)
 # Short per-provider timeout so slow/hung providers fail fast to fallback
 PROVIDER_TIMEOUT = float(os.getenv("AI_PROVIDER_TIMEOUT", "10.0"))
 CIRCUIT_OPEN_SECONDS = int(os.getenv("AI_CIRCUIT_OPEN_SECONDS", "60"))
+
+
+class AIRateLimitError(RuntimeError):
+    """Raised when AI capacity, daily budget, or all upstream provider quotas are exhausted."""
+    def __init__(self, message, retry_after=60, code='AI_RATE_LIMITED'):
+        super().__init__(message)
+        self.retry_after = int(retry_after)
+        self.code = code
+
+
+class AIServiceUnavailableError(RuntimeError):
+    """Raised when AI generation is disabled via kill switch."""
+    def __init__(self, message='AI analysis is temporarily paused. Please try again later.', retry_after=300):
+        super().__init__(message)
+        self.retry_after = int(retry_after)
+        self.code = 'AI_SERVICE_UNAVAILABLE'
+
+
+_concurrency_lock = threading.Lock()
+_concurrency_cap = None
+_concurrency_sem = None
+_budget_lock = threading.Lock()
+_local_daily_budget = {}
+
+
+def _get_ai_semaphore():
+    global _concurrency_cap, _concurrency_sem
+    cap = max(1, int(os.getenv("AI_MAX_CONCURRENT", "16")))
+    with _concurrency_lock:
+        if _concurrency_sem is None or _concurrency_cap != cap:
+            _concurrency_cap = cap
+            _concurrency_sem = threading.BoundedSemaphore(cap)
+        return _concurrency_sem
+
+
+def _check_kill_switch():
+    if os.getenv("AI_KILL_SWITCH", "false").lower() in ("true", "1", "yes"):
+        raise AIServiceUnavailableError()
+
+
+def _consume_daily_budget():
+    budget = int(os.getenv("AI_DAILY_GLOBAL_BUDGET", "5000"))
+    if budget <= 0:
+        return
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    key = f"ai_usage:daily:{day}"
+    r = get_redis()
+    if r:
+        try:
+            count = r.incr(key)
+            if count == 1:
+                r.expire(key, 48 * 3600)
+            if count > budget:
+                raise AIRateLimitError(
+                    "Daily AI processing budget reached. Please try again tomorrow.",
+                    retry_after=3600,
+                    code="AI_DAILY_BUDGET_EXCEEDED",
+                )
+            return
+        except AIRateLimitError:
+            raise
+        except Exception:
+            pass
+
+    with _budget_lock:
+        cur = _local_daily_budget.get(key, 0) + 1
+        _local_daily_budget[key] = cur
+        if cur > budget:
+            raise AIRateLimitError(
+                "Daily AI processing budget reached. Please try again tomorrow.",
+                retry_after=3600,
+                code="AI_DAILY_BUDGET_EXCEEDED",
+            )
+
+
+@contextmanager
+def _ai_concurrency_guard():
+    sem = _get_ai_semaphore()
+    acquired = sem.acquire(timeout=2.0)
+    if not acquired:
+        raise AIRateLimitError(
+            "AI servers are currently busy handling concurrent requests. Please retry shortly.",
+            retry_after=15,
+            code="AI_CONCURRENCY_LIMIT",
+        )
+    try:
+        yield
+    finally:
+        sem.release()
+
+
+def get_ai_guard_status():
+    """Return non-secret operational state of AI budgets & circuits for /api/status."""
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    budget = int(os.getenv("AI_DAILY_GLOBAL_BUDGET", "5000"))
+    kill = os.getenv("AI_KILL_SWITCH", "false").lower() in ("true", "1", "yes")
+    used = 0
+    r = get_redis()
+    if r:
+        try:
+            val = r.get(f"ai_usage:daily:{day}")
+            used = int(val) if val else 0
+        except Exception:
+            pass
+    else:
+        with _budget_lock:
+            used = int(_local_daily_budget.get(f"ai_usage:daily:{day}", 0))
+    return {
+        "enabled": not kill,
+        "daily_budget": budget,
+        "daily_used": used,
+        "open_circuits": [name for name, _ in PROVIDER_NAMES if _is_circuit_open(name)],
+    }
 
 _cb_lock = threading.Lock()
 _circuit_open_until = {}  # provider_name -> unix timestamp
@@ -301,12 +416,17 @@ def _should_trip_circuit(exc):
 
 def generate(prompt, system=None, json_mode=False):  # NOSONAR
     """
-    Generate AI response with automatic fallback chain, short timeout, and circuit breaker.
+    Generate AI response with kill-switch, global daily budget, bounded concurrency,
+    automatic fallback chain, short timeout, and circuit breaker.
 
     Tries NVIDIA NIM -> Gemini -> Groq in order.
     Returns a dict: { "content": str, "provider": str }
     """
+    _check_kill_switch()
+    _consume_daily_budget()
+
     errors = []
+    rate_limited_count = 0
     _this_module = sys.modules[__name__]
     all_providers = [(name, getattr(_this_module, fn_name)) for name, fn_name in PROVIDER_NAMES]
 
@@ -314,35 +434,44 @@ def generate(prompt, system=None, json_mode=False):  # NOSONAR
     # If every circuit is open, try all providers anyway to allow recovery
     providers = healthy if healthy else all_providers
 
-    for provider_name, provider_fn in providers:
-        try:
-            logger.info(f"Trying AI provider: {provider_name}")
-            start = time.time()
-            with timed(f'ai_{provider_name}'):
-                content = provider_fn(prompt, system=system, json_mode=json_mode)
-            elapsed = time.time() - start
-            logger.info(f"AI provider {provider_name} responded in {elapsed:.2f}s")
-            _reset_circuit(provider_name)
-            return {
-                "content": content,
-                "provider": provider_name,
-            }
-        except ValueError as e:
-            logger.info(f"Skipping {provider_name}: {e}")
-            errors.append(f"{provider_name}: not configured")
-        except Exception as e:
-            error_msg = str(e)
-            error_type = type(e).__name__
-            logger.error(f"[{provider_name}] Exception: {error_type} - {error_msg}")
-            if _should_trip_circuit(e):
-                _open_circuit(provider_name)
-                logger.warning(f"Circuit breaker opened for {provider_name} ({CIRCUIT_OPEN_SECONDS}s)")
-            final_error_msg = f"{provider_name} failed: {error_type}: {error_msg}"
-            logger.warning(final_error_msg)
-            errors.append(final_error_msg)
+    with _ai_concurrency_guard():
+        for provider_name, provider_fn in providers:
+            try:
+                logger.info(f"Trying AI provider: {provider_name}")
+                start = time.time()
+                with timed(f'ai_{provider_name}'):
+                    content = provider_fn(prompt, system=system, json_mode=json_mode)
+                elapsed = time.time() - start
+                logger.info(f"AI provider {provider_name} responded in {elapsed:.2f}s")
+                _reset_circuit(provider_name)
+                return {
+                    "content": content,
+                    "provider": provider_name,
+                }
+            except ValueError as e:
+                logger.info(f"Skipping {provider_name}: {e}")
+                errors.append(f"{provider_name}: not configured")
+            except Exception as e:
+                error_msg = str(e)
+                error_type = type(e).__name__
+                logger.error(f"[{provider_name}] Exception: {error_type} - {error_msg}")
+                if _should_trip_circuit(e):
+                    _open_circuit(provider_name)
+                    logger.warning(f"Circuit breaker opened for {provider_name} ({CIRCUIT_OPEN_SECONDS}s)")
+                low = error_msg.lower()
+                if "429" in low or "rate" in low or "quota" in low or "resourceexhausted" in error_type.lower():
+                    rate_limited_count += 1
+                final_error_msg = f"{provider_name} failed: {error_type}: {error_msg}"
+                logger.warning(final_error_msg)
+                errors.append(final_error_msg)
 
     error_summary = "; ".join(errors)
     logger.error(f"All AI providers failed: {error_summary}")
+    if rate_limited_count > 0 and rate_limited_count == len(providers):
+        raise AIRateLimitError(
+            "All upstream AI providers are currently rate-limited. Please retry in a minute.",
+            retry_after=60,
+        )
     raise RuntimeError(f"All AI providers failed: {error_summary}")
 
 

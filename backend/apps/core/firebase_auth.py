@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 PUBLIC_PATHS = [
     '/api/auth/session/',
     '/api/health',
+    '/api/status',
 ]
 
 # Sensitive mutating / destructive endpoints that always enforce check_revoked=True
