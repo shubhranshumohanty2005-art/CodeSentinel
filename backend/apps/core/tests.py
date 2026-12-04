@@ -76,6 +76,38 @@ class FirebaseAuthCacheTests(TestCase):
         self.assertEqual(res['uid'], 'u123')
         fake_auth.verify_id_token.assert_called_once_with('tok-expired')
 
+    def test_sensitive_route_enforces_check_revoked_and_evicts_cache(self):
+        fake_auth = MagicMock()
+        fake_auth.verify_id_token.side_effect = [
+            {'uid': 'u123', 'exp': time.time() + 60},
+            RuntimeError('Token revoked'),
+        ]
+        fake_fb_module = SimpleNamespace(auth=fake_auth)
+
+        with patch('apps.core.firebase_auth._get_firebase_app', return_value=object()), \
+             patch('apps.core.firebase_auth.cache_get_json', return_value=None), \
+             patch('apps.core.firebase_auth.cache_set_json', return_value=True), \
+             patch('apps.core.firebase_auth.cache_delete') as mock_del, \
+             patch.dict(sys.modules, {'firebase_admin': fake_fb_module}):
+            # First call populates 60s cache
+            verify_firebase_token('tok-rev')
+            # Second call with check_revoked=True bypasses cache and evicts on failure
+            with self.assertRaises(RuntimeError):
+                verify_firebase_token('tok-rev', check_revoked=True)
+
+        self.assertEqual(fake_auth.verify_id_token.call_count, 2)
+        self.assertEqual(fake_auth.verify_id_token.call_args_list[1][1], {'check_revoked': True})
+        mock_del.assert_called_once()
+
+        client = Client()
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u123'}) as mock_v, \
+             patch('apps.core.data_views.db.create_or_update_user'), \
+             patch('apps.github_integration.services.invalidate_user_repos_cache'):
+            resp = client.post('/api/auth/data/disconnect-github/', HTTP_AUTHORIZATION='Bearer tok-abc')
+        self.assertEqual(resp.status_code, 200)
+        mock_v.assert_called_once_with('tok-abc', check_revoked=True)
+
 
 class GithubTokenCacheTests(TestCase):
     """Verify GitHub token lookup and Fernet decrypt are cached and invalidated."""

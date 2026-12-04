@@ -7,11 +7,12 @@ token SHA-256 hash in an in-process LRU and Redis (capped to token expiry).
 from collections import OrderedDict
 import hashlib
 import logging
+import os
 import threading
 import time
 from django.http import JsonResponse
 from django.conf import settings
-from apps.core.redis_client import cache_get_json, cache_set_json
+from apps.core.redis_client import cache_delete, cache_get_json, cache_set_json
 from apps.core.timing import timed
 
 logger = logging.getLogger(__name__)
@@ -22,7 +23,16 @@ PUBLIC_PATHS = [
     '/api/health',
 ]
 
-_TOKEN_CACHE_TTL = 300  # seconds (capped by token exp)
+# Sensitive mutating / destructive endpoints that always enforce check_revoked=True
+SENSITIVE_PATHS = (
+    '/api/auth/data/delete/',
+    '/api/auth/data/disconnect-github/',
+    '/api/pr-review/post-to-github/',
+    '/api/docs/commit/',
+    '/api/test-scaffolding/commit/',
+)
+
+_TOKEN_CACHE_TTL = 60  # seconds (short window on read routes; capped by token exp)
 _TOKEN_CACHE_MAX = 512
 
 _app_lock = threading.Lock()
@@ -44,13 +54,15 @@ def _get_firebase_app():
             import firebase_admin
             from firebase_admin import credentials
 
-            json_path = settings.FIREBASE_ADMIN_SDK_JSON_PATH
-            json_raw = getattr(settings, 'FIREBASE_ADMIN_SDK_JSON', '')
-            if json_path and json_path.strip():
+            json_path = (settings.FIREBASE_ADMIN_SDK_JSON_PATH or '').strip()
+            json_raw = (getattr(settings, 'FIREBASE_ADMIN_SDK_JSON', '') or '').strip()
+            if json_path and os.path.exists(json_path):
                 cred = credentials.Certificate(json_path)
-            elif json_raw and json_raw.strip():
+            elif json_raw:
                 cred = credentials.Certificate(_json.loads(json_raw))
             else:
+                if json_path:
+                    logger.warning(f"FIREBASE_ADMIN_SDK_JSON_PATH not found at {json_path}; falling back to ADC/projectId")
                 cred = credentials.ApplicationDefault() if not settings.FIREBASE_PROJECT_ID else None
 
             options = {}
@@ -113,31 +125,46 @@ def _store_cached_claims(tok_hash, decoded):
     cache_set_json(f"fb_tok:{tok_hash}", decoded, ttl)
 
 
+def _evict_cached_claims(tok_hash):
+    with _token_cache_lock:
+        _token_cache.pop(tok_hash, None)
+    cache_delete(f"fb_tok:{tok_hash}")
+
+
 def clear_token_cache():
     """Clear in-process verified Firebase token cache (used in tests)."""
     with _token_cache_lock:
         _token_cache.clear()
 
 
-def verify_firebase_token(token):
+def verify_firebase_token(token, check_revoked=False):
     """
     Verify a Firebase ID token with L1 (process LRU) + L2 (Redis) caching.
 
-    Returns decoded claims dict, or None if Firebase Admin SDK is not configured.
-    Raises Exception on invalid/expired tokens when Firebase is configured.
+    When `check_revoked=True` (sensitive endpoints), bypasses caches and calls
+    `auth.verify_id_token(token, check_revoked=True)` directly.
     """
     app = _get_firebase_app()
     if app is None:
         return None
 
     tok_hash = _token_hash(token)
-    cached = _get_cached_claims(tok_hash)
-    if cached is not None:
-        return cached
+    if not check_revoked:
+        cached = _get_cached_claims(tok_hash)
+        if cached is not None:
+            return cached
 
     from firebase_admin import auth
-    with timed('firebase_verify'):
-        decoded = auth.verify_id_token(token)
+    try:
+        with timed('firebase_verify'):
+            if check_revoked:
+                decoded = auth.verify_id_token(token, check_revoked=True)
+            else:
+                decoded = auth.verify_id_token(token)
+    except Exception:
+        if check_revoked:
+            _evict_cached_claims(tok_hash)
+        raise
 
     _store_cached_claims(tok_hash, decoded)
     return decoded
@@ -174,7 +201,8 @@ class FirebaseAuthMiddleware:
             return self.get_response(request)
 
         try:
-            decoded_token = verify_firebase_token(token)
+            require_revocation_check = any(request.path.startswith(p) for p in SENSITIVE_PATHS)
+            decoded_token = verify_firebase_token(token, check_revoked=require_revocation_check)
             if decoded_token is None:
                 if settings.DEBUG:
                     request.user_id = 'dev-user'
