@@ -2,6 +2,21 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../hooks/useAuth';
 
+function formatRetryAfter(seconds) {
+  const total = Number(seconds);
+  if (!Number.isFinite(total) || total <= 0) return null;
+  const rounded = Math.ceil(total);
+  if (rounded < 60) {
+    return `${rounded} second${rounded === 1 ? '' : 's'}`;
+  }
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  if (secs === 0) {
+    return `${mins} minute${mins === 1 ? '' : 's'}`;
+  }
+  return `${mins} min ${secs} sec`;
+}
+
 export default function ErrorNotice({ error, onRetry, compact = false }) {
   const { login, logout, oauthScope } = useAuth();
   const navigate = useNavigate();
@@ -10,12 +25,45 @@ export default function ErrorNotice({ error, onRetry, compact = false }) {
   if (!error) return null;
 
   const errObj = typeof error === 'string' ? { message: error } : error;
-  const isReconnect = Boolean(errObj.reconnect) || errObj.code === 'GITHUB_TOKEN_EXPIRED' || errObj.code === 'GITHUB_TOKEN_MISSING';
+  const isReconnect =
+    Boolean(errObj.reconnect) ||
+    errObj.code === 'GITHUB_TOKEN_EXPIRED' ||
+    errObj.code === 'GITHUB_TOKEN_MISSING';
   const isAuthExpired =
     !isReconnect &&
     (Boolean(errObj.authExpired) || String(errObj.code || '').startsWith('AUTH_') || errObj.status === 401);
   const isOrgBlock = errObj.code === 'GITHUB_ORG_APPROVAL_REQUIRED';
-  const isRateLimit = errObj.status === 429 || errObj.code === 'RATE_LIMITED' || errObj.code === 'AI_RATE_LIMITED' || errObj.code === 'GITHUB_RATE_LIMIT';
+  const isRateLimit =
+    errObj.status === 429 ||
+    errObj.code === 'RATE_LIMITED' ||
+    errObj.code === 'AI_RATE_LIMITED' ||
+    errObj.code === 'AI_DAILY_BUDGET_EXCEEDED' ||
+    errObj.code === 'AI_CONCURRENCY_LIMIT' ||
+    errObj.code === 'AI_SERVICE_UNAVAILABLE' ||
+    errObj.code === 'GITHUB_RATE_LIMIT';
+
+  const retryAfterSec = Number(errObj.retryAfter ?? errObj.retry_after);
+  const formattedRetry =
+    isRateLimit || errObj.status === 503 ? formatRetryAfter(retryAfterSec) : null;
+
+  const rawApprovalUrl = errObj.approvalUrl || errObj.approval_url;
+  const safeApprovalUrl =
+    typeof rawApprovalUrl === 'string' && rawApprovalUrl.startsWith('https://')
+      ? rawApprovalUrl
+      : 'https://github.com/settings/applications';
+
+  let baseMessage = errObj.message;
+  if (!baseMessage || /^Request failed \(\d+\)$/i.test(baseMessage)) {
+    if (isReconnect) {
+      baseMessage = 'Your GitHub session expired or was revoked. Please reconnect GitHub.';
+    } else if (isOrgBlock) {
+      baseMessage = 'This GitHub organization requires OAuth app approval before access is allowed.';
+    } else if (isRateLimit) {
+      baseMessage = 'Rate limit reached. Please wait before trying again.';
+    } else {
+      baseMessage = baseMessage || 'Something went wrong.';
+    }
+  }
 
   const handleSignInAgain = async () => {
     setReconnecting(true);
@@ -47,13 +95,12 @@ export default function ErrorNotice({ error, onRetry, compact = false }) {
       className={`${compact ? 'p-3 text-xs' : 'p-4 text-sm'} rounded-xl border border-red-500/30 bg-red-500/10 text-red-200 space-y-2`}
     >
       <p className="font-medium text-red-300">
-        {isRateLimit && errObj.retryAfter
-          ? `${errObj.message} (Retry in ${
-              errObj.retryAfter >= 60
-                ? `~${Math.ceil(errObj.retryAfter / 60)} min`
-                : `${errObj.retryAfter}s`
-            })`
-          : errObj.message || 'Something went wrong.'}
+        {baseMessage}
+        {formattedRetry && (
+          <span data-testid="error-retry-after">
+            {` (Retry in ${formattedRetry})`}
+          </span>
+        )}
       </p>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -71,7 +118,7 @@ export default function ErrorNotice({ error, onRetry, compact = false }) {
         {isOrgBlock && (
           <>
             <a
-              href={errObj.approvalUrl || 'https://github.com/settings/applications'}
+              href={safeApprovalUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="btn-accent text-xs py-1.5 px-3 inline-block"
@@ -80,7 +127,7 @@ export default function ErrorNotice({ error, onRetry, compact = false }) {
             </a>
             {onRetry && (
               <button type="button" onClick={onRetry} className="btn-ghost text-xs py-1.5 px-3">
-                Refresh Repos
+                {compact ? 'Refresh Repos' : 'Try again'}
               </button>
             )}
           </>
