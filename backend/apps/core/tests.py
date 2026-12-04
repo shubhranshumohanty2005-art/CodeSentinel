@@ -14,11 +14,16 @@ class TimingMiddlewareTests(TestCase):
 
     def test_server_timing_header_on_health(self):
         client = Client()
-        response = client.get('/api/health/?deep=false')
+        with patch('apps.core.redis_client.get_redis') as mock_redis, \
+             patch('apps.core.firebase_auth._get_firebase_app') as mock_fb:
+            response = client.get('/api/health')
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Cache-Control'], 'no-store')
         self.assertIn('Server-Timing', response)
         self.assertIn('total;dur=', response['Server-Timing'])
         self.assertIn('X-Response-Time-Ms', response)
+        mock_redis.assert_not_called()
+        mock_fb.assert_not_called()
 
     def test_timed_context_records_sub_calls(self):
         start_request_timings()

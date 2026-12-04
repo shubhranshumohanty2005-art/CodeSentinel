@@ -12,65 +12,51 @@ logger = logging.getLogger(__name__)
 @api_view(['GET'])
 def health_check(request):
     """
-    GET /api/health/
+    GET /api/health (or /api/health/)
 
-    Deep health check — verifies backend, Redis, and Firebase connectivity.
-    Does not require authentication.
-
-    Query params:
-        ?deep=true  — run full dependency checks (default: true)
-
-    Returns 200 with per-service status. The overall status is:
-        - "healthy"  — all dependencies reachable
-        - "degraded" — app is up but one or more dependencies are down
+    Lightweight liveness check with zero DB/Redis/Firebase work by default.
+    Pass ?deep=true to verify Redis and Firebase connectivity.
     """
-    import time
     from datetime import datetime, timezone
-    from django.conf import settings
 
+    deep = request.query_params.get('deep', 'false').lower() == 'true'
     checks = {}
-    deep = request.query_params.get('deep', 'true').lower() != 'false'
 
-    # ── Redis ─────────────────────────────────────────
     if deep:
+        import time
+        from apps.core.redis_client import get_redis
+
         try:
-            import redis
-            start = time.time()
-            r = redis.from_url(settings.REDIS_URL, socket_connect_timeout=3)
-            r.ping()
-            latency_ms = round((time.time() - start) * 1000, 1)
-            checks['redis'] = {'status': 'ok', 'latency_ms': latency_ms}
+            start = time.perf_counter()
+            r = get_redis()
+            if r:
+                r.ping()
+                checks['redis'] = {'status': 'ok', 'latency_ms': round((time.perf_counter() - start) * 1000, 1)}
+            else:
+                checks['redis'] = {'status': 'unavailable'}
         except Exception as e:
             logger.warning(f"Health check — Redis unreachable: {e}")
             checks['redis'] = {'status': 'error', 'message': str(e)}
 
-    # ── Firebase Admin SDK ────────────────────────────
-    if deep:
         try:
             from apps.core.firebase_auth import _get_firebase_app
-            start = time.time()
+            start = time.perf_counter()
             app = _get_firebase_app()
-            latency_ms = round((time.time() - start) * 1000, 1)
-            if app:
-                checks['firebase'] = {'status': 'ok', 'latency_ms': latency_ms}
-            else:
-                checks['firebase'] = {'status': 'not_configured'}
+            latency_ms = round((time.perf_counter() - start) * 1000, 1)
+            checks['firebase'] = {'status': 'ok', 'latency_ms': latency_ms} if app else {'status': 'not_configured'}
         except Exception as e:
             logger.warning(f"Health check — Firebase error: {e}")
             checks['firebase'] = {'status': 'error', 'message': str(e)}
 
-    # ── Overall ───────────────────────────────────────
-    all_ok = all(
-        c.get('status') in ('ok', 'not_configured')
-        for c in checks.values()
-    )
-
-    return Response({
+    all_ok = all(c.get('status') in ('ok', 'not_configured') for c in checks.values())
+    response = Response({
         'status': 'healthy' if all_ok else 'degraded',
         'service': 'codesentinel-backend',
         'timestamp': datetime.now(timezone.utc).isoformat(),
         'checks': checks,
     })
+    response['Cache-Control'] = 'no-store'
+    return response
 
 
 @api_view(['POST'])

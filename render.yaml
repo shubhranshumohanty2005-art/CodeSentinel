@@ -11,12 +11,12 @@ services:
   - type: web
     name: codesentinel-backend
     runtime: python
-    region: oregon
+    region: singapore
     plan: free
     rootDir: backend
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn codesentinel.wsgi:application --bind 0.0.0.0:$PORT --workers 3 --timeout 180
-    healthCheckPath: /api/health/
+    startCommand: gunicorn codesentinel.wsgi:application -c gunicorn.conf.py
+    healthCheckPath: /api/health
     envVars:
       - key: PYTHON_VERSION
         value: "3.11.9"
@@ -97,7 +97,7 @@ services:
   # ── Redis ───────────────────────────────────────────────
   - type: redis
     name: codesentinel-redis
-    region: oregon
+    region: singapore
     plan: free
     maxmemoryPolicy: allkeys-lru
     ipAllowList: []  # internal only

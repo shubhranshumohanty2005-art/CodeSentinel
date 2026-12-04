@@ -1,13 +1,12 @@
 name: Keep Alive
 
-# Ping the Render backend every 14 minutes to prevent free-tier sleep.
-# Render free web services spin down after 15 min of inactivity.
+# Ping the backend lightweight health endpoint every 5 minutes to prevent
+# free-tier sleep/cold starts (Render spins down after 15 min of inactivity).
 
 on:
   schedule:
-    # Every 14 minutes, 24/7
-    - cron: '*/14 * * * *'
-  workflow_dispatch:  # Allow manual trigger
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
 
 jobs:
   ping:
@@ -15,13 +14,13 @@ jobs:
     steps:
       - name: Ping backend health endpoint
         env:
-          HEALTH_URL: https://codesentinel-backend.onrender.com/api/health/?deep=false
+          HEALTH_URL: ${{ vars.BACKEND_HEALTH_URL || 'https://codesentinel-backend-nk87.onrender.com/api/health' }}
         run: |
           echo "Pinging: $HEALTH_URL"
           response=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 "$HEALTH_URL" || true)
           echo "Response code: $response"
           if [ "$response" = "200" ]; then
-            echo "✅ Backend is alive"
+            echo "Backend is alive"
           else
-            echo "⚠️ Backend returned $response (may be waking up from cold start)"
+            echo "Backend returned $response (may be waking up from cold start)"
           fi
