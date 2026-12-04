@@ -1,8 +1,9 @@
 import { Suspense, lazy, useEffect, useState } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
-import { AuthProvider, useAuth } from './hooks/useAuth';
-import { ConsentProvider } from './hooks/useConsent';
+import { AuthProvider } from './hooks/AuthProvider';
+import { useAuth } from './hooks/useAuth';
+import { ConsentProvider } from './hooks/ConsentProvider';
 import { queryClient, queryPersister, PERSIST_DEHYDRATE_OPTIONS } from './queryClient';
 import Navbar from './components/layout/Navbar';
 import CookieBanner from './components/shared/CookieBanner';
