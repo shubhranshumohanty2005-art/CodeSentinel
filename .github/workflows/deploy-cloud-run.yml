@@ -47,6 +47,13 @@ jobs:
           docker push "$IMAGE"
           docker push "$IMAGE_LATEST"
 
+      - name: Capture previous ready Cloud Run revision
+        id: prev
+        run: |
+          PREV_REV=$(gcloud run services describe "${{ env.SERVICE_NAME }}" --region="${{ env.REGION }}" --format='value(status.latestReadyRevisionName)' 2>/dev/null || true)
+          echo "revision=${PREV_REV}" >> "$GITHUB_OUTPUT"
+          echo "Previous ready revision: ${PREV_REV:-none}"
+
       - name: Deploy to Cloud Run (asia-south1 Mumbai)
         env:
           IMAGE: ${{ env.REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.AR_REPO }}/backend:${{ github.sha }}
@@ -67,8 +74,29 @@ jobs:
             --set-env-vars="DJANGO_DEBUG=False,DJANGO_ALLOWED_HOSTS=.run.app,FIREBASE_PROJECT_ID=${{ vars.FIREBASE_PROJECT_ID }},FIREBASE_RTDB_URL=${{ vars.FIREBASE_RTDB_URL }},CORS_ALLOWED_ORIGINS=https://code-sentinel-seven.vercel.app,GUNICORN_WORKERS=2,GUNICORN_THREADS=4,AI_PROVIDER_TIMEOUT=10" \
             --set-secrets="DJANGO_SECRET_KEY=DJANGO_SECRET_KEY:latest,FIELD_ENCRYPTION_KEY=FIELD_ENCRYPTION_KEY:latest,REDIS_URL=REDIS_URL:latest,GITHUB_CLIENT_ID=GITHUB_CLIENT_ID:latest,GITHUB_CLIENT_SECRET=GITHUB_CLIENT_SECRET:latest,NVIDIA_API_KEY=NVIDIA_API_KEY:latest,GEMINI_API_KEY=GEMINI_API_KEY:latest,GROQ_API_KEY=GROQ_API_KEY:latest,FIREBASE_ADMIN_SDK_JSON=FIREBASE_ADMIN_SDK_JSON:latest"
 
-      - name: Smoke check /api/health
+      - name: Deep health check (/api/health?deep=true)
+        id: health
         run: |
           SERVICE_URL=$(gcloud run services describe "${{ env.SERVICE_NAME }}" --region="${{ env.REGION }}" --format='value(status.url)')
-          echo "Checking $SERVICE_URL/api/health"
-          curl -sf --max-time 30 "$SERVICE_URL/api/health"
+          echo "Checking $SERVICE_URL/api/health?deep=true"
+          BODY=$(curl -sf --max-time 30 "$SERVICE_URL/api/health?deep=true")
+          echo "$BODY"
+          python3 -c '
+          import json, sys
+          data = json.loads(sys.argv[1])
+          checks = data.get("checks", {})
+          redis_ok = checks.get("redis", {}).get("status") == "ok"
+          fb_ok = checks.get("firebase", {}).get("status") == "ok"
+          if not (data.get("status") == "healthy" and redis_ok and fb_ok):
+              print("Deep health check failed:", data)
+              sys.exit(1)
+          print("Deep health check passed: redis=ok firebase=ok")
+          ' "$BODY"
+
+      - name: Rollback to previous Cloud Run revision on failure
+        if: failure() && steps.prev.outputs.revision != ''
+        run: |
+          echo "::warning::Deploy health check failed; rolling back traffic to ${{ steps.prev.outputs.revision }}"
+          gcloud run services update-traffic "${{ env.SERVICE_NAME }}" \
+            --region="${{ env.REGION }}" \
+            --to-revisions="${{ steps.prev.outputs.revision }}=100"

@@ -111,7 +111,7 @@ async function measureVisit(context, path, profile, cacheLabel) {
           .getEntriesByType('mark')
           .some((m) => m.name.endsWith('repos-dropdown-render')),
       undefined,
-      { timeout: 3500 }
+      { timeout: 10000 }
     )
     .catch(() => null);
   await page.waitForTimeout(400);
