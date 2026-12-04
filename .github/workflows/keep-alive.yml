@@ -21,8 +21,8 @@ jobs:
     steps:
       - name: Smoke check backend /api/health with retries
         env:
-          PRIMARY_HEALTH_URL: ${{ vars.BACKEND_HEALTH_URL || 'https://codesentinel-backend-nk87.onrender.com/api/health' }}
-          FALLBACK_HEALTH_URL: 'https://codesentinel-backend-nk87.onrender.com/api/health'
+          PRIMARY_HEALTH_URL: ${{ vars.BACKEND_HEALTH_URL || 'https://codesentinel-1-w52d.onrender.com/api/health' }}
+          FALLBACK_HEALTH_URL: 'https://codesentinel-1-w52d.onrender.com/api/health'
         run: |
           check_url() {
             local url="$1"

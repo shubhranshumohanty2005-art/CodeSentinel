@@ -1,4 +1,4 @@
-# External Keep-Alive Setup for Render Free (`codesentinel-backend-nk87`)
+# External Keep-Alive Setup for Render Free (`codesentinel-1-w52d`, Singapore)
 
 GitHub Actions scheduled workflows on free runners can be delayed by 5–13+ hours (or skipped), whereas Render Free spins down web services after **15 minutes** of inbound inactivity (~35 s cold start on the next request).
 
@@ -15,7 +15,7 @@ Use one of the free external HTTP monitors below as your **primary** 5-minute pi
 3. **Friendly Name**: `CodeSentinel Backend Health`
 4. **URL (or IP)**:
    ```
-   https://codesentinel-backend-nk87.onrender.com/api/health
+   https://codesentinel-1-w52d.onrender.com/api/health
    ```
 5. **Monitoring Interval**: `5 minutes` (minimum on free tier).
 6. Expand **Advanced Settings** -> **HTTP Method**: `GET` (or `HEAD` — `GET` ensures the full WSGI handler responds).
@@ -32,7 +32,7 @@ Use one of the free external HTTP monitors below as your **primary** 5-minute pi
 2. **Title**: `CodeSentinel Keep-Alive`
 3. **URL**:
    ```
-   https://codesentinel-backend-nk87.onrender.com/api/health
+   https://codesentinel-1-w52d.onrender.com/api/health
    ```
 4. **Execution schedule**: select **Every 5 minute(s)**.
 5. Expand **ADVANCED** -> **Request method**: `GET`, **Request timeout**: `30` seconds (max allowed on free tier).

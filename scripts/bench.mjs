@@ -8,7 +8,7 @@
  *
  * Usage:
  *   node scripts/bench.mjs --url http://localhost:8000/api
- *   AUTH_TOKEN="<firebase-id-token>" node scripts/bench.mjs --url https://codesentinel-backend-nk87.onrender.com/api
+ *   AUTH_TOKEN="<firebase-id-token>" node scripts/bench.mjs --url https://codesentinel-1-w52d.onrender.com/api
  *   AUTH_TOKEN="<firebase-id-token>" node scripts/bench.mjs --both --runs 20
  */
 
@@ -23,7 +23,7 @@ function getArg(name, fallback) {
 const hasFlag = (name) => args.includes(name);
 
 const LOCAL_URL = 'http://localhost:8000/api';
-const LIVE_URL = 'https://codesentinel-backend-nk87.onrender.com/api';
+const LIVE_URL = 'https://codesentinel-1-w52d.onrender.com/api';
 const RUNS = Number(getArg('--runs', '20'));
 const TOKEN = getArg('--token', process.env.AUTH_TOKEN || '').trim();
 

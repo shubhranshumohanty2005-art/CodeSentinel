@@ -65,7 +65,13 @@ def _get_firebase_app():
                 cred_source = 'env:FIREBASE_ADMIN_SDK_JSON'
             else:
                 if json_path:
-                    logger.warning(f"FIREBASE_ADMIN_SDK_JSON_PATH not found at {json_path}; falling back to ADC/projectId")
+                    if json_path.lstrip().startswith('{'):
+                        logger.warning(
+                            "FIREBASE_ADMIN_SDK_JSON_PATH appears to contain inline JSON "
+                            "(set FIREBASE_ADMIN_SDK_JSON instead); falling back to ADC/projectId"
+                        )
+                    else:
+                        logger.warning(f"FIREBASE_ADMIN_SDK_JSON_PATH not found at {json_path}; falling back to ADC/projectId")
                 if not settings.FIREBASE_PROJECT_ID:
                     cred = credentials.ApplicationDefault()
                     cred_source = 'application_default'

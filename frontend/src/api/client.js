@@ -3,7 +3,7 @@ import { getIdToken } from '../firebase';
 import { clearPersistedQueryCache } from '../queryClient';
 
 // Direct backend URL in production (no serverless proxy hop)
-const DEFAULT_PROD_API = 'https://codesentinel-backend-nk87.onrender.com/api';
+const DEFAULT_PROD_API = 'https://codesentinel-1-w52d.onrender.com/api';
 export const API_BASE = import.meta.env.DEV
   ? (import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || 'http://localhost:8000/api')
   : (import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || DEFAULT_PROD_API);
