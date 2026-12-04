@@ -41,6 +41,7 @@ try {
 
   // Poll from Node using page.evaluate (Playwright waitForFunction treats unawaited Promises as truthy)
   const deadline = Date.now() + TIMEOUT_MS;
+  let lastLogAt = 0;
   let signedInUid = null;
   while (Date.now() < deadline) {
     if (page.isClosed()) {
@@ -76,6 +77,12 @@ try {
       .catch(() => null);
 
     if (signedInUid) break;
+    const now = Date.now();
+    if (lastLogAt === 0 || now - lastLogAt >= 15000) {
+      const secsLeft = Math.max(0, Math.ceil((deadline - now) / 1000));
+      console.log(`waiting for sign-in... ${secsLeft}s left`);
+      lastLogAt = now;
+    }
     await page.waitForTimeout(750);
   }
 
