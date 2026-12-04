@@ -126,7 +126,7 @@ class FirebaseAuthCacheTests(TestCase):
         )
 
         with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as tmp:
-            json.dump({'type': 'service_account', 'project_id': 'p1'}, tmp)
+            json.dump({'type': 'service_account', 'project_id': 'p1', 'private_key_id': 'abcd1234efgh5678'}, tmp)
             tmp_path = tmp.name
 
         try:
@@ -142,6 +142,7 @@ class FirebaseAuthCacheTests(TestCase):
                  self.assertLogs('apps.core.firebase_auth', level='INFO') as cm:
                 fb_mod._get_firebase_app()
             self.assertTrue(any('credential_source=file:FIREBASE_ADMIN_SDK_JSON_PATH' in m for m in cm.output))
+            self.assertEqual(fb_mod.get_firebase_diagnostics().get('private_key_id'), 'abcd1234')
             fake_creds.Certificate.assert_called_with(tmp_path)
 
             # 2) Missing file path falls back to FIREBASE_ADMIN_SDK_JSON env var
@@ -149,7 +150,7 @@ class FirebaseAuthCacheTests(TestCase):
             fake_creds.Certificate.reset_mock()
             with self.settings(
                      FIREBASE_ADMIN_SDK_JSON_PATH='/nonexistent/sa.json',
-                     FIREBASE_ADMIN_SDK_JSON='{"project_id":"p2"}',
+                     FIREBASE_ADMIN_SDK_JSON='{"project_id":"p2","private_key_id":"z9y8x7w6v5u4"}',
                      FIREBASE_PROJECT_ID='p1',
                      FIREBASE_RTDB_URL='',
                  ), \
@@ -157,7 +158,8 @@ class FirebaseAuthCacheTests(TestCase):
                  self.assertLogs('apps.core.firebase_auth', level='INFO') as cm:
                 fb_mod._get_firebase_app()
             self.assertTrue(any('credential_source=env:FIREBASE_ADMIN_SDK_JSON' in m for m in cm.output))
-            fake_creds.Certificate.assert_called_with({'project_id': 'p2'})
+            self.assertEqual(fb_mod.get_firebase_diagnostics().get('private_key_id'), 'z9y8x7w6')
+            fake_creds.Certificate.assert_called_with({'project_id': 'p2', 'private_key_id': 'z9y8x7w6v5u4'})
         finally:
             fb_mod._firebase_app = None
             os.remove(tmp_path)

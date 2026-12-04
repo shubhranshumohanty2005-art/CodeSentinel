@@ -52,6 +52,7 @@ def health_check(request):
                     'latency_ms': latency_ms,
                     'project_id': diag.get('project_id'),
                     'credential_source': diag.get('credential_source'),
+                    'private_key_id': diag.get('private_key_id'),
                 }
             else:
                 checks['firebase'] = {'status': 'not_configured'}

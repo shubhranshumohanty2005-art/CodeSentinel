@@ -38,7 +38,7 @@ _TOKEN_CACHE_MAX = 512
 
 _app_lock = threading.Lock()
 _firebase_app = None
-_firebase_app_meta = {'credential_source': None, 'project_id': None}
+_firebase_app_meta = {'credential_source': None, 'project_id': None, 'private_key_id': None}
 _token_cache_lock = threading.Lock()
 _token_cache = OrderedDict()  # sha256 -> (expires_at, decoded_dict)
 
@@ -58,14 +58,22 @@ def _get_firebase_app():
 
             json_path = (settings.FIREBASE_ADMIN_SDK_JSON_PATH or '').strip()
             json_raw = (getattr(settings, 'FIREBASE_ADMIN_SDK_JSON', '') or '').strip()
+            key_id_prefix = None
             if json_path and os.path.exists(json_path):
+                with open(json_path, 'r', encoding='utf-8') as _f:
+                    _raw_file = _json.load(_f)
+                if isinstance(_raw_file, dict) and _raw_file.get('private_key_id'):
+                    key_id_prefix = str(_raw_file['private_key_id'])[:8]
                 cred = credentials.Certificate(json_path)
                 cred_source = 'file:FIREBASE_ADMIN_SDK_JSON_PATH'
             elif json_raw:
                 cred_data = _json.loads(json_raw)
-                if isinstance(cred_data, dict) and isinstance(cred_data.get('private_key'), str):
-                    # Normalize escaped \n sequences if pasted into single-line env UI
-                    cred_data['private_key'] = cred_data['private_key'].replace('\\n', '\n')
+                if isinstance(cred_data, dict):
+                    if isinstance(cred_data.get('private_key'), str):
+                        # Normalize escaped \n sequences if pasted into single-line env UI
+                        cred_data['private_key'] = cred_data['private_key'].replace('\\n', '\n')
+                    if cred_data.get('private_key_id'):
+                        key_id_prefix = str(cred_data['private_key_id'])[:8]
                 cred = credentials.Certificate(cred_data)
                 cred_source = 'env:FIREBASE_ADMIN_SDK_JSON'
                 cred_project = cred_data.get('project_id') if isinstance(cred_data, dict) else None
@@ -111,6 +119,7 @@ def _get_firebase_app():
             _firebase_app_meta['project_id'] = (
                 getattr(_firebase_app, 'project_id', None) or settings.FIREBASE_PROJECT_ID or None
             )
+            _firebase_app_meta['private_key_id'] = key_id_prefix
             logger.info(
                 f"Firebase Admin SDK initialized (credential_source={cred_source}, "
                 f"project_id={_firebase_app_meta['project_id']})"
