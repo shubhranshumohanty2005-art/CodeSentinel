@@ -20,23 +20,30 @@ export default function DocsGenerator() {
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [jobId, setJobId] = useState(null);
+  const [streamStatus, setStreamStatus] = useState(null);
   const [committing, setCommitting] = useState(false);
 
   const repoId = repo.replace('/', '_');
-  const jobStatus = useJobStatus(repoId, jobId);
+  const rtdbStatus = useJobStatus(repoId, jobId);
+  const jobStatus = streamStatus || rtdbStatus;
 
   const handleGenerate = async () => {
     if (!repo) return;
     setLoading(true);
     setError(null);
     setResult(null);
+    setStreamStatus({ status: 'queued', percent: 5, message: `Starting ${mode} generation...` });
 
     try {
-      const res = await generateDocs(repo, mode, baseRef || undefined, headRef || undefined);
+      const res = await generateDocs(repo, mode, baseRef || undefined, headRef || undefined, {
+        onProgress: (p) => setStreamStatus(p),
+      });
       setResult(res.data.result);
       setJobId(res.data.job_id);
+      setStreamStatus(null);
     } catch (e) {
       setError(e.message || 'Generation failed');
+      setStreamStatus(null);
     } finally {
       setLoading(false);
     }

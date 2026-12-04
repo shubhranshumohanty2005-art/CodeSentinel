@@ -67,8 +67,75 @@ export function disconnectRepo(repoId) {
   return apiClient.post('/github/repos/disconnect/', { repo_id: repoId });
 }
 
+// ── SSE Streaming Helper ──────────────────────────────
+async function streamPost(path, body, { onProgress } = {}) {
+  const token = await getIdToken().catch(() => null);
+  const url = `${API_BASE}${path}${path.includes('?') ? '&' : '?'}stream=true`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    const errJson = await response.json().catch(() => ({}));
+    throw { message: errJson.error || errJson.message || `Request failed (${response.status})`, status: response.status };
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (!contentType.includes('text/event-stream') || !response.body) {
+    const data = await response.json();
+    return { data };
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResult = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const frames = buffer.split('\n\n');
+    buffer = frames.pop() || '';
+
+    for (const frame of frames) {
+      if (!frame.trim() || frame.startsWith(':')) continue;
+      let eventType = 'message';
+      const dataLines = [];
+      for (const line of frame.split('\n')) {
+        if (line.startsWith('event:')) eventType = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+      }
+      if (!dataLines.length) continue;
+      const payload = JSON.parse(dataLines.join('\n'));
+      if (eventType === 'progress' && onProgress) {
+        onProgress(payload);
+      } else if (eventType === 'result') {
+        finalResult = payload;
+      } else if (eventType === 'error') {
+        throw { message: payload.error || 'Streaming job failed' };
+      }
+    }
+  }
+
+  if (!finalResult) {
+    throw { message: 'Stream ended without a result' };
+  }
+  return { data: finalResult };
+}
+
 // ── PR Review ─────────────────────────────────────────
-export function analyzePR(repo, prNumber) {
+export function analyzePR(repo, prNumber, opts) {
+  if (opts?.onProgress) {
+    return streamPost('/pr-review/analyze/', { repo, pr_number: prNumber }, opts);
+  }
   return apiClient.post('/pr-review/analyze/', { repo, pr_number: prNumber });
 }
 
@@ -81,7 +148,10 @@ export function getPRReport(repoId, prNumber) {
 }
 
 // ── Docs Generator ────────────────────────────────────
-export function generateDocs(repo, mode, baseRef, headRef) {
+export function generateDocs(repo, mode, baseRef, headRef, opts) {
+  if (opts?.onProgress) {
+    return streamPost('/docs/generate/', { repo, mode, base_ref: baseRef, head_ref: headRef }, opts);
+  }
   return apiClient.post('/docs/generate/', { repo, mode, base_ref: baseRef, head_ref: headRef });
 }
 
@@ -90,7 +160,10 @@ export function commitDocs(repo, filePath, content, message) {
 }
 
 // ── Bug Triage ────────────────────────────────────────
-export function analyzeIssue(repo, issueNumber) {
+export function analyzeIssue(repo, issueNumber, opts) {
+  if (opts?.onProgress) {
+    return streamPost('/bug-triage/analyze/', { repo, issue_number: issueNumber }, opts);
+  }
   return apiClient.post('/bug-triage/analyze/', { repo, issue_number: issueNumber });
 }
 
@@ -99,7 +172,12 @@ export function applyLabels(repo, issueNumber, labels) {
 }
 
 // ── Test Scaffolding ──────────────────────────────────
-export function generateTests(repo, filePath, functionName) {
+export function generateTests(repo, filePath, functionName, opts) {
+  if (opts?.onProgress) {
+    return streamPost('/test-scaffolding/generate/', {
+      repo, file_path: filePath, function_name: functionName,
+    }, opts);
+  }
   return apiClient.post('/test-scaffolding/generate/', {
     repo, file_path: filePath, function_name: functionName,
   });
@@ -112,7 +190,10 @@ export function commitTest(repo, testPath, content, message) {
 }
 
 // ── Agents ────────────────────────────────────────────
-export function runHealthAgent(repo) {
+export function runHealthAgent(repo, opts) {
+  if (opts?.onProgress) {
+    return streamPost('/agents/repo-health/run/', { repo }, opts);
+  }
   return apiClient.post('/agents/repo-health/run/', { repo });
 }
 

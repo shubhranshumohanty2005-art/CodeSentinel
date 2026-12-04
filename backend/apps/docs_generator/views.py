@@ -1,9 +1,10 @@
-"""Docs Generator views."""
+"""Docs Generator views — JSON and SSE streaming endpoints."""
 import uuid
 import logging
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from apps.core import firestore_client as db
+from apps.core.streaming import wants_stream, sse_job_response
 from . import services
 
 logger = logging.getLogger(__name__)
@@ -25,15 +26,11 @@ def generate_docs_view(request):
     base_ref = request.data.get('base_ref', 'main~10')
     head_ref = request.data.get('head_ref', 'main')
 
-    logger.info(f"Docs generate request: uid={uid}, repo='{repo_full}', mode='{mode}'")
-
     if not repo_full or not repo_full.strip():
-        logger.warning(f"Docs generate: empty repo field. Request body: {request.data}")
         return Response({'error': 'Repository name is required (e.g. "owner/repo")'}, status=400)
 
     parts = repo_full.strip().split('/')
     if len(parts) != 2 or not parts[0] or not parts[1]:
-        logger.warning(f"Docs generate: invalid repo format '{repo_full}'")
         return Response({'error': f'repo must be in "owner/name" format, got: "{repo_full}"'}, status=400)
 
     owner, repo_name = parts
@@ -42,10 +39,30 @@ def generate_docs_view(request):
 
     token = db.get_github_token(uid)
     if not token:
-        logger.warning(f"Docs generate: GitHub token not found for uid={uid}")
         return Response({'error': 'GitHub token not found. Please sign out and sign in again to re-authorize.'}, status=400)
 
     db.update_job_status(repo_id, job_id, 'queued', 0, f'Starting {mode} generation...')
+
+    if wants_stream(request):
+        def _worker(emit):
+            emit('progress', {'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': f'Starting {mode} generation...'})
+            cb = lambda pct, st, msg: emit('progress', {'job_id': job_id, 'status': st, 'percent': pct, 'message': msg})
+            try:
+                if mode == 'changelog':
+                    result = services.generate_changelog(
+                        token, owner, repo_name, base_ref, head_ref, repo_id, job_id, progress_cb=cb
+                    )
+                else:
+                    result = services.generate_readme(
+                        token, owner, repo_name, repo_id, job_id, progress_cb=cb
+                    )
+                emit('result', {'result': result, 'job_id': job_id})
+            except Exception as exc:
+                logger.error(f"Docs generation failed: {exc}")
+                db.update_job_status(repo_id, job_id, 'error', 0, str(exc))
+                emit('error', {'error': str(exc), 'job_id': job_id})
+
+        return sse_job_response(_worker)
 
     try:
         if mode == 'changelog':

@@ -1,78 +1,201 @@
 """
-AI Client — Unified interface with automatic fallback chain.
+AI Client — Unified interface with automatic fallback chain, short timeouts,
+circuit breaker, lazy SDK imports, and optional streaming.
 
-Tries providers in order: NVIDIA NIM → Gemini → Groq
-Catches timeouts, 429 rate limits, and 5xx errors, then falls through
-to the next provider. Logs which provider served each request.
-
-Usage:
-    from apps.ai.ai_client import generate
-    result = generate("Summarize this diff", system="You are a code reviewer")
+Tries providers in order: NVIDIA NIM -> Gemini -> Groq
+Catches timeouts, 429 rate limits, and 5xx errors, trips a short-lived circuit
+breaker for failing providers, and fails fast to the next healthy provider.
 """
+import functools
 import json
 import logging
+import os
+import sys
+import threading
 import time
+import requests
 from django.conf import settings
+from apps.core.redis_client import get_redis
 from apps.core.timing import timed
 
 logger = logging.getLogger(__name__)
 
-# Provider timeout in seconds
-PROVIDER_TIMEOUT = 170
+# Short per-provider timeout so slow/hung providers fail fast to fallback
+PROVIDER_TIMEOUT = float(os.getenv("AI_PROVIDER_TIMEOUT", "10.0"))
+CIRCUIT_OPEN_SECONDS = int(os.getenv("AI_CIRCUIT_OPEN_SECONDS", "60"))
+
+_cb_lock = threading.Lock()
+_circuit_open_until = {}  # provider_name -> unix timestamp
+
+_client_lock = threading.Lock()
+_sdk_clients = {}
 
 
-import requests
-import functools
+def _is_circuit_open(provider_name):
+    """Return True if the provider's circuit breaker is currently open."""
+    now = time.time()
+    with _cb_lock:
+        until = _circuit_open_until.get(provider_name, 0.0)
+        if until > now:
+            return True
+        if provider_name in _circuit_open_until and until <= now:
+            _circuit_open_until.pop(provider_name, None)
+
+    r = get_redis()
+    if r:
+        try:
+            if r.get(f"ai_cb:{provider_name}"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _open_circuit(provider_name, seconds=CIRCUIT_OPEN_SECONDS):
+    """Trip the circuit breaker for a failing provider."""
+    until = time.time() + seconds
+    with _cb_lock:
+        _circuit_open_until[provider_name] = until
+    r = get_redis()
+    if r:
+        try:
+            r.setex(f"ai_cb:{provider_name}", seconds, "1")
+        except Exception:
+            pass
+
+
+def _reset_circuit(provider_name):
+    """Close/reset the circuit breaker for a provider."""
+    with _cb_lock:
+        _circuit_open_until.pop(provider_name, None)
+    r = get_redis()
+    if r:
+        try:
+            r.delete(f"ai_cb:{provider_name}")
+        except Exception:
+            pass
+
+
+def reset_all_circuits():
+    """Reset all provider circuit breakers (useful in tests or recovery)."""
+    with _cb_lock:
+        _circuit_open_until.clear()
+    for name, _ in PROVIDER_NAMES:
+        _reset_circuit(name)
+
 
 @functools.lru_cache(maxsize=1)
 def get_nvidia_model():
-    """Dynamically fetch the latest available Llama 11B/70B model on NVIDIA."""
-    api_key = settings.NVIDIA_API_KEY
+    """Return the preferred NVIDIA NIM model (optional discovery if AI_DISCOVER_MODELS=true)."""
     default_model = "meta/llama-3.2-11b-vision-instruct"
-    if not api_key: return default_model
+    api_key = settings.NVIDIA_API_KEY
+    if not api_key or os.getenv("AI_DISCOVER_MODELS", "false").lower() != "true":
+        return default_model
     try:
-        res = requests.get("https://integrate.api.nvidia.com/v1/models", headers={"Authorization": f"Bearer {api_key}"}, timeout=5)
+        res = requests.get(
+            "https://integrate.api.nvidia.com/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=3,
+        )
         if res.status_code == 200:
             models = [m['id'] for m in res.json().get('data', [])]
-            # Prioritize newer 11B models for speed/stability, then fallback to 70B
-            prefs = ["meta/llama-3.3-11b-vision-instruct", "meta/llama-3.2-11b-vision-instruct", "meta/llama-3.3-70b-instruct"]
+            prefs = [
+                "meta/llama-3.3-11b-vision-instruct",
+                "meta/llama-3.2-11b-vision-instruct",
+                "meta/llama-3.3-70b-instruct",
+            ]
             for p in prefs:
-                if p in models: return p
+                if p in models:
+                    return p
     except Exception:
         pass
     return default_model
+
 
 @functools.lru_cache(maxsize=1)
 def get_groq_model():
-    """Dynamically fetch the latest model on Groq."""
+    """Return the preferred Groq model (optional discovery if AI_DISCOVER_MODELS=true)."""
+    default_model = "llama-3.3-70b-versatile"
     api_key = settings.GROQ_API_KEY
-    default_model = "qwen/qwen3.8-27b"
-    if not api_key: return default_model
+    if not api_key or os.getenv("AI_DISCOVER_MODELS", "false").lower() != "true":
+        return default_model
     try:
-        res = requests.get("https://api.groq.com/openai/v1/models", headers={"Authorization": f"Bearer {api_key}"}, timeout=5)
+        res = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=3,
+        )
         if res.status_code == 200:
             models = [m['id'] for m in res.json().get('data', [])]
-            prefs = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+            prefs = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
             for p in prefs:
-                if p in models: return p
+                if p in models:
+                    return p
     except Exception:
         pass
     return default_model
 
-@functools.lru_cache(maxsize=1)
+
+@functools.lru_cache(maxsize=4)
 def get_gemini_model(api_key):
-    """Dynamically fetch the latest Gemini Flash model."""
-    default_model = "gemini-1.5-flash"
+    """Return the preferred Gemini Flash model (optional discovery if AI_DISCOVER_MODELS=true)."""
+    default_model = "gemini-2.0-flash"
+    if not api_key or os.getenv("AI_DISCOVER_MODELS", "false").lower() != "true":
+        return default_model
     try:
-        res = requests.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=5)
+        res = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+            timeout=3,
+        )
         if res.status_code == 200:
             models = [m['name'].replace('models/', '') for m in res.json().get('models', [])]
             prefs = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash-latest", "gemini-1.5-flash"]
             for p in prefs:
-                if p in models: return p
+                if p in models:
+                    return p
     except Exception:
         pass
     return default_model
+
+
+def _get_nvidia_client(api_key):
+    cache_key = ("nvidia", api_key, PROVIDER_TIMEOUT)
+    with _client_lock:
+        if cache_key not in _sdk_clients:
+            from openai import OpenAI
+            _sdk_clients[cache_key] = OpenAI(
+                base_url="https://integrate.api.nvidia.com/v1",
+                api_key=api_key,
+                timeout=PROVIDER_TIMEOUT,
+                max_retries=0,
+            )
+        return _sdk_clients[cache_key]
+
+
+def _get_gemini_client(api_key):
+    cache_key = ("gemini", api_key, PROVIDER_TIMEOUT)
+    with _client_lock:
+        if cache_key not in _sdk_clients:
+            from google import genai
+            _sdk_clients[cache_key] = genai.Client(
+                api_key=api_key,
+                http_options={'timeout': PROVIDER_TIMEOUT},
+            )
+        return _sdk_clients[cache_key]
+
+
+def _get_groq_client(api_key):
+    cache_key = ("groq", api_key, PROVIDER_TIMEOUT)
+    with _client_lock:
+        if cache_key not in _sdk_clients:
+            from groq import Groq  # type: ignore
+            _sdk_clients[cache_key] = Groq(
+                api_key=api_key,
+                timeout=PROVIDER_TIMEOUT,
+                max_retries=0,
+            )
+        return _sdk_clients[cache_key]
+
 
 def _call_nvidia(prompt, system=None, json_mode=False):
     """Call NVIDIA NIM API (OpenAI-compatible endpoint)."""
@@ -80,15 +203,7 @@ def _call_nvidia(prompt, system=None, json_mode=False):
     if not api_key:
         raise ValueError("NVIDIA_API_KEY not configured")
 
-    from openai import OpenAI
-
-    client = OpenAI(
-        base_url="https://integrate.api.nvidia.com/v1",
-        api_key=api_key,
-        timeout=PROVIDER_TIMEOUT,
-        max_retries=0,
-    )
-
+    client = _get_nvidia_client(api_key)
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
@@ -100,7 +215,6 @@ def _call_nvidia(prompt, system=None, json_mode=False):
         "temperature": 0.3,
         "max_tokens": 4096,
     }
-
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
 
@@ -114,19 +228,15 @@ def _call_gemini(prompt, system=None, json_mode=False):
     if not api_key:
         raise ValueError("GEMINI_API_KEY not configured")
 
-    from google import genai
     from google.genai import types
-
-    client = genai.Client(api_key=api_key, http_options={'timeout': PROVIDER_TIMEOUT})
+    client = _get_gemini_client(api_key)
 
     config_kwargs = {
         "temperature": 0.3,
         "max_output_tokens": 4096,
     }
-    
     if system:
         config_kwargs["system_instruction"] = system
-        
     if json_mode:
         config_kwargs["response_mime_type"] = "application/json"
 
@@ -144,10 +254,7 @@ def _call_groq(prompt, system=None, json_mode=False):
     if not api_key:
         raise ValueError("GROQ_API_KEY not configured")
 
-    from groq import Groq  # type: ignore
-
-    client = Groq(api_key=api_key, timeout=PROVIDER_TIMEOUT, max_retries=0)
-
+    client = _get_groq_client(api_key)
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
@@ -157,9 +264,8 @@ def _call_groq(prompt, system=None, json_mode=False):
         "model": get_groq_model(),
         "messages": messages,
         "temperature": 0.3,
-        "max_tokens": 1000,
+        "max_tokens": 2048,
     }
-
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
 
@@ -167,108 +273,73 @@ def _call_groq(prompt, system=None, json_mode=False):
     return response.choices[0].message.content
 
 
-# Ordered fallback chain — use string references for late binding so
-# unittest.mock.patch can replace the module-level names successfully.
+# Ordered fallback chain — late-bound so unittest.mock.patch works seamlessly.
 PROVIDER_NAMES = [
     ("nvidia", "_call_nvidia"),
     ("gemini", "_call_gemini"),
     ("groq", "_call_groq"),
 ]
 
-import re
-import sys
+
+def _should_trip_circuit(exc):
+    msg = str(exc).lower()
+    etype = type(exc).__name__.lower()
+    return (
+        "429" in msg
+        or "ratelimit" in etype
+        or "resourceexhausted" in etype
+        or "quota" in msg
+        or "timeout" in etype
+        or "timed out" in msg
+        or "500" in msg
+        or "502" in msg
+        or "503" in msg
+        or "504" in msg
+        or "connection" in etype
+    )
 
 
 def generate(prompt, system=None, json_mode=False):  # NOSONAR
     """
-    Generate AI response with automatic fallback chain.
+    Generate AI response with automatic fallback chain, short timeout, and circuit breaker.
 
-    Tries NVIDIA NIM → Gemini → Groq in order.
+    Tries NVIDIA NIM -> Gemini -> Groq in order.
     Returns a dict: { "content": str, "provider": str }
-
-    Args:
-        prompt: The user/task prompt
-        system: Optional system instruction
-        json_mode: If True, request JSON output from the provider
-
-    Returns:
-        dict with 'content' (str) and 'provider' (str)
-
-    Raises:
-        RuntimeError if all providers fail
     """
     errors = []
-    max_retries = 3
-
-    # Look up provider functions by name at call time so that mocks work
     _this_module = sys.modules[__name__]
-    providers = [(name, getattr(_this_module, fn_name)) for name, fn_name in PROVIDER_NAMES]
+    all_providers = [(name, getattr(_this_module, fn_name)) for name, fn_name in PROVIDER_NAMES]
+
+    healthy = [(n, fn) for n, fn in all_providers if not _is_circuit_open(n)]
+    # If every circuit is open, try all providers anyway to allow recovery
+    providers = healthy if healthy else all_providers
 
     for provider_name, provider_fn in providers:
-        retries = 0
-        while retries <= max_retries:
-            try:
-                logger.info(f"Trying AI provider: {provider_name}")
-                start = time.time()
-                with timed(f'ai_{provider_name}'):
-                    content = provider_fn(prompt, system=system, json_mode=json_mode)
-                elapsed = time.time() - start
-                logger.info(f"AI provider {provider_name} responded in {elapsed:.2f}s")
-
-                return {
-                    "content": content,
-                    "provider": provider_name,
-                }
-            except ValueError as e:
-                # Provider not configured — skip immediately without logging as warning
-                logger.info(f"Skipping {provider_name}: {e}")
-                errors.append(f"{provider_name}: not configured")
-                break
-            except Exception as e:
-                error_msg = str(e)
-                error_type = type(e).__name__
-                logger.error(f"[{provider_name}] Exception: {error_type} - {error_msg}")
-                is_rate_limit = "429" in error_msg or "ResourceExhausted" in error_type or "RateLimit" in error_type or "quota" in error_msg.lower()
-                is_timeout = "Timeout" in error_type or "timed out" in error_msg.lower()
-
-                if (is_rate_limit or is_timeout) and retries < max_retries:
-                    # If it's a timeout, skip immediately to avoid Gunicorn worker timeout
-                    if is_timeout:
-                        final_error_msg = f"{provider_name} timed out. Skipping to next provider."
-                        logger.warning(final_error_msg)
-                        errors.append(final_error_msg)
-                        break
-
-                    delay = 2.0 * (2 ** retries) if not is_timeout else 1.0
-                    
-                    if is_rate_limit:
-                        # Attempt to extract specific retry delay if provided by the API
-                        match = re.search(r"retry in (\d+(?:\.\d+)?)s", error_msg)
-                        if match:
-                            try:
-                                delay = float(match.group(1)) + 1.0  # add 1s buffer
-                            except ValueError:
-                                pass
-
-                    # If the delay is too long, we will hit Gunicorn's timeout before retrying.
-                    # In this case, skip to the next provider immediately.
-                    if delay > 30.0:
-                        final_error_msg = f"{provider_name} retry delay ({delay:.2f}s) is too long. Skipping to next provider."
-                        logger.warning(final_error_msg)
-                        errors.append(final_error_msg)
-                        break
-                    
-                    reason = "rate limited" if is_rate_limit else "timed out"
-                    logger.warning(f"{provider_name} {reason}. Retrying in {delay:.2f}s... ({retries + 1}/{max_retries})")
-                    time.sleep(delay)
-                    retries += 1
-                    continue
-
-                # Exhausted retries or a different error occurred
-                final_error_msg = f"{provider_name} failed: {error_type}: {error_msg}"
-                logger.warning(final_error_msg)
-                errors.append(final_error_msg)
-                break
+        try:
+            logger.info(f"Trying AI provider: {provider_name}")
+            start = time.time()
+            with timed(f'ai_{provider_name}'):
+                content = provider_fn(prompt, system=system, json_mode=json_mode)
+            elapsed = time.time() - start
+            logger.info(f"AI provider {provider_name} responded in {elapsed:.2f}s")
+            _reset_circuit(provider_name)
+            return {
+                "content": content,
+                "provider": provider_name,
+            }
+        except ValueError as e:
+            logger.info(f"Skipping {provider_name}: {e}")
+            errors.append(f"{provider_name}: not configured")
+        except Exception as e:
+            error_msg = str(e)
+            error_type = type(e).__name__
+            logger.error(f"[{provider_name}] Exception: {error_type} - {error_msg}")
+            if _should_trip_circuit(e):
+                _open_circuit(provider_name)
+                logger.warning(f"Circuit breaker opened for {provider_name} ({CIRCUIT_OPEN_SECONDS}s)")
+            final_error_msg = f"{provider_name} failed: {error_type}: {error_msg}"
+            logger.warning(final_error_msg)
+            errors.append(final_error_msg)
 
     error_summary = "; ".join(errors)
     logger.error(f"All AI providers failed: {error_summary}")
@@ -285,7 +356,6 @@ def generate_json(prompt, system=None):
     try:
         data = json.loads(result["content"])
     except json.JSONDecodeError:
-        # Try to extract JSON from the response
         content = result["content"]
         start = content.find('{')
         end = content.rfind('}') + 1

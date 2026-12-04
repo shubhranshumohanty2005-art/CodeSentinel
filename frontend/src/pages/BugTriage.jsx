@@ -18,23 +18,30 @@ export default function BugTriage() {
   const [report, setReport] = useState(null);
   const [error, setError] = useState(null);
   const [jobId, setJobId] = useState(null);
+  const [streamStatus, setStreamStatus] = useState(null);
   const [applying, setApplying] = useState(false);
 
   const repoId = repo.replace('/', '_');
-  const jobStatus = useJobStatus(repoId, jobId);
+  const rtdbStatus = useJobStatus(repoId, jobId);
+  const jobStatus = streamStatus || rtdbStatus;
 
   const handleAnalyze = async () => {
     if (!repo || !issueNumber) return;
     setLoading(true);
     setError(null);
     setReport(null);
+    setStreamStatus({ status: 'queued', percent: 5, message: 'Starting triage...' });
 
     try {
-      const res = await analyzeIssue(repo, parseInt(issueNumber));
+      const res = await analyzeIssue(repo, parseInt(issueNumber), {
+        onProgress: (p) => setStreamStatus(p),
+      });
       setReport(res.data.report);
       setJobId(res.data.job_id);
+      setStreamStatus(null);
     } catch (e) {
       setError(e.message || 'Triage failed');
+      setStreamStatus(null);
     } finally {
       setLoading(false);
     }

@@ -1,18 +1,20 @@
 """
-Test Scaffolding Generator service.
-
-Detects language, test framework, and generates comprehensive unit tests.
+Test Scaffolding Generator service with parallel GitHub reads, Redis caching,
+and SSE progress callbacks.
 """
-import uuid
+from concurrent.futures import ThreadPoolExecutor
 import logging
+import uuid
 from apps.ai.ai_client import generate
+from apps.ai.diff_utils import truncate_text
 from apps.ai.prompts.templates import test_scaffolding_prompt
 from apps.github_integration import github_client as gh
 from apps.core import firestore_client as db
+from apps.core.redis_client import cache_get_json, cache_set_json
 
 logger = logging.getLogger(__name__)
+TESTS_CACHE_TTL = 3600
 
-# Language detection by file extension
 LANGUAGE_MAP = {
     '.py': 'python',
     '.js': 'javascript',
@@ -31,7 +33,6 @@ LANGUAGE_MAP = {
     '.kt': 'kotlin',
 }
 
-# Test framework detection
 FRAMEWORK_DETECTORS = {
     'python': {
         'files': ['pytest.ini', 'setup.cfg', 'pyproject.toml', 'conftest.py'],
@@ -55,6 +56,13 @@ FRAMEWORK_DETECTORS = {
 }
 
 
+def _report_progress(repo_id, job_id, progress_cb, status, percent, message):
+    if job_id:
+        db.update_job_status(repo_id, job_id, status, percent, message)
+    if progress_cb:
+        progress_cb(percent, status, message)
+
+
 def _detect_language(file_path):
     """Detect programming language from file extension."""
     for ext, lang in LANGUAGE_MAP.items():
@@ -64,21 +72,17 @@ def _detect_language(file_path):
 
 
 def _detect_test_framework(token, owner, repo, language):
-    """Detect the test framework used in the repo (legacy, uses individual API calls)."""
     return _detect_test_framework_fast(token, owner, repo, language, set())
 
 
 def _detect_test_framework_fast(token, owner, repo, language, tree_paths):
-    """Detect the test framework used in the repo using pre-fetched tree paths for speed."""
+    """Detect the test framework used in the repo using pre-fetched tree paths."""
     detector = FRAMEWORK_DETECTORS.get(language, {})
 
-    # For Python, check for pytest markers via tree (no API calls needed)
     if language == 'python':
         for check_file in detector.get('files', []):
             if check_file in tree_paths:
                 return 'pytest'
-
-        # Only read requirements.txt if it exists in the tree
         if 'requirements.txt' in tree_paths:
             try:
                 req = gh.get_file_content(token, owner, repo, 'requirements.txt')
@@ -89,7 +93,6 @@ def _detect_test_framework_fast(token, owner, repo, language, tree_paths):
             except Exception:
                 pass
 
-    # For JS/TS, check package.json (only one API call)
     if language in ('javascript', 'typescript'):
         if 'package.json' in tree_paths or not tree_paths:
             try:
@@ -104,47 +107,41 @@ def _detect_test_framework_fast(token, owner, repo, language, tree_paths):
     return detector.get('default', 'unknown')
 
 
-def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, job_id=None):
-    """
-    Generate unit tests for a file or function.
+def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, job_id=None, progress_cb=None):
+    """Generate unit tests for a file or function with Redis caching by file SHA."""
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching source file & repo structure...')
 
-    1. Detect language and test framework
-    2. Fetch the source file
-    3. Call AI to generate tests
-    4. Save to Firestore
-    """
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'fetching_diff', 10, 'Fetching source file...')
-
-    # Detect language
     language = _detect_language(file_path)
     if language == 'unknown':
         raise ValueError(f"Unsupported file type: {file_path}")
 
-    # Fetch the source file
-    try:
-        file_data = gh.get_file_content(token, owner, repo, file_path)
-        file_content = file_data.get('decoded_content', '')
-    except Exception as e:
-        logger.error(f"Failed to fetch file: {e}")
-        raise
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        file_future = executor.submit(gh.get_file_content, token, owner, repo, file_path)
+        tree_future = executor.submit(gh.get_repo_tree, token, owner, repo)
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'fetching_diff', 30, 'Detecting test framework...')
+        file_data = file_future.result()
+        file_content = truncate_text(file_data.get('decoded_content', ''), 15000)
+        file_sha = file_data.get('sha', 'head')
 
-    # Detect test framework using the repo tree (avoids multiple API calls)
-    try:
-        tree_data = gh.get_repo_tree(token, owner, repo)
-        tree_paths = {item['path'] for item in tree_data.get('tree', [])}
-    except Exception:
-        tree_paths = set()
+        try:
+            tree_data = tree_future.result()
+            tree_paths = {item['path'] for item in tree_data.get('tree', [])}
+        except Exception:
+            tree_paths = set()
 
+    cache_key = f"ai_cache:tests:{owner}/{repo}:{file_path}:{file_sha}:{function_name or ''}"
+    cached = cache_get_json(cache_key)
+    if cached is not None:
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Tests loaded from cache!')
+        if job_id:
+            db.clear_job_status(repo_id, job_id)
+        return cached
+
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 35, 'Detecting test framework...')
     test_framework = _detect_test_framework_fast(token, owner, repo, language, tree_paths)
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'calling_ai', 50, f'Generating {test_framework} tests with AI...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 55, f'Generating {test_framework} tests with AI...')
 
-    # Generate tests with AI
     system, user_prompt = test_scaffolding_prompt(
         file_content, file_path, language, test_framework, function_name
     )
@@ -160,25 +157,25 @@ def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, j
         'aiProvider': result['provider'],
     }
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'saving', 90, 'Saving generated tests...')
-
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving generated tests...')
     db.save_test(repo_id, test_id, test_data)
 
+    final = {**test_data, 'id': test_id}
+    cache_set_json(cache_key, final, TESTS_CACHE_TTL)
+
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Tests generated!')
     if job_id:
-        db.update_job_status(repo_id, job_id, 'done', 100, 'Tests generated!')
         db.clear_job_status(repo_id, job_id)
 
-    return {**test_data, 'id': test_id}
+    return final
 
 
 def commit_test_to_github(token, owner, repo, test_path, content, message):
     """Commit generated test file to the repository."""
     try:
-        result = gh.create_or_update_file(
+        return gh.create_or_update_file(
             token, owner, repo, test_path, content, message
         )
-        return result
     except Exception as e:
         logger.error(f"Failed to commit test file: {e}")
         raise

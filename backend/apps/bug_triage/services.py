@@ -1,22 +1,27 @@
 """
-Bug Triage Assistant service.
-
-Analyzes GitHub issues and suggests:
-- Labels
-- Severity (P0–P3)
-- Likely owner (based on git blame / commit history)
-- Duplicate detection (keyword/TF-IDF similarity)
+Bug Triage Assistant service with parallel GitHub reads, Redis caching,
+and SSE progress callbacks.
 """
-import re
-import uuid
-import logging
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import logging
+import re
 from apps.ai.ai_client import generate_json
+from apps.ai.diff_utils import truncate_text
 from apps.ai.prompts.templates import bug_triage_prompt
 from apps.github_integration import github_client as gh
 from apps.core import firestore_client as db
+from apps.core.redis_client import cache_get_json, cache_set_json
 
 logger = logging.getLogger(__name__)
+TRIAGE_CACHE_TTL = 3600
+
+
+def _report_progress(repo_id, job_id, progress_cb, status, percent, message):
+    if job_id:
+        db.update_job_status(repo_id, job_id, status, percent, message)
+    if progress_cb:
+        progress_cb(percent, status, message)
 
 
 def _extract_file_paths(issue_body):
@@ -33,49 +38,49 @@ def _extract_file_paths(issue_body):
 
 
 def _find_file_authors(token, owner, repo, file_paths):
-    """Find recent commit authors for the mentioned files."""
+    """Find recent commit authors for mentioned files in parallel."""
+    targets = file_paths[:5]
+    if not targets:
+        return {}
+
     authors = Counter()
-    for path in file_paths[:5]:  # Limit to 5 files
-        try:
-            commits = gh.list_commits(token, owner, repo, path=path, per_page=10)
-            for commit in commits:
-                author = commit.get('author', {})
-                if author and author.get('login'):
-                    authors[author['login']] += 1
-        except Exception as e:
-            logger.warning(f"Failed to get commits for {path}: {e}")
+    with ThreadPoolExecutor(max_workers=min(5, len(targets))) as executor:
+        futures = {
+            executor.submit(gh.list_commits, token, owner, repo, path=path, per_page=10): path
+            for path in targets
+        }
+        for future in as_completed(futures):
+            path = futures[future]
+            try:
+                commits = future.result()
+                for commit in commits:
+                    author = commit.get('author', {})
+                    if author and author.get('login'):
+                        authors[author['login']] += 1
+            except Exception as e:
+                logger.warning(f"Failed to get commits for {path}: {e}")
 
     return dict(authors.most_common(5))
 
 
 def _simple_duplicate_check(issue_title, existing_issues):
-    """
-    Simple keyword-based duplicate check using TF-IDF-like similarity.
-
-    NOTE: For production, this should use embedding-based semantic search
-    (e.g., sentence-transformers or OpenAI embeddings) for better accuracy.
-    """
+    """Keyword-based duplicate check using Jaccard similarity."""
     if not existing_issues:
         return []
 
-    # Tokenize the title
-    title_words = set(re.findall(r'\w+', issue_title.lower()))
-    title_words -= {'the', 'a', 'an', 'is', 'are', 'was', 'were', 'in', 'on', 'at', 'to', 'for', 'of', 'and', 'or'}
+    stop = {'the', 'a', 'an', 'is', 'are', 'was', 'were', 'in', 'on', 'at', 'to', 'for', 'of', 'and', 'or'}
+    title_words = set(re.findall(r'\w+', issue_title.lower())) - stop
 
     duplicates = []
     for issue in existing_issues:
         other_title = issue.get('title', '')
-        other_words = set(re.findall(r'\w+', other_title.lower()))
-        other_words -= {'the', 'a', 'an', 'is', 'are', 'was', 'were', 'in', 'on', 'at', 'to', 'for', 'of', 'and', 'or'}
-
+        other_words = set(re.findall(r'\w+', other_title.lower())) - stop
         if not title_words or not other_words:
             continue
 
-        # Jaccard similarity
         intersection = title_words & other_words
         union = title_words | other_words
         similarity = len(intersection) / len(union) if union else 0
-
         if similarity > 0.4:
             duplicates.append({
                 'number': issue.get('number'),
@@ -86,38 +91,34 @@ def _simple_duplicate_check(issue_title, existing_issues):
     return sorted(duplicates, key=lambda x: x['similarity'], reverse=True)[:3]
 
 
-def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None):
-    """
-    Analyze a GitHub issue end-to-end.
+def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progress_cb=None):
+    """Analyze a GitHub issue end-to-end with Redis caching by updated_at."""
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching issue & open issues...')
 
-    1. Fetch the issue from GitHub
-    2. Extract file paths from the issue body
-    3. Find likely owners from git commit history
-    4. Check for duplicate issues
-    5. Call AI for triage suggestions
-    6. Save results to Firestore
-    """
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'fetching_diff', 10, 'Fetching issue details...')
+    # Fetch target issue and existing open issues in parallel
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        issue_future = executor.submit(gh.get_issue, token, owner, repo, issue_number)
+        list_future = executor.submit(gh.list_issues, token, owner, repo, state='open')
+        issue = issue_future.result()
+        existing_issues = list_future.result()
 
-    # Fetch the issue
-    issue = gh.get_issue(token, owner, repo, issue_number)
+    updated_at = issue.get('updated_at', '')
+    cache_key = f"ai_cache:triage:{owner}/{repo}:{issue_number}:{updated_at}"
+    cached = cache_get_json(cache_key)
+    if cached is not None:
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Triage loaded from cache!')
+        if job_id:
+            db.clear_job_status(repo_id, job_id)
+        return cached
+
     issue_title = issue.get('title', '')
-    issue_body = issue.get('body', '')
+    issue_body = truncate_text(issue.get('body', ''), 8000)
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'fetching_diff', 30, 'Analyzing file references...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 35, 'Analyzing file references & duplicates...')
 
-    # Extract file paths and find authors
     file_paths = _extract_file_paths(issue_body)
     file_authors = _find_file_authors(token, owner, repo, file_paths) if file_paths else {}
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'fetching_diff', 40, 'Checking for duplicates...')
-
-    # Check for duplicates
-    existing_issues = gh.list_issues(token, owner, repo, state='open')
-    # Remove the current issue from the list
     existing_issues = [i for i in existing_issues if i.get('number') != issue_number]
     potential_duplicates = _simple_duplicate_check(issue_title, existing_issues)
 
@@ -125,26 +126,21 @@ def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None):
         f"- #{i.get('number')}: {i.get('title', '')}"
         for i in existing_issues[:20]
     ])
-
     file_authors_text = '\n'.join([
         f"- {author}: {count} recent commits on relevant files"
         for author, count in file_authors.items()
     ])
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'calling_ai', 60, 'AI analyzing issue...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 60, 'AI analyzing issue...')
 
-    # Call AI for triage
     system, user_prompt = bug_triage_prompt(
         issue_title, issue_body, existing_issues_text, file_authors_text
     )
     result = generate_json(user_prompt, system=system)
     triage_data = result['data']
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'saving', 90, 'Saving triage results...')
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving triage results...')
 
-    # Build the report
     report = {
         'labels': triage_data.get('labels', []),
         'severity': triage_data.get('severity', 'P2'),
@@ -159,9 +155,10 @@ def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None):
     }
 
     db.save_triage(repo_id, issue_number, report)
+    cache_set_json(cache_key, report, TRIAGE_CACHE_TTL)
 
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Triage complete!')
     if job_id:
-        db.update_job_status(repo_id, job_id, 'done', 100, 'Triage complete!')
         db.clear_job_status(repo_id, job_id)
 
     return report

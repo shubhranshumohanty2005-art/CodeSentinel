@@ -1,29 +1,38 @@
 """
-Docs & Changelog Generator service.
-
-Modes:
-- "readme": Generates/updates a README by reading the repo file tree and key source files
-- "changelog": Generates a changelog entry from commits between two refs
+Docs & Changelog Generator service with parallel file reads, diff/file filtering,
+Redis caching, and progress callbacks for SSE streaming.
 """
-import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
+import uuid
 from apps.ai.ai_client import generate
+from apps.ai.diff_utils import should_skip_file, truncate_text
 from apps.ai.prompts.templates import docs_readme_prompt, docs_changelog_prompt
 from apps.github_integration import github_client as gh
 from apps.core import firestore_client as db
+from apps.core.redis_client import cache_get_json, cache_set_json
 
 logger = logging.getLogger(__name__)
 
-# Limits for readme generation
 MAX_FILES_TO_READ = 10
-MAX_FILE_SIZE = 5000  # chars
+MAX_FILE_SIZE = 5000
+DOCS_CACHE_TTL = 3600
+
+
+def _report_progress(repo_id, job_id, progress_cb, status, percent, message):
+    if job_id:
+        db.update_job_status(repo_id, job_id, status, percent, message)
+    if progress_cb:
+        progress_cb(percent, status, message)
 
 
 def _build_file_tree_string(tree_data):
     """Build a readable file tree string from GitHub API tree response."""
     tree = tree_data.get('tree', [])
     lines = []
-    for item in tree[:100]:  # Limit to 100 entries
+    for item in tree[:100]:
+        if should_skip_file(item.get('path', '')):
+            continue
         indent = '  ' * item['path'].count('/')
         name = item['path'].split('/')[-1]
         if item['type'] == 'tree':
@@ -34,8 +43,7 @@ def _build_file_tree_string(tree_data):
 
 
 def _get_key_files_content(token, owner, repo, tree_data):
-    """Read the content of key files for README generation."""
-    # Priority files to read
+    """Read key files in parallel for README generation."""
     priority_files = [
         'README.md', 'package.json', 'requirements.txt', 'setup.py',
         'Cargo.toml', 'go.mod', 'pom.xml', 'Makefile', 'Dockerfile',
@@ -45,41 +53,52 @@ def _get_key_files_content(token, owner, repo, tree_data):
     tree = tree_data.get('tree', [])
     key_files = []
 
-    # First, get priority files
     for pf in priority_files:
         for item in tree:
             if item['path'].lower() == pf.lower() and item['type'] == 'blob':
                 key_files.append(item['path'])
                 break
 
-    # Then add source files (entry points, main files)
     source_patterns = ['main.', 'index.', 'app.', 'server.', 'src/main.', 'src/index.', 'src/app.']
     for item in tree:
-        if item['type'] == 'blob' and any(item['path'].lower().startswith(p) or
-                                            item['path'].lower().endswith(p.split('.')[0] + item['path'].split('.')[-1])
-                                            for p in source_patterns):
-            if item['path'] not in key_files:
-                key_files.append(item['path'])
+        path = item.get('path', '')
+        if item.get('type') != 'blob' or should_skip_file(path):
+            continue
+        if any(
+            path.lower().startswith(p)
+            or path.lower().endswith(p.split('.')[0] + path.split('.')[-1])
+            for p in source_patterns
+        ):
+            if path not in key_files:
+                key_files.append(path)
 
-    # Read the content of each key file
-    contents = []
-    for path in key_files[:MAX_FILES_TO_READ]:
-        try:
-            file_data = gh.get_file_content(token, owner, repo, path)
-            content = file_data.get('decoded_content', '')[:MAX_FILE_SIZE]
-            contents.append(f"### {path}\n```\n{content}\n```\n")
-        except Exception as e:
-            logger.warning(f"Failed to read {path}: {e}")
+    targets = key_files[:MAX_FILES_TO_READ]
+    if not targets:
+        return ''
 
-    return '\n'.join(contents)
+    contents_by_path = {}
+    with ThreadPoolExecutor(max_workers=min(5, len(targets))) as executor:
+        future_map = {
+            executor.submit(gh.get_file_content, token, owner, repo, path): path
+            for path in targets
+        }
+        for future in as_completed(future_map):
+            path = future_map[future]
+            try:
+                file_data = future.result()
+                content = truncate_text(file_data.get('decoded_content', ''), MAX_FILE_SIZE)
+                contents_by_path[path] = f"### {path}\n```\n{content}\n```\n"
+            except Exception as e:
+                logger.warning(f"Failed to read {path}: {e}")
+
+    return '\n'.join(contents_by_path[p] for p in targets if p in contents_by_path)
 
 
-def generate_readme(token, owner, repo, repo_id, job_id=None):
+def generate_readme(token, owner, repo, repo_id, job_id=None, progress_cb=None):
     """Generate a README.md for a repository."""
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'fetching_diff', 10, 'Reading repository structure...')
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Reading repository structure...')
 
-    # Get repo tree
+    tree_data = {'tree': [], 'sha': 'head'}
     try:
         tree_data = gh.get_repo_tree(token, owner, repo)
         file_tree = _build_file_tree_string(tree_data)
@@ -87,19 +106,24 @@ def generate_readme(token, owner, repo, repo_id, job_id=None):
         logger.error(f"Failed to get repo tree: {e}")
         file_tree = "(File tree unavailable)"
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'fetching_diff', 30, 'Reading key files...')
+    tree_sha = tree_data.get('sha', 'head')
+    cache_key = f"ai_cache:docs:readme:{owner}/{repo}:{tree_sha}"
+    cached = cache_get_json(cache_key)
+    if cached is not None:
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'README loaded from cache!')
+        if job_id:
+            db.clear_job_status(repo_id, job_id)
+        return cached
 
-    # Read key files
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 30, 'Reading key files...')
+
     try:
-        key_content = _get_key_files_content(token, owner, repo, tree_data if 'tree_data' in dir() else {'tree': []})
+        key_content = _get_key_files_content(token, owner, repo, tree_data)
     except Exception:
         key_content = "(Key files unavailable)"
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'calling_ai', 50, 'Generating README with AI...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 50, 'Generating README with AI...')
 
-    # Generate with AI
     repo_name = f"{owner}/{repo}"
     system, user_prompt = docs_readme_prompt(repo_name, file_tree, key_content)
     result = generate(user_prompt, system=system)
@@ -111,39 +135,44 @@ def generate_readme(token, owner, repo, repo_id, job_id=None):
         'aiProvider': result['provider'],
     }
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'saving', 90, 'Saving generated docs...')
-
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving generated docs...')
     db.save_docs(repo_id, doc_id, doc_data)
 
+    final = {**doc_data, 'id': doc_id}
+    cache_set_json(cache_key, final, DOCS_CACHE_TTL)
+
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'README generated!')
     if job_id:
-        db.update_job_status(repo_id, job_id, 'done', 100, 'README generated!')
         db.clear_job_status(repo_id, job_id)
 
-    return {**doc_data, 'id': doc_id}
+    return final
 
 
-def generate_changelog(token, owner, repo, base_ref, head_ref, repo_id, job_id=None):
+def generate_changelog(token, owner, repo, base_ref, head_ref, repo_id, job_id=None, progress_cb=None):
     """Generate a changelog entry from commits between two refs."""
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'fetching_diff', 10, 'Fetching commits...')
+    cache_key = f"ai_cache:docs:changelog:{owner}/{repo}:{base_ref}:{head_ref}"
+    cached = cache_get_json(cache_key)
+    if cached is not None:
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Changelog loaded from cache!')
+        if job_id:
+            db.clear_job_status(repo_id, job_id)
+        return cached
 
-    # Get commits between refs
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching commits...')
+
     try:
         compare_data = gh.get_commits_between(token, owner, repo, base_ref, head_ref)
         commits = compare_data.get('commits', [])
         commit_text = '\n'.join([
             f"- {c['commit']['message'].split(chr(10))[0]} ({c['sha'][:7]}) by {c['commit']['author']['name']}"
-            for c in commits
+            for c in commits[:100]
         ])
     except Exception as e:
         logger.error(f"Failed to fetch commits: {e}")
         commit_text = f"(Failed to fetch commits: {e})"
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'calling_ai', 50, 'Generating changelog with AI...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 50, 'Generating changelog with AI...')
 
-    # Generate with AI
     repo_name = f"{owner}/{repo}"
     system, user_prompt = docs_changelog_prompt(repo_name, commit_text)
     result = generate(user_prompt, system=system)
@@ -157,22 +186,22 @@ def generate_changelog(token, owner, repo, base_ref, head_ref, repo_id, job_id=N
         'headRef': head_ref,
     }
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'saving', 90, 'Saving changelog...')
-
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving changelog...')
     db.save_docs(repo_id, doc_id, doc_data)
 
+    final = {**doc_data, 'id': doc_id}
+    cache_set_json(cache_key, final, 1800)
+
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Changelog generated!')
     if job_id:
-        db.update_job_status(repo_id, job_id, 'done', 100, 'Changelog generated!')
         db.clear_job_status(repo_id, job_id)
 
-    return {**doc_data, 'id': doc_id}
+    return final
 
 
 def commit_docs_to_github(token, owner, repo, file_path, content, message):
     """Commit generated docs to the repository via GitHub API."""
     try:
-        # Check if file already exists to get its SHA
         try:
             existing = gh.get_file_content(token, owner, repo, file_path)
             sha = existing.get('sha')

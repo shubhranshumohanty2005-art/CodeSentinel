@@ -1,41 +1,30 @@
 """
-PR Review service — fetches diff, analyzes with AI, saves report.
+PR Review service — fetches diff, filters/caps payloads, analyzes in parallel
+with AI, caches by (repo, pr_number, head_sha) in Redis, and saves report.
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
-import uuid
 from apps.ai.ai_client import generate_json
+from apps.ai.diff_utils import filter_and_cap_diff
 from apps.ai.skills.github_diff_summarizer import summarize_diff
 from apps.ai.prompts.templates import pr_review_prompt
 from apps.github_integration import github_client as gh
 from apps.core import firestore_client as db
+from apps.core.redis_client import cache_get_json, cache_set_json
 
 logger = logging.getLogger(__name__)
 
 # Max diff size per chunk (chars) to stay within token limits
-MAX_CHUNK_SIZE = 12000
+MAX_CHUNK_SIZE = 10000
+MAX_TOTAL_DIFF_SIZE = 30000
+PR_CACHE_TTL = 3600  # 1 hour
 
 
-def _parse_diff_by_file(diff_text):
-    """Split a unified diff into per-file chunks."""
-    files = []
-    current_file = None
-    current_lines = []
-
-    for line in diff_text.split('\n'):
-        if line.startswith('diff --git'):
-            if current_file:
-                files.append((current_file, '\n'.join(current_lines)))
-            # Extract file path from diff header
-            parts = line.split(' b/')
-            current_file = parts[-1] if len(parts) > 1 else 'unknown'
-            current_lines = [line]
-        else:
-            current_lines.append(line)
-
-    if current_file:
-        files.append((current_file, '\n'.join(current_lines)))
-
-    return files
+def _report_progress(repo_id, job_id, progress_cb, status, percent, message):
+    if job_id:
+        db.update_job_status(repo_id, job_id, status, percent, message)
+    if progress_cb:
+        progress_cb(percent, status, message)
 
 
 def _chunk_diff(file_path, diff_content):
@@ -62,107 +51,121 @@ def _chunk_diff(file_path, diff_content):
     return chunks
 
 
-def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None):
-    """
-    Analyze a pull request end-to-end.
-
-    1. Fetches the PR diff from GitHub
-    2. Chunks it per file
-    3. Sends each chunk to AI for analysis
-    4. Aggregates results
-    5. Saves to Firestore
-    6. Updates job status in RTDB
-
-    Returns the full review report.
-    """
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'fetching_diff', 10, 'Fetching PR diff from GitHub...')
-
-    # Fetch diff
+def _analyze_chunk(chunk_path, chunk_content):
     try:
-        diff_text = gh.get_pr_diff(token, owner, repo, pr_number)
+        system, user_prompt = pr_review_prompt(chunk_path, chunk_content)
+        result = generate_json(user_prompt, system=system)
+        data = result['data']
+        comments = data.get('comments', [])
+        for comment in comments:
+            comment['provider'] = result['provider']
+        return comments
     except Exception as e:
-        logger.error(f"Failed to fetch PR diff: {e}")
+        logger.warning(f"Failed to analyze chunk {chunk_path}: {e}")
+        return [{
+            'file': chunk_path,
+            'line': 0,
+            'severity': 'info',
+            'comment': f'Analysis failed for this file: {e}',
+        }]
+
+
+def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=None):
+    """
+    Analyze a pull request end-to-end with Redis caching by (repo, pr_number, head_sha).
+    """
+    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching PR metadata & diff...')
+
+    # Fetch PR info and diff in parallel
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        pr_future = executor.submit(gh.get_pull_request, token, owner, repo, pr_number)
+        diff_future = executor.submit(gh.get_pr_diff, token, owner, repo, pr_number)
+        pr_info = pr_future.result()
+        try:
+            diff_text = diff_future.result()
+        except Exception as e:
+            logger.error(f"Failed to fetch PR diff: {e}")
+            _report_progress(repo_id, job_id, progress_cb, 'error', 0, f'Failed to fetch diff: {e}')
+            raise
+
+    head_sha = (pr_info.get('head') or {}).get('sha', 'unknown')
+    cache_key = f"ai_cache:pr_review:{owner}/{repo}:{pr_number}:{head_sha}"
+    cached_report = cache_get_json(cache_key)
+    if cached_report is not None:
+        logger.info(f"PR review cache hit: {cache_key}")
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Review loaded from cache!')
         if job_id:
-            db.update_job_status(repo_id, job_id, 'error', 0, f'Failed to fetch diff: {e}')
-        raise
+            db.clear_job_status(repo_id, job_id)
+        return cached_report
 
-    # Also get a summary using the reusable skill
-    pr_info = gh.get_pull_request(token, owner, repo, pr_number)
     context = f"PR #{pr_number}: {pr_info.get('title', '')}"
+    capped_diff, file_diffs, skipped_files = filter_and_cap_diff(
+        diff_text,
+        max_total_chars=MAX_TOTAL_DIFF_SIZE,
+        max_file_chars=MAX_CHUNK_SIZE,
+    )
+    if skipped_files:
+        logger.info(f"Skipped {len(skipped_files)} lock/binary/minified/overflow files in PR #{pr_number}")
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'calling_ai', 30, 'Analyzing diff with AI...')
+    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 30, 'Analyzing diff with AI...')
 
-    # Get high-level summary via the reusable skill
-    try:
-        summary_result = summarize_diff(diff_text[:MAX_CHUNK_SIZE], context=context)
-        diff_summary = summary_result['data']
-    except Exception as e:
-        logger.warning(f"Diff summarizer skill failed: {e}")
-        diff_summary = {'summary': 'Summary unavailable', 'risk_level': 'medium'}
-
-    # Parse diff by file and analyze each chunk
-    file_diffs = _parse_diff_by_file(diff_text)
-    all_comments = []
-    total_chunks = sum(len(_chunk_diff(fp, dc)) for fp, dc in file_diffs)
-    processed = 0
-
+    all_chunks = []
     for file_path, file_diff in file_diffs:
-        chunks = _chunk_diff(file_path, file_diff)
-        for chunk_path, chunk_content in chunks:
-            try:
-                system, user_prompt = pr_review_prompt(chunk_path, chunk_content)
-                result = generate_json(user_prompt, system=system)
-                data = result['data']
+        all_chunks.extend(_chunk_diff(file_path, file_diff))
 
-                if 'comments' in data:
-                    for comment in data['comments']:
-                        comment['provider'] = result['provider']
-                    all_comments.extend(data['comments'])
+    total_chunks = len(all_chunks)
+    all_comments = []
+    diff_summary = {'summary': 'Summary unavailable', 'risk_level': 'medium'}
 
-            except Exception as e:
-                logger.warning(f"Failed to analyze chunk {chunk_path}: {e}")
-                all_comments.append({
-                    'file': chunk_path,
-                    'line': 0,
-                    'severity': 'info',
-                    'comment': f'Analysis failed for this file: {e}',
-                })
+    # Run summary + per-file chunk reviews in parallel
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        summary_future = executor.submit(summarize_diff, capped_diff[:MAX_CHUNK_SIZE], context=context)
+        chunk_futures = [
+            executor.submit(_analyze_chunk, chunk_path, chunk_content)
+            for chunk_path, chunk_content in all_chunks
+        ]
 
+        processed = 0
+        for future in as_completed(chunk_futures):
+            all_comments.extend(future.result())
             processed += 1
-            if job_id:
-                percent = 30 + int((processed / max(total_chunks, 1)) * 50)
-                db.update_job_status(repo_id, job_id, 'calling_ai', percent,
-                                     f'Analyzed {processed}/{total_chunks} chunks...')
+            percent = 30 + int((processed / max(total_chunks, 1)) * 55)
+            _report_progress(
+                repo_id, job_id, progress_cb, 'calling_ai', percent,
+                f'Analyzed {processed}/{total_chunks} chunks...'
+            )
 
-    # Calculate overall risk score
+        try:
+            diff_summary = summary_future.result()['data']
+        except Exception as e:
+            logger.warning(f"Diff summarizer skill failed: {e}")
+
     severity_weights = {'critical': 25, 'warning': 10, 'info': 2}
     risk_score = min(100, sum(
         severity_weights.get(c.get('severity', 'info'), 2)
         for c in all_comments
     ))
 
-    if job_id:
-        db.update_job_status(repo_id, job_id, 'saving', 90, 'Saving review report...')
+    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving review report...')
 
-    # Build the report
     report = {
         'summary': diff_summary.get('summary', 'Review complete'),
         'riskScore': risk_score,
         'comments': all_comments,
         'filesAnalyzed': len(file_diffs),
+        'filesSkipped': len(skipped_files),
         'diffSummary': diff_summary,
         'aiProvider': all_comments[0].get('provider', 'unknown') if all_comments else 'none',
         'prTitle': pr_info.get('title', ''),
         'prUrl': pr_info.get('html_url', ''),
+        'headSha': head_sha,
     }
 
-    # Save to Firestore
     db.save_pr_review(repo_id, pr_number, report)
+    cache_set_json(cache_key, report, PR_CACHE_TTL)
 
+    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Review complete!')
     if job_id:
-        db.update_job_status(repo_id, job_id, 'done', 100, 'Review complete!')
         db.clear_job_status(repo_id, job_id)
 
     return report
@@ -170,7 +173,7 @@ def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None):
 
 def post_review_to_github(token, owner, repo, pr_number, report):
     """Post the review comments back to GitHub."""
-    body = f"## 🛡️ CodeSentinel Review\n\n"
+    body = "## 🛡️ CodeSentinel Review\n\n"
     body += f"**Risk Score:** {report['riskScore']}/100\n\n"
     body += f"**Summary:** {report['summary']}\n\n"
     body += f"### Issues Found: {len(report['comments'])}\n\n"

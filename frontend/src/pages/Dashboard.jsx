@@ -19,6 +19,7 @@ const tools = [
 export default function Dashboard() {
   const { user } = useAuth();
   const [healthLoading, setHealthLoading] = useState(false);
+  const [healthProgress, setHealthProgress] = useState(null);
   const [healthReport, setHealthReport] = useState(null);
 
   const { repos, loading: reposLoading, error: reposError } = useRepos();
@@ -35,13 +36,17 @@ export default function Dashboard() {
   const handleRunHealth = async () => {
     if (!selectedRepo) return;
     setHealthLoading(true);
+    setHealthProgress('Starting health agent...');
     try {
-      const res = await runHealthAgent(selectedRepo);
+      const res = await runHealthAgent(selectedRepo, {
+        onProgress: (p) => setHealthProgress(`${p.message || p.status} (${p.percent || 0}%)`),
+      });
       setHealthReport(res.data.report);
     } catch (e) {
       alert(e.message || 'Health agent failed');
     } finally {
       setHealthLoading(false);
+      setHealthProgress(null);
     }
   };
 
@@ -134,6 +139,10 @@ export default function Dashboard() {
               {renderRepoControls()}
             </div>
           </div>
+
+          {healthProgress && (
+            <div className="mb-3 text-xs text-accent animate-pulse">{healthProgress}</div>
+          )}
 
           {healthReport && (
             <div className="mt-4 p-4 bg-white/5 rounded-xl">

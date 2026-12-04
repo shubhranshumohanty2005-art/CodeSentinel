@@ -1,9 +1,10 @@
-"""PR Review views — analyze PRs and post comments to GitHub."""
+"""PR Review views — analyze PRs (JSON or SSE stream) and post comments to GitHub."""
 import uuid
 import logging
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from apps.core import firestore_client as db
+from apps.core.streaming import wants_stream, sse_job_response
 from . import services
 
 logger = logging.getLogger(__name__)
@@ -14,6 +15,7 @@ def analyze_pr_view(request):
     """
     POST /api/pr-review/analyze/
     Body: { "repo": "owner/name", "pr_number": 123 }
+    Supports SSE streaming when `?stream=true` or `Accept: text/event-stream`.
     """
     uid = getattr(request, 'user_id', None)
     if not uid:
@@ -37,8 +39,25 @@ def analyze_pr_view(request):
     if not token:
         return Response({'error': 'GitHub token not found. Please sign out and sign in again to re-authorize.'}, status=400)
 
-    # Initialize job status
     db.update_job_status(repo_id, job_id, 'queued', 0, 'Starting PR review...')
+
+    if wants_stream(request):
+        def _worker(emit):
+            emit('progress', {'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting PR review...'})
+            try:
+                report = services.analyze_pr(
+                    token, owner, repo_name, pr_number, repo_id, job_id,
+                    progress_cb=lambda pct, st, msg: emit('progress', {
+                        'job_id': job_id, 'status': st, 'percent': pct, 'message': msg,
+                    }),
+                )
+                emit('result', {'report': report, 'job_id': job_id})
+            except Exception as exc:
+                logger.error(f"PR review failed: {exc}")
+                db.update_job_status(repo_id, job_id, 'error', 0, str(exc))
+                emit('error', {'error': str(exc), 'job_id': job_id})
+
+        return sse_job_response(_worker)
 
     try:
         report = services.analyze_pr(

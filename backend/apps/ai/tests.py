@@ -13,6 +13,10 @@ from django.test import TestCase, override_settings
 class AiClientFallbackTests(TestCase):
     """Test the AI fallback chain: NVIDIA → Gemini → Groq."""
 
+    def setUp(self):
+        from apps.ai.ai_client import reset_all_circuits
+        reset_all_circuits()
+
     @patch('apps.ai.ai_client._call_nvidia')
     def test_nvidia_primary_success(self, mock_nvidia):
         """Test that NVIDIA is tried first and returns on success."""
@@ -159,3 +163,66 @@ class FirestoreClientTests(TestCase):
             f = Fernet(key.encode())
             decrypted = f.decrypt(encrypted.encode()).decode()
             self.assertEqual(decrypted, 'my-github-token')
+
+
+class DiffUtilsAndCircuitBreakerTests(TestCase):
+    """Test diff filtering/capping, circuit breaker, PR review cache, and SSE stream."""
+
+    def test_filter_and_cap_diff_skips_lockfiles_binaries_minified(self):
+        from apps.ai.diff_utils import filter_and_cap_diff
+        sample_diff = "\n".join([
+            "diff --git a/package-lock.json b/package-lock.json",
+            "+lockfile content",
+            "diff --git a/assets/logo.png b/assets/logo.png",
+            "Binary files a/assets/logo.png and b/assets/logo.png differ",
+            "diff --git a/dist/app.min.js b/dist/app.min.js",
+            "+minified",
+            "diff --git a/src/app.py b/src/app.py",
+            "+" + ("x" * 200),
+        ])
+        capped, kept, skipped = filter_and_cap_diff(sample_diff, max_total_chars=500, max_file_chars=80)
+        self.assertEqual([p for p, _ in kept], ['src/app.py'])
+        self.assertEqual(set(skipped), {'package-lock.json', 'assets/logo.png', 'dist/app.min.js'})
+        self.assertIn('[truncated', capped)
+
+    @override_settings(NVIDIA_API_KEY='k1', GEMINI_API_KEY='k2', GROQ_API_KEY='k3')
+    @patch('apps.ai.ai_client._call_gemini')
+    @patch('apps.ai.ai_client._call_nvidia')
+    def test_circuit_breaker_skips_failing_provider(self, mock_nvidia, mock_gemini):
+        from apps.ai.ai_client import generate, reset_all_circuits
+        reset_all_circuits()
+        mock_nvidia.side_effect = TimeoutError("timed out")
+        mock_gemini.return_value = "ok-from-gemini"
+
+        r1 = generate("p1")
+        r2 = generate("p2")
+        self.assertEqual(r1['provider'], 'gemini')
+        self.assertEqual(r2['provider'], 'gemini')
+        # Second call skipped NVIDIA because its circuit breaker opened
+        mock_nvidia.assert_called_once()
+        reset_all_circuits()
+
+    def test_pr_review_cached_by_head_sha(self):
+        from apps.pr_review import services
+        cached_report = {'summary': 'cached', 'riskScore': 0, 'comments': []}
+        with patch('apps.pr_review.services.gh.get_pull_request', return_value={'head': {'sha': 'sha123'}, 'title': 't'}), \
+             patch('apps.pr_review.services.gh.get_pr_diff', return_value='diff'), \
+             patch('apps.pr_review.services.cache_get_json', return_value=cached_report) as mock_get, \
+             patch('apps.pr_review.services.summarize_diff') as mock_sum:
+            report = services.analyze_pr('tok', 'octo', 'repo', 7, 'octo_repo')
+        self.assertEqual(report['summary'], 'cached')
+        mock_get.assert_called_once_with('ai_cache:pr_review:octo/repo:7:sha123')
+        mock_sum.assert_not_called()
+
+    def test_sse_job_response_streams_events(self):
+        from apps.core.streaming import sse_job_response
+
+        def _worker(emit):
+            emit('progress', {'percent': 50})
+            emit('result', {'ok': True})
+
+        resp = sse_job_response(_worker)
+        body = b''.join(resp.streaming_content).decode('utf-8')
+        self.assertIn('event: progress', body)
+        self.assertIn('event: result', body)
+        self.assertIn('"ok": true', body)

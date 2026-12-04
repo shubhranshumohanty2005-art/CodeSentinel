@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import Loader, { ProgressBar } from '../components/shared/Loader';
@@ -10,7 +10,6 @@ import RepoSelect from '../components/shared/RepoSelect';
 import { analyzePR, postPRToGithub } from '../api/client';
 import { useJobStatus } from '../hooks/useJobStatus';
 import { useRepos } from '../hooks/useRepos';
-import { markOnce } from '../utils/perf';
 
 export default function PRReview() {
   const { repos, loading: reposLoading, error: reposError } = useRepos();
@@ -20,29 +19,30 @@ export default function PRReview() {
   const [report, setReport] = useState(null);
   const [error, setError] = useState(null);
   const [jobId, setJobId] = useState(null);
+  const [streamStatus, setStreamStatus] = useState(null);
   const [posting, setPosting] = useState(false);
 
-  useEffect(() => {
-    if (!reposLoading && repos.length > 0) {
-      markOnce('pr-review-repos-dropdown-render');
-    }
-  }, [reposLoading, repos.length]);
-
   const repoId = repo.replace('/', '_');
-  const jobStatus = useJobStatus(repoId, jobId);
+  const rtdbStatus = useJobStatus(repoId, jobId);
+  const jobStatus = streamStatus || rtdbStatus;
 
   const handleAnalyze = async () => {
     if (!repo || !prNumber) return;
     setLoading(true);
     setError(null);
     setReport(null);
+    setStreamStatus({ status: 'queued', percent: 5, message: 'Starting PR review...' });
 
     try {
-      const res = await analyzePR(repo, parseInt(prNumber));
+      const res = await analyzePR(repo, parseInt(prNumber), {
+        onProgress: (p) => setStreamStatus(p),
+      });
       setReport(res.data.report);
       setJobId(res.data.job_id);
+      setStreamStatus(null);
     } catch (e) {
       setError(e.message || 'PR analysis failed');
+      setStreamStatus(null);
     } finally {
       setLoading(false);
     }
