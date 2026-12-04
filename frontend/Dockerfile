@@ -1,19 +1,45 @@
-FROM node:20-alpine
+# ── Stage 1: Build production Vite bundle ────────────────────────────────────
+FROM node:20-alpine AS builder
 
 WORKDIR /app
 
-# Install dependencies first (cached layer)
 COPY package*.json ./
-RUN npm install
+RUN npm ci --no-audit --no-fund
 
-# Copy application source
 COPY . .
 
-# The scroll-frames directory is part of public/ and will be
-# copied with the COPY . . above.  If it was .dockerignore'd,
-# uncomment the next line:
-# COPY public/scroll-frames/ public/scroll-frames/
+ARG VITE_FIREBASE_API_KEY
+ARG VITE_FIREBASE_AUTH_DOMAIN
+ARG VITE_FIREBASE_PROJECT_ID
+ARG VITE_FIREBASE_STORAGE_BUCKET
+ARG VITE_FIREBASE_MESSAGING_SENDER_ID
+ARG VITE_FIREBASE_APP_ID
+ARG VITE_FIREBASE_RTDB_URL
+ARG VITE_API_BASE_URL=http://localhost:8000/api
+ARG VITE_GITHUB_CLIENT_ID
 
-EXPOSE 5173
+ENV VITE_FIREBASE_API_KEY=$VITE_FIREBASE_API_KEY \
+    VITE_FIREBASE_AUTH_DOMAIN=$VITE_FIREBASE_AUTH_DOMAIN \
+    VITE_FIREBASE_PROJECT_ID=$VITE_FIREBASE_PROJECT_ID \
+    VITE_FIREBASE_STORAGE_BUCKET=$VITE_FIREBASE_STORAGE_BUCKET \
+    VITE_FIREBASE_MESSAGING_SENDER_ID=$VITE_FIREBASE_MESSAGING_SENDER_ID \
+    VITE_FIREBASE_APP_ID=$VITE_FIREBASE_APP_ID \
+    VITE_FIREBASE_RTDB_URL=$VITE_FIREBASE_RTDB_URL \
+    VITE_API_BASE_URL=$VITE_API_BASE_URL \
+    VITE_GITHUB_CLIENT_ID=$VITE_GITHUB_CLIENT_ID
 
-CMD ["npm", "run", "dev"]
+RUN npm run build
+
+
+# ── Stage 2: Serve static assets with Nginx ──────────────────────────────────
+FROM nginx:1.27-alpine AS runtime
+
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=builder /app/dist /usr/share/nginx/html
+
+EXPOSE 80
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD wget -qO- http://127.0.0.1/ >/dev/null 2>&1 || exit 1
+
+CMD ["nginx", "-g", "daemon off;"]

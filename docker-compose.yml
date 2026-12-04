@@ -8,37 +8,39 @@ services:
     ports:
       - "8000:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - REDIS_URL=redis://redis:6379/0
-    dns:
-      - 8.8.8.8
-      - 8.8.4.4
+      - FIREBASE_ADMIN_SDK_JSON_PATH=/run/secrets/firebase-service-account.json
     volumes:
-      - ./backend:/app
+      - ./backend/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro
     depends_on:
       redis:
         condition: service_healthy
-    command: >
-      gunicorn codesentinel.wsgi:application
-      -c gunicorn.conf.py
-      --reload
+    command: gunicorn codesentinel.wsgi:application -c gunicorn.conf.py
 
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        VITE_FIREBASE_API_KEY: ${VITE_FIREBASE_API_KEY:-}
+        VITE_FIREBASE_AUTH_DOMAIN: ${VITE_FIREBASE_AUTH_DOMAIN:-}
+        VITE_FIREBASE_PROJECT_ID: ${VITE_FIREBASE_PROJECT_ID:-}
+        VITE_FIREBASE_STORAGE_BUCKET: ${VITE_FIREBASE_STORAGE_BUCKET:-}
+        VITE_FIREBASE_MESSAGING_SENDER_ID: ${VITE_FIREBASE_MESSAGING_SENDER_ID:-}
+        VITE_FIREBASE_APP_ID: ${VITE_FIREBASE_APP_ID:-}
+        VITE_FIREBASE_RTDB_URL: ${VITE_FIREBASE_RTDB_URL:-}
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000/api}
+        VITE_GITHUB_CLIENT_ID: ${VITE_GITHUB_CLIENT_ID:-}
     container_name: codesentinel-frontend
     restart: unless-stopped
     ports:
-      - "5173:5173"
-    env_file:
-      - .env
-    volumes:
-      - ./frontend:/app
-      - /app/node_modules
+      - "5173:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
   redis:
     image: redis:7-alpine

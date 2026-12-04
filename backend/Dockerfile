@@ -1,22 +1,49 @@
-FROM python:3.11-slim
+# ── Stage 1: Build virtual environment & wheels ──────────────────────────────
+FROM python:3.11-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.txt
+
+
+# ── Stage 2: Minimal non-root runtime ────────────────────────────────────────
+FROM python:3.11-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=8000 \
+    PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /app
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+# Create unprivileged runtime user
+RUN groupadd --system appgroup \
+    && useradd --system --gid appgroup --create-home appuser
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Copy prebuilt virtualenv only (no gcc or build tools in runtime)
+COPY --from=builder /opt/venv /opt/venv
 
-COPY . .
+# Copy application source (.dockerignore excludes secrets, caches, .env)
+COPY --chown=appuser:appgroup . .
+
+USER appuser
 
 EXPOSE 8000
 
-# Health check: hit the lightweight Django health endpoint every 30s
-HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-    CMD curl -f http://localhost:8000/api/health || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.getenv(\"PORT\", \"8000\")}/api/health', timeout=3)" || exit 1
 
 CMD ["gunicorn", "codesentinel.wsgi:application", "-c", "gunicorn.conf.py"]
