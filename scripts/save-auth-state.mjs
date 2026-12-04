@@ -9,6 +9,8 @@
  *   node scripts/save-auth-state.mjs --url https://code-sentinel-seven.vercel.app --out auth.json
  */
 
+import fs from 'node:fs';
+
 const args = process.argv.slice(2);
 function getArg(name, fallback) {
   const idx = args.indexOf(name);
@@ -17,7 +19,7 @@ function getArg(name, fallback) {
 
 const BASE_URL = getArg('--url', process.env.FRONTEND_URL || 'https://code-sentinel-seven.vercel.app');
 const OUT_FILE = getArg('--out', 'auth.json');
-const TIMEOUT_MS = Number(getArg('--timeout-ms', '180000'));
+const TIMEOUT_MS = Number(getArg('--timeout-ms', '300000'));
 
 let chromium;
 try {
@@ -28,7 +30,7 @@ try {
 }
 
 console.log(`Launching headed Chromium for ${BASE_URL}/login ...`);
-console.log('Complete the GitHub sign-in flow in the browser window. Waiting up to 3 minutes...');
+console.log(`Complete the GitHub sign-in flow in the browser window. Waiting up to ${Math.round(TIMEOUT_MS / 1000)}s...`);
 
 const browser = await chromium.launch({ headless: false });
 try {
@@ -37,43 +39,69 @@ try {
 
   await page.goto(`${BASE_URL}/login`, { waitUntil: 'domcontentloaded' });
 
-  // Wait until navigated past /login AND Firebase IndexedDB has an authUser entry
-  await page.waitForFunction(
-    async () => {
-      if (window.location.pathname === '/login') return false;
-      try {
-        const hasAuth = await new Promise((resolve) => {
-          const req = indexedDB.open('firebaseLocalStorageDb');
-          req.onerror = () => resolve(false);
-          req.onsuccess = () => {
-            const db = req.result;
-            if (!db.objectStoreNames.contains('firebaseLocalStorage')) {
-              resolve(false);
-              return;
-            }
-            const tx = db.transaction('firebaseLocalStorage', 'readonly');
-            const getAll = tx.objectStore('firebaseLocalStorage').getAll();
-            getAll.onerror = () => resolve(false);
-            getAll.onsuccess = () => {
-              const items = getAll.result || [];
-              resolve(items.some((item) => item?.value?.stsTokenManager?.accessToken));
+  // Poll from Node using page.evaluate (Playwright waitForFunction treats unawaited Promises as truthy)
+  const deadline = Date.now() + TIMEOUT_MS;
+  let signedInUid = null;
+  while (Date.now() < deadline) {
+    if (page.isClosed()) {
+      throw new Error('Browser window was closed before sign-in completed.');
+    }
+    signedInUid = await page
+      .evaluate(async () => {
+        if (window.location.pathname === '/login') return null;
+        try {
+          return await new Promise((resolve) => {
+            const req = indexedDB.open('firebaseLocalStorageDb');
+            req.onerror = () => resolve(null);
+            req.onsuccess = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains('firebaseLocalStorage')) {
+                resolve(null);
+                return;
+              }
+              const tx = db.transaction('firebaseLocalStorage', 'readonly');
+              const getAll = tx.objectStore('firebaseLocalStorage').getAll();
+              getAll.onerror = () => resolve(null);
+              getAll.onsuccess = () => {
+                const items = getAll.result || [];
+                const hit = items.find((item) => item?.value?.stsTokenManager?.accessToken);
+                resolve(hit?.value?.uid || null);
+              };
             };
-          };
-        });
-        return hasAuth;
-      } catch {
-        return false;
-      }
-    },
-    undefined,
-    { timeout: TIMEOUT_MS }
-  );
+          });
+        } catch {
+          return null;
+        }
+      })
+      .catch(() => null);
 
-  // Give initial repos fetch / persistence a moment to settle
-  await page.waitForTimeout(1500);
+    if (signedInUid) break;
+    await page.waitForTimeout(750);
+  }
+
+  if (!signedInUid) {
+    throw new Error(`Timed out after ${Math.round(TIMEOUT_MS / 1000)}s waiting for GitHub sign-in.`);
+  }
+
+  // Give initial repos fetch / localStorage persistence a moment to settle
+  await page.waitForTimeout(2000);
   await context.storageState({ path: OUT_FILE, indexedDB: true });
 
-  console.log(`\nSaved authenticated browser state (including Firebase IndexedDB) to: ${OUT_FILE}`);
+  const saved = JSON.parse(fs.readFileSync(OUT_FILE, 'utf8'));
+  const hasIdbToken = (saved.origins || []).some((o) =>
+    (o.indexedDB || []).some((db) =>
+      (db.stores || db.objectStores || []).some((st) =>
+        (st.records || []).some((rec) =>
+          Boolean(rec?.value?.value?.stsTokenManager?.accessToken || rec?.value?.stsTokenManager?.accessToken)
+        )
+      )
+    )
+  );
+  if (!hasIdbToken) {
+    throw new Error(`Saved ${OUT_FILE}, but Firebase IndexedDB token record was missing.`);
+  }
+
+  console.log(`\nSaved authenticated browser state (uid=${signedInUid}) to: ${OUT_FILE}`);
   console.log('Next, run authenticated Playwright perf checks:');
   console.log(`  node scripts/playwright-perf.mjs --url ${BASE_URL} --storage-state ${OUT_FILE} --network both`);
 } finally {
