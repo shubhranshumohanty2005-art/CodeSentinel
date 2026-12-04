@@ -6,6 +6,7 @@ Gracefully degrades (returns None / False) if Redis is unreachable or the
 """
 import json
 import logging
+import os
 import threading
 import uuid
 from django.conf import settings
@@ -31,7 +32,7 @@ def get_redis():
             import redis
             pool_kwargs = {
                 'decode_responses': True,
-                'max_connections': 20,
+                'max_connections': int(os.getenv('REDIS_MAX_CONNECTIONS', '32')),
                 'socket_connect_timeout': 2,
                 'socket_timeout': 3,
                 'retry_on_timeout': True,

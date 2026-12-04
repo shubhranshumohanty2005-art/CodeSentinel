@@ -66,12 +66,12 @@ jobs:
             --port=8000 \
             --cpu=1 \
             --memory=512Mi \
-            --concurrency=8 \
+            --concurrency=16 \
             --min-instances=1 \
-            --max-instances=4 \
+            --max-instances=10 \
             --cpu-boost \
             --timeout=120 \
-            --set-env-vars="DJANGO_DEBUG=False,DJANGO_ALLOWED_HOSTS=.run.app,FIREBASE_PROJECT_ID=${{ vars.FIREBASE_PROJECT_ID }},FIREBASE_RTDB_URL=${{ vars.FIREBASE_RTDB_URL }},CORS_ALLOWED_ORIGINS=https://code-sentinel-seven.vercel.app,GUNICORN_WORKERS=2,GUNICORN_THREADS=4,AI_PROVIDER_TIMEOUT=10" \
+            --set-env-vars="DJANGO_DEBUG=False,DJANGO_ALLOWED_HOSTS=.run.app,FIREBASE_PROJECT_ID=${{ vars.FIREBASE_PROJECT_ID }},FIREBASE_RTDB_URL=${{ vars.FIREBASE_RTDB_URL }},CORS_ALLOWED_ORIGINS=https://code-sentinel-seven.vercel.app,GUNICORN_WORKERS=2,GUNICORN_THREADS=8,AI_PROVIDER_TIMEOUT=10" \
             --set-secrets="DJANGO_SECRET_KEY=DJANGO_SECRET_KEY:latest,FIELD_ENCRYPTION_KEY=FIELD_ENCRYPTION_KEY:latest,REDIS_URL=REDIS_URL:latest,GITHUB_CLIENT_ID=GITHUB_CLIENT_ID:latest,GITHUB_CLIENT_SECRET=GITHUB_CLIENT_SECRET:latest,NVIDIA_API_KEY=NVIDIA_API_KEY:latest,GEMINI_API_KEY=GEMINI_API_KEY:latest,GROQ_API_KEY=GROQ_API_KEY:latest,FIREBASE_ADMIN_SDK_JSON=FIREBASE_ADMIN_SDK_JSON:latest"
 
       - name: Deep health check (/api/health?deep=true)

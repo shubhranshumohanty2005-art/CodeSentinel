@@ -2,7 +2,7 @@
 Core views — session creation, user profile, and health check.
 """
 import logging
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, throttle_classes
 from rest_framework.response import Response
 from . import firestore_client as db
 
@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 
 
 @api_view(['GET'])
+@throttle_classes([])
 def health_check(request):
     """
     GET /api/health (or /api/health/)
@@ -145,6 +146,7 @@ def get_current_user(request):
 
 
 @api_view(['GET'])
+@throttle_classes([])
 def public_status(request):
     """
     GET /api/status (or /api/status/)
