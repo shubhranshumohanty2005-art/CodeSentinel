@@ -1,6 +1,9 @@
 name: Keep Alive & Health Smoke Check
 
-# - Free-tier hosts (Render free): pings /api/health every 5 minutes to reduce cold starts.
+# - Free-tier hosts (Render free): pings /api/health on schedule to reduce cold starts.
+#   NOTE: GitHub Actions cron triggers on free runners can be delayed by hours (or skipped),
+#   while Render Free sleeps after 15 minutes of idle time. Use an external pinger
+#   (cron-job.org / UptimeRobot every 5m) or migrate to Cloud Run --min-instances=1.
 # - Always-warm hosts (Cloud Run --min-instances=1 / Render paid): set repository variable
 #   MIN_INSTANCES_ENABLED=true so the 5-minute keep-warm pings are skipped and only a
 #   daily / manual smoke check runs against /api/health.
@@ -16,16 +19,48 @@ jobs:
     if: ${{ vars.MIN_INSTANCES_ENABLED != 'true' || github.event.schedule == '0 6 * * *' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Smoke check backend /api/health
+      - name: Smoke check backend /api/health with retries
         env:
-          HEALTH_URL: ${{ vars.BACKEND_HEALTH_URL || 'https://codesentinel-backend-nk87.onrender.com/api/health' }}
+          PRIMARY_HEALTH_URL: ${{ vars.BACKEND_HEALTH_URL || 'https://codesentinel-backend-nk87.onrender.com/api/health' }}
+          FALLBACK_HEALTH_URL: 'https://codesentinel-backend-nk87.onrender.com/api/health'
         run: |
-          echo "Pinging: $HEALTH_URL"
-          response=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 "$HEALTH_URL" || true)
-          echo "Response code: $response"
-          if [ "$response" = "200" ]; then
-            echo "Backend is healthy"
-          else
-            echo "Backend returned $response"
+          check_url() {
+            local url="$1"
+            local attempt
+            for attempt in 1 2 3; do
+              code=$(curl -s -o /tmp/health.json -w "%{http_code}" --max-time 65 "$url" || echo "000")
+              echo "Attempt $attempt -> $url HTTP $code"
+              if [ "$code" = "200" ]; then
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+
+          if check_url "$PRIMARY_HEALTH_URL"; then
+            echo "Backend is healthy ($PRIMARY_HEALTH_URL)"
+            {
+              echo "### Backend Health Smoke Check: OK"
+              echo "- URL: \`$PRIMARY_HEALTH_URL\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$PRIMARY_HEALTH_URL" != "$FALLBACK_HEALTH_URL" ] && check_url "$FALLBACK_HEALTH_URL"; then
+            echo "::warning::Primary health URL failed ($PRIMARY_HEALTH_URL), fallback succeeded ($FALLBACK_HEALTH_URL)"
+            {
+              echo "### Backend Health Smoke Check: DEGRADED (Primary Failed, Fallback OK)"
+              echo "- Primary: \`$PRIMARY_HEALTH_URL\`"
+              echo "- Fallback: \`$FALLBACK_HEALTH_URL\`"
+            } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
+          echo "::error::Backend health check failed after retries on $PRIMARY_HEALTH_URL"
+          {
+            echo "### Backend Health Smoke Check: FAILED"
+            echo "- Primary: \`$PRIMARY_HEALTH_URL\`"
+            echo "- Last response body: \`$(head -c 200 /tmp/health.json 2>/dev/null || echo 'empty')\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
