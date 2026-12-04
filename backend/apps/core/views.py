@@ -40,11 +40,20 @@ def health_check(request):
             checks['redis'] = {'status': 'error', 'message': str(e)}
 
         try:
-            from apps.core.firebase_auth import _get_firebase_app
+            from apps.core.firebase_auth import _get_firebase_app, get_firebase_diagnostics
             start = time.perf_counter()
             app = _get_firebase_app()
             latency_ms = round((time.perf_counter() - start) * 1000, 1)
-            checks['firebase'] = {'status': 'ok', 'latency_ms': latency_ms} if app else {'status': 'not_configured'}
+            diag = get_firebase_diagnostics()
+            if app:
+                checks['firebase'] = {
+                    'status': 'ok',
+                    'latency_ms': latency_ms,
+                    'project_id': diag.get('project_id'),
+                    'credential_source': diag.get('credential_source'),
+                }
+            else:
+                checks['firebase'] = {'status': 'not_configured'}
         except Exception as e:
             logger.warning(f"Health check — Firebase error: {e}")
             checks['firebase'] = {'status': 'error', 'message': str(e)}

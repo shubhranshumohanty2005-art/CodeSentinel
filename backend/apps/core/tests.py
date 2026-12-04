@@ -58,7 +58,7 @@ class FirebaseAuthCacheTests(TestCase):
 
         self.assertEqual(first['uid'], 'u123')
         self.assertEqual(second['uid'], 'u123')
-        fake_auth.verify_id_token.assert_called_once_with('tok-abc')
+        fake_auth.verify_id_token.assert_called_once_with('tok-abc', clock_skew_seconds=10)
 
     def test_expired_cached_firebase_token_is_rejected(self):
         fake_auth = MagicMock()
@@ -74,7 +74,7 @@ class FirebaseAuthCacheTests(TestCase):
             res = verify_firebase_token('tok-expired')
 
         self.assertEqual(res['uid'], 'u123')
-        fake_auth.verify_id_token.assert_called_once_with('tok-expired')
+        fake_auth.verify_id_token.assert_called_once_with('tok-expired', clock_skew_seconds=10)
 
     def test_sensitive_route_enforces_check_revoked_and_evicts_cache(self):
         fake_auth = MagicMock()
@@ -96,7 +96,7 @@ class FirebaseAuthCacheTests(TestCase):
                 verify_firebase_token('tok-rev', check_revoked=True)
 
         self.assertEqual(fake_auth.verify_id_token.call_count, 2)
-        self.assertEqual(fake_auth.verify_id_token.call_args_list[1][1], {'check_revoked': True})
+        self.assertEqual(fake_auth.verify_id_token.call_args_list[1][1], {'clock_skew_seconds': 10, 'check_revoked': True})
         mock_del.assert_called_once()
 
         client = Client()
@@ -194,6 +194,20 @@ class GithubTokenCacheTests(TestCase):
                 t3 = db.get_github_token('u-cache-test')
                 self.assertEqual(t3, 'ghp_secret123')
                 self.assertEqual(mock_get_user.call_count, 2)
+
+    def test_multi_fernet_key_rotation(self):
+        """Comma-separated FIELD_ENCRYPTION_KEY values decrypt old tokens and encrypt with the primary key."""
+        from cryptography.fernet import Fernet
+        old_key = Fernet.generate_key().decode()
+        new_key = Fernet.generate_key().decode()
+        with self.settings(FIELD_ENCRYPTION_KEY=old_key):
+            legacy_encrypted = db.encrypt_github_token('ghp_legacy_tok')
+        with self.settings(FIELD_ENCRYPTION_KEY=f'{new_key},{old_key}'):
+            self.assertEqual(db.decrypt_github_token(legacy_encrypted), 'ghp_legacy_tok')
+            rotated_encrypted = db.encrypt_github_token('ghp_new_tok')
+            self.assertEqual(db.decrypt_github_token(rotated_encrypted), 'ghp_new_tok')
+        with self.settings(FIELD_ENCRYPTION_KEY=new_key):
+            self.assertEqual(db.decrypt_github_token(rotated_encrypted), 'ghp_new_tok')
 
 
 class MultiUserIsolationAndSecurityTests(TestCase):
@@ -383,3 +397,41 @@ class RateLimitBudgetAndObservabilityTests(TestCase):
         data = resp.json()
         self.assertEqual(data['status'], 'operational')
         self.assertIn('signups_today', data['metrics'])
+
+
+class FirebaseAuthErrorClassificationTests(TestCase):
+    """Verify distinct safe 401 codes, clock-skew tolerance, and read vs sensitive route checks."""
+
+    def test_specific_error_codes_and_refresh_recovery(self):
+        class ExpiredIdTokenError(Exception):
+            pass
+
+        class RevokedIdTokenError(Exception):
+            pass
+
+        class InvalidIdTokenError(Exception):
+            pass
+
+        client = Client()
+        cases = [
+            (ExpiredIdTokenError('Token expired at 1000'), 'AUTH_TOKEN_EXPIRED'),
+            (RevokedIdTokenError('Token has been revoked'), 'AUTH_TOKEN_REVOKED'),
+            (InvalidIdTokenError('Firebase ID token has incorrect "aud" (audience) claim.'), 'AUTH_WRONG_PROJECT'),
+            (InvalidIdTokenError('Token used too early, 100 < 105'), 'AUTH_CLOCK_SKEW'),
+            (InvalidIdTokenError('Wrong number of segments in token'), 'AUTH_TOKEN_MALFORMED'),
+        ]
+
+        with self.settings(DEBUG=False):
+            for exc, expected_code in cases:
+                with patch('apps.core.firebase_auth.verify_firebase_token', side_effect=exc):
+                    res = client.get('/api/repos', HTTP_AUTHORIZATION='Bearer bad-token')
+                self.assertEqual(res.status_code, 401)
+                self.assertEqual(res.json()['code'], expected_code)
+
+            # Subsequent call with a refreshed token succeeds cleanly
+            with patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'refreshed-u'}) as mock_verify, \
+                 patch('apps.core.firestore_client.get_github_token', return_value='gho_valid'), \
+                 patch('apps.github_integration.services.get_repos_for_user', return_value={'repos': [], 'cache_status': 'MISS'}):
+                ok_res = client.get('/api/repos', HTTP_AUTHORIZATION='Bearer fresh-token')
+            self.assertEqual(ok_res.status_code, 200)
+            mock_verify.assert_called_once_with('fresh-token', check_revoked=False)

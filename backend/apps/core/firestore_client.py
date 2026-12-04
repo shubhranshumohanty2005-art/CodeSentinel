@@ -68,15 +68,19 @@ def _get_rtdb_ref():
 
 
 def _get_fernet():
-    """Return a cached Fernet instance for settings.FIELD_ENCRYPTION_KEY."""
-    key = settings.FIELD_ENCRYPTION_KEY
+    """Return a cached Fernet/MultiFernet instance for comma-separated FIELD_ENCRYPTION_KEY values."""
+    key = (settings.FIELD_ENCRYPTION_KEY or '').strip()
     if not key:
         return None
     with _fernet_lock:
         if _fernet_cache['key'] == key and _fernet_cache['instance'] is not None:
             return _fernet_cache['instance']
-        from cryptography.fernet import Fernet
-        instance = Fernet(key.encode() if isinstance(key, str) else key)
+        from cryptography.fernet import Fernet, MultiFernet
+        keys = [k.strip() for k in key.split(',') if k.strip()]
+        if not keys:
+            return None
+        fernets = [Fernet(k.encode() if isinstance(k, str) else k) for k in keys]
+        instance = fernets[0] if len(fernets) == 1 else MultiFernet(fernets)
         _fernet_cache['key'] = key
         _fernet_cache['instance'] = instance
         return instance
@@ -291,12 +295,17 @@ def invalidate_github_token_cache(uid):
     cache_delete(f"gh_enc_tok:{uid}")
 
 
-def _decrypt_token(encrypted):
+def decrypt_github_token(encrypted):
+    """Decrypt an encrypted GitHub token using the configured Fernet/MultiFernet keyring."""
     f = _get_fernet()
-    if not f:
+    if not f or not encrypted:
         return encrypted
     with timed('fernet_decrypt'):
         return f.decrypt(encrypted.encode() if isinstance(encrypted, str) else encrypted).decode()
+
+
+def _decrypt_token(encrypted):
+    return decrypt_github_token(encrypted)
 
 
 def get_github_token(uid):

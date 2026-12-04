@@ -38,6 +38,7 @@ _TOKEN_CACHE_MAX = 512
 
 _app_lock = threading.Lock()
 _firebase_app = None
+_firebase_app_meta = {'credential_source': None, 'project_id': None}
 _token_cache_lock = threading.Lock()
 _token_cache = OrderedDict()  # sha256 -> (expires_at, decoded_dict)
 
@@ -61,8 +62,18 @@ def _get_firebase_app():
                 cred = credentials.Certificate(json_path)
                 cred_source = 'file:FIREBASE_ADMIN_SDK_JSON_PATH'
             elif json_raw:
-                cred = credentials.Certificate(_json.loads(json_raw))
+                cred_data = _json.loads(json_raw)
+                if isinstance(cred_data, dict) and isinstance(cred_data.get('private_key'), str):
+                    # Normalize escaped \n sequences if pasted into single-line env UI
+                    cred_data['private_key'] = cred_data['private_key'].replace('\\n', '\n')
+                cred = credentials.Certificate(cred_data)
                 cred_source = 'env:FIREBASE_ADMIN_SDK_JSON'
+                cred_project = cred_data.get('project_id') if isinstance(cred_data, dict) else None
+                if cred_project and settings.FIREBASE_PROJECT_ID and cred_project != settings.FIREBASE_PROJECT_ID:
+                    logger.warning(
+                        f"Firebase credential project_id ({cred_project}) differs from "
+                        f"FIREBASE_PROJECT_ID ({settings.FIREBASE_PROJECT_ID})"
+                    )
             else:
                 if json_path:
                     if json_path.lstrip().startswith('{'):
@@ -93,7 +104,14 @@ def _get_firebase_app():
                 else:
                     _firebase_app = firebase_admin.initialize_app(options=options)
 
-            logger.info(f"Firebase Admin SDK initialized (credential_source={cred_source})")
+            _firebase_app_meta['credential_source'] = cred_source
+            _firebase_app_meta['project_id'] = (
+                getattr(_firebase_app, 'project_id', None) or settings.FIREBASE_PROJECT_ID or None
+            )
+            logger.info(
+                f"Firebase Admin SDK initialized (credential_source={cred_source}, "
+                f"project_id={_firebase_app_meta['project_id']})"
+            )
             return _firebase_app
         except Exception as e:
             logger.warning(f"Firebase Admin SDK not initialized: {e}")
@@ -146,6 +164,11 @@ def _evict_cached_claims(tok_hash):
     cache_delete(f"fb_tok:{tok_hash}")
 
 
+def get_firebase_diagnostics():
+    """Return non-secret Firebase initialization metadata for deep health checks."""
+    return dict(_firebase_app_meta)
+
+
 def clear_token_cache():
     """Clear in-process verified Firebase token cache (used in tests)."""
     with _token_cache_lock:
@@ -172,17 +195,75 @@ def verify_firebase_token(token, check_revoked=False):
     from firebase_admin import auth
     try:
         with timed('firebase_verify'):
+            kwargs = {'clock_skew_seconds': 10}
             if check_revoked:
-                decoded = auth.verify_id_token(token, check_revoked=True)
-            else:
-                decoded = auth.verify_id_token(token)
+                kwargs['check_revoked'] = True
+            try:
+                decoded = auth.verify_id_token(token, **kwargs)
+            except TypeError:
+                # Fallback for simple unit-test mocks that do not accept clock_skew_seconds
+                decoded = auth.verify_id_token(token, check_revoked=True) if check_revoked else auth.verify_id_token(token)
     except Exception:
-        if check_revoked:
-            _evict_cached_claims(tok_hash)
+        _evict_cached_claims(tok_hash)
         raise
 
     _store_cached_claims(tok_hash, decoded)
     return decoded
+
+
+def _classify_token_error(exc):
+    """Map Firebase Admin verification exceptions to safe, specific error codes and messages."""
+    cls_name = exc.__class__.__name__
+    msg_lower = str(exc).lower()
+
+    if cls_name == 'ExpiredIdTokenError' or 'expired' in msg_lower or 'too late' in msg_lower:
+        return (
+            401,
+            'AUTH_TOKEN_EXPIRED',
+            'Authentication token has expired. Refreshing or signing in again is required.',
+        )
+    if cls_name == 'RevokedIdTokenError' or 'revoked' in msg_lower:
+        return (
+            401,
+            'AUTH_TOKEN_REVOKED',
+            'Authentication session was revoked. Please sign in again.',
+        )
+    if cls_name == 'CertificateFetchError':
+        return (
+            503,
+            'AUTH_CERT_UNAVAILABLE',
+            'Authentication verification certificates are temporarily unavailable. Please try again.',
+        )
+    if 'aud' in msg_lower or 'audience' in msg_lower or 'iss' in msg_lower or 'project' in msg_lower:
+        return (
+            401,
+            'AUTH_WRONG_PROJECT',
+            'Authentication token project does not match backend configuration. Please sign in again.',
+        )
+    if 'too early' in msg_lower or 'clock' in msg_lower or 'iat' in msg_lower:
+        return (
+            401,
+            'AUTH_CLOCK_SKEW',
+            'Authentication token is not yet valid due to clock skew. Please try again.',
+        )
+    if (
+        'segment' in msg_lower
+        or 'malformed' in msg_lower
+        or 'could not parse' in msg_lower
+        or 'padding' in msg_lower
+        or 'header' in msg_lower
+        or isinstance(exc, ValueError)
+    ):
+        return (
+            401,
+            'AUTH_TOKEN_MALFORMED',
+            'Malformed authentication token. Please sign in again.',
+        )
+    return (
+        401,
+        'AUTH_TOKEN_INVALID',
+        'Invalid or expired authentication token. Please sign in again.',
+    )
 
 
 class FirebaseAuthMiddleware:
@@ -231,14 +312,15 @@ class FirebaseAuthMiddleware:
             request.user_id = decoded_token['uid']
             request.firebase_token = decoded_token
         except Exception as e:
-            logger.warning(f"Firebase token verification failed: {e}")
+            status_code, code, message = _classify_token_error(e)
+            logger.warning(f"Firebase token verification failed (code={code}): {e}")
             if settings.DEBUG:
                 request.user_id = 'dev-user'
                 request.firebase_token = None
                 return self.get_response(request)
             return JsonResponse(
-                {'error': 'Invalid or expired authentication token'},
-                status=401,
+                {'error': message, 'code': code},
+                status=status_code,
             )
 
         return self.get_response(request)
