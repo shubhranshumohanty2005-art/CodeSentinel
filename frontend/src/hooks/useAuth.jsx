@@ -16,6 +16,8 @@ export function AuthProvider({ children }) {
       setLoading(false);
       if (firebaseUser?.uid) {
         prefetchRepos(firebaseUser.uid);
+      } else {
+        clearReposCache();
       }
     });
     return () => unsubscribe();

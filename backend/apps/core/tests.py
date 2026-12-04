@@ -60,6 +60,22 @@ class FirebaseAuthCacheTests(TestCase):
         self.assertEqual(second['uid'], 'u123')
         fake_auth.verify_id_token.assert_called_once_with('tok-abc')
 
+    def test_expired_cached_firebase_token_is_rejected(self):
+        fake_auth = MagicMock()
+        fake_auth.verify_id_token.return_value = {'uid': 'u123', 'exp': time.time() + 60}
+        fake_fb_module = SimpleNamespace(auth=fake_auth)
+
+        # Redis has an already-expired claim entry
+        expired_claims = {'uid': 'u123', 'exp': time.time() - 5}
+        with patch('apps.core.firebase_auth._get_firebase_app', return_value=object()), \
+             patch('apps.core.firebase_auth.cache_get_json', return_value=expired_claims), \
+             patch('apps.core.firebase_auth.cache_set_json', return_value=True), \
+             patch.dict(sys.modules, {'firebase_admin': fake_fb_module}):
+            res = verify_firebase_token('tok-expired')
+
+        self.assertEqual(res['uid'], 'u123')
+        fake_auth.verify_id_token.assert_called_once_with('tok-expired')
+
 
 class GithubTokenCacheTests(TestCase):
     """Verify GitHub token lookup and Fernet decrypt are cached and invalidated."""

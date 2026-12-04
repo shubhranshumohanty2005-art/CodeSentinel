@@ -50,6 +50,7 @@ def generate_tests_view(request):
                     progress_cb=lambda pct, st, msg: emit('progress', {
                         'job_id': job_id, 'status': st, 'percent': pct, 'message': msg,
                     }),
+                    uid=uid,
                 )
                 emit('result', {'result': result, 'job_id': job_id})
             except Exception as exc:
@@ -61,7 +62,7 @@ def generate_tests_view(request):
 
     try:
         result = services.generate_tests(
-            token, owner, repo_name, file_path, repo_id, function_name, job_id
+            token, owner, repo_name, file_path, repo_id, function_name, job_id, uid=uid
         )
         return Response({'result': result, 'job_id': job_id})
     except Exception as e:

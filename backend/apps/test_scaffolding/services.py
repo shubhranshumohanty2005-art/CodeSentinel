@@ -107,8 +107,8 @@ def _detect_test_framework_fast(token, owner, repo, language, tree_paths):
     return detector.get('default', 'unknown')
 
 
-def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, job_id=None, progress_cb=None):
-    """Generate unit tests for a file or function with Redis caching by file SHA."""
+def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, job_id=None, progress_cb=None, uid='anonymous'):
+    """Generate unit tests for a file or function with per-user Redis caching by file SHA."""
     _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching source file & repo structure...')
 
     language = _detect_language(file_path)
@@ -129,7 +129,7 @@ def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, j
         except Exception:
             tree_paths = set()
 
-    cache_key = f"ai_cache:tests:{owner}/{repo}:{file_path}:{file_sha}:{function_name or ''}"
+    cache_key = f"ai_cache:tests:{uid}:{owner}/{repo}:{file_path}:{file_sha}:{function_name or ''}"
     cached = cache_get_json(cache_key)
     if cached is not None:
         _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Tests loaded from cache!')

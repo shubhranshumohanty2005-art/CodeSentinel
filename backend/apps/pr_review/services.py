@@ -70,9 +70,9 @@ def _analyze_chunk(chunk_path, chunk_content):
         }]
 
 
-def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=None):
+def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=None, uid='anonymous'):
     """
-    Analyze a pull request end-to-end with Redis caching by (repo, pr_number, head_sha).
+    Analyze a pull request end-to-end with per-user Redis caching by (uid, repo, pr_number, head_sha).
     """
     _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching PR metadata & diff...')
 
@@ -89,7 +89,7 @@ def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=
             raise
 
     head_sha = (pr_info.get('head') or {}).get('sha', 'unknown')
-    cache_key = f"ai_cache:pr_review:{owner}/{repo}:{pr_number}:{head_sha}"
+    cache_key = f"ai_cache:pr_review:{uid}:{owner}/{repo}:{pr_number}:{head_sha}"
     cached_report = cache_get_json(cache_key)
     if cached_report is not None:
         logger.info(f"PR review cache hit: {cache_key}")

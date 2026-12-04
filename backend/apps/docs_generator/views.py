@@ -50,11 +50,11 @@ def generate_docs_view(request):
             try:
                 if mode == 'changelog':
                     result = services.generate_changelog(
-                        token, owner, repo_name, base_ref, head_ref, repo_id, job_id, progress_cb=cb
+                        token, owner, repo_name, base_ref, head_ref, repo_id, job_id, progress_cb=cb, uid=uid
                     )
                 else:
                     result = services.generate_readme(
-                        token, owner, repo_name, repo_id, job_id, progress_cb=cb
+                        token, owner, repo_name, repo_id, job_id, progress_cb=cb, uid=uid
                     )
                 emit('result', {'result': result, 'job_id': job_id})
             except Exception as exc:
@@ -67,11 +67,11 @@ def generate_docs_view(request):
     try:
         if mode == 'changelog':
             result = services.generate_changelog(
-                token, owner, repo_name, base_ref, head_ref, repo_id, job_id
+                token, owner, repo_name, base_ref, head_ref, repo_id, job_id, uid=uid
             )
         else:
             result = services.generate_readme(
-                token, owner, repo_name, repo_id, job_id
+                token, owner, repo_name, repo_id, job_id, uid=uid
             )
         return Response({'result': result, 'job_id': job_id})
     except Exception as e:

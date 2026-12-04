@@ -52,15 +52,16 @@ def _get_redis():
     return get_redis()
 
 
-def _cache_key(method, url, params=None):
-    """Generate a cache key for a GitHub API request."""
-    raw = f"{method}:{url}:{json.dumps(params or {}, sort_keys=True)}"
+def _cache_key(method, url, token="", params=None):
+    """Generate a token-scoped cache key for a GitHub API request."""
+    tok_scope = hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16]
+    raw = f"{tok_scope}:{method}:{url}:{json.dumps(params or {}, sort_keys=True)}"
     return f"gh_cache:{hashlib.md5(raw.encode()).hexdigest()}"
 
 
 def _cached_get(url, token, params=None):
     """GET with Redis caching and pooled keep-alive session."""
-    key = _cache_key("GET", url, params)
+    key = _cache_key("GET", url, token=token, params=params)
     cached = cache_get_json(key)
     if cached is not None:
         logger.debug(f"Cache hit: {url}")

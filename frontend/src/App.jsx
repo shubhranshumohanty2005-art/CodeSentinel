@@ -1,7 +1,9 @@
 import { Suspense, lazy, useEffect, useState } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
 import { AuthProvider, useAuth } from './hooks/useAuth';
 import { ConsentProvider } from './hooks/useConsent';
+import { queryClient, queryPersister } from './queryClient';
 import Navbar from './components/layout/Navbar';
 import CookieBanner from './components/shared/CookieBanner';
 import Loader from './components/shared/Loader';
@@ -154,10 +156,15 @@ function AppRoutes() {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <ConsentProvider>
-        <AppRoutes />
-      </ConsentProvider>
-    </AuthProvider>
+    <PersistQueryClientProvider
+      client={queryClient}
+      persistOptions={{ persister: queryPersister, maxAge: 30 * 60 * 1000 }}
+    >
+      <AuthProvider>
+        <ConsentProvider>
+          <AppRoutes />
+        </ConsentProvider>
+      </AuthProvider>
+    </PersistQueryClientProvider>
   );
 }

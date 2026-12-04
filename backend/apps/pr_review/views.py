@@ -50,6 +50,7 @@ def analyze_pr_view(request):
                     progress_cb=lambda pct, st, msg: emit('progress', {
                         'job_id': job_id, 'status': st, 'percent': pct, 'message': msg,
                     }),
+                    uid=uid,
                 )
                 emit('result', {'report': report, 'job_id': job_id})
             except Exception as exc:
@@ -61,7 +62,7 @@ def analyze_pr_view(request):
 
     try:
         report = services.analyze_pr(
-            token, owner, repo_name, pr_number, repo_id, job_id
+            token, owner, repo_name, pr_number, repo_id, job_id, uid=uid
         )
         return Response({
             'report': report,

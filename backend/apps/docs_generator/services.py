@@ -94,7 +94,7 @@ def _get_key_files_content(token, owner, repo, tree_data):
     return '\n'.join(contents_by_path[p] for p in targets if p in contents_by_path)
 
 
-def generate_readme(token, owner, repo, repo_id, job_id=None, progress_cb=None):
+def generate_readme(token, owner, repo, repo_id, job_id=None, progress_cb=None, uid='anonymous'):
     """Generate a README.md for a repository."""
     _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Reading repository structure...')
 
@@ -107,7 +107,7 @@ def generate_readme(token, owner, repo, repo_id, job_id=None, progress_cb=None):
         file_tree = "(File tree unavailable)"
 
     tree_sha = tree_data.get('sha', 'head')
-    cache_key = f"ai_cache:docs:readme:{owner}/{repo}:{tree_sha}"
+    cache_key = f"ai_cache:docs:readme:{uid}:{owner}/{repo}:{tree_sha}"
     cached = cache_get_json(cache_key)
     if cached is not None:
         _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'README loaded from cache!')
@@ -148,9 +148,9 @@ def generate_readme(token, owner, repo, repo_id, job_id=None, progress_cb=None):
     return final
 
 
-def generate_changelog(token, owner, repo, base_ref, head_ref, repo_id, job_id=None, progress_cb=None):
+def generate_changelog(token, owner, repo, base_ref, head_ref, repo_id, job_id=None, progress_cb=None, uid='anonymous'):
     """Generate a changelog entry from commits between two refs."""
-    cache_key = f"ai_cache:docs:changelog:{owner}/{repo}:{base_ref}:{head_ref}"
+    cache_key = f"ai_cache:docs:changelog:{uid}:{owner}/{repo}:{base_ref}:{head_ref}"
     cached = cache_get_json(cache_key)
     if cached is not None:
         _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Changelog loaded from cache!')

@@ -75,7 +75,7 @@ export default defineConfig({
             if (id.includes('framer-motion')) {
               return 'framer-motion'
             }
-            if (id.includes('@tanstack/react-query')) {
+            if (id.includes('@tanstack/react-query') || id.includes('@tanstack/query')) {
               return 'react-query'
             }
             if (id.includes('firebase')) {
@@ -102,7 +102,7 @@ export default defineConfig({
               return 'vendor'
             }
           }
-          if (id.includes('src/hooks/useQueryCache') || id.includes('src/hooks/useRepos')) {
+          if (id.includes('src/queryClient') || id.includes('src/hooks/useRepos')) {
             return 'react-query'
           }
           return undefined

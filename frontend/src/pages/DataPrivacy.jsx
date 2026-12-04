@@ -6,6 +6,7 @@ import GlassCard from '../components/layout/GlassCard';
 import { useAuth } from '../hooks/useAuth';
 import LEGAL_CONFIG from '../content/legal/config';
 import { downloadMyData, deleteMyAccount, disconnectGitHub } from '../api/client';
+import { clearReposCache } from '../hooks/useRepos';
 
 const C = LEGAL_CONFIG;
 
@@ -103,6 +104,7 @@ export default function DataPrivacy() {
     setMessage(null);
     try {
       await deleteMyAccount();
+      clearReposCache();
       setMessage({ type: 'success', text: 'Your account and data have been scheduled for deletion.' });
       // Sign out after short delay
       setTimeout(() => window.location.href = '/', 3000);
@@ -119,6 +121,7 @@ export default function DataPrivacy() {
     setMessage(null);
     try {
       await disconnectGitHub();
+      clearReposCache();
       setMessage({ type: 'success', text: 'GitHub has been disconnected. Your token has been removed.' });
     } catch (e) {
       setMessage({ type: 'error', text: e.message || 'Disconnect failed.' });

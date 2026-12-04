@@ -209,9 +209,9 @@ class DiffUtilsAndCircuitBreakerTests(TestCase):
              patch('apps.pr_review.services.gh.get_pr_diff', return_value='diff'), \
              patch('apps.pr_review.services.cache_get_json', return_value=cached_report) as mock_get, \
              patch('apps.pr_review.services.summarize_diff') as mock_sum:
-            report = services.analyze_pr('tok', 'octo', 'repo', 7, 'octo_repo')
+            report = services.analyze_pr('tok', 'octo', 'repo', 7, 'octo_repo', uid='user-42')
         self.assertEqual(report['summary'], 'cached')
-        mock_get.assert_called_once_with('ai_cache:pr_review:octo/repo:7:sha123')
+        mock_get.assert_called_once_with('ai_cache:pr_review:user-42:octo/repo:7:sha123')
         mock_sum.assert_not_called()
 
     def test_sse_job_response_streams_events(self):

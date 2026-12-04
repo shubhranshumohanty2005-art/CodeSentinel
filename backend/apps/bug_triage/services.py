@@ -91,8 +91,8 @@ def _simple_duplicate_check(issue_title, existing_issues):
     return sorted(duplicates, key=lambda x: x['similarity'], reverse=True)[:3]
 
 
-def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progress_cb=None):
-    """Analyze a GitHub issue end-to-end with Redis caching by updated_at."""
+def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progress_cb=None, uid='anonymous'):
+    """Analyze a GitHub issue end-to-end with per-user Redis caching by updated_at."""
     _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching issue & open issues...')
 
     # Fetch target issue and existing open issues in parallel
@@ -103,7 +103,7 @@ def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progre
         existing_issues = list_future.result()
 
     updated_at = issue.get('updated_at', '')
-    cache_key = f"ai_cache:triage:{owner}/{repo}:{issue_number}:{updated_at}"
+    cache_key = f"ai_cache:triage:{uid}:{owner}/{repo}:{issue_number}:{updated_at}"
     cached = cache_get_json(cache_key)
     if cached is not None:
         _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Triage loaded from cache!')

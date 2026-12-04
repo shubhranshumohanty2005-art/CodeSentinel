@@ -89,8 +89,8 @@ def _get_cached_claims(tok_hash):
             _token_cache.pop(tok_hash, None)
 
     cached = cache_get_json(f"fb_tok:{tok_hash}")
-    if cached and cached.get('exp', now + 60) > now:
-        exp_at = min(now + _TOKEN_CACHE_TTL, float(cached.get('exp', now + _TOKEN_CACHE_TTL)))
+    if cached and float(cached.get('exp', 0)) > now:
+        exp_at = min(now + _TOKEN_CACHE_TTL, float(cached['exp']))
         with _token_cache_lock:
             _token_cache[tok_hash] = (exp_at, cached)
             while len(_token_cache) > _TOKEN_CACHE_MAX:
