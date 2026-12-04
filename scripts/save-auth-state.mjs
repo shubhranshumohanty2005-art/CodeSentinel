@@ -37,7 +37,7 @@ try {
   const context = await browser.newContext();
   const page = await context.newPage();
 
-  await page.goto(`${BASE_URL}/login`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`${BASE_URL}/login`, { waitUntil: 'commit', timeout: 60000 });
 
   // Poll from Node using page.evaluate (Playwright waitForFunction treats unawaited Promises as truthy)
   const deadline = Date.now() + TIMEOUT_MS;
