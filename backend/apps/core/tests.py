@@ -557,3 +557,130 @@ class FirestoreL1CacheAndIOCounterTests(TestCase):
         joined = '\n'.join(cm.output)
         self.assertIn('fs_reads=2', joined)
         self.assertIn('fs_writes=1', joined)
+
+
+class SyntheticMultiUserEndToEndIsolationTests(TestCase):
+    """Prove multi-user isolation across all endpoints using synthetic users (no 2nd GitHub account needed)."""
+
+    def test_repo_write_and_read_endpoints_bind_caller_uid_and_token(self):
+        import json as _json
+
+        client = Client()
+        tokens = {'tok-a': {'uid': 'synth-alpha'}, 'tok-b': {'uid': 'synth-beta'}}
+        gh_tokens = {'synth-alpha': 'gho_alpha_only', 'synth-beta': 'gho_beta_only'}
+        saved_pr_reports = {('synth-alpha', 'octo_private', 11): {'summary': 'Alpha only review'}}
+        seen_calls = []
+
+        def fake_verify(tok, check_revoked=False):
+            return tokens[tok]
+
+        def fake_get_gh(uid):
+            return gh_tokens.get(uid)
+
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', side_effect=fake_verify), \
+             patch('apps.core.firestore_client.get_github_token', side_effect=fake_get_gh), \
+             patch('apps.github_integration.views.db.connect_repo', side_effect=lambda uid, rid, data: seen_calls.append(('connect', uid, rid))), \
+             patch('apps.github_integration.views.db.disconnect_repo', side_effect=lambda uid, rid: seen_calls.append(('disconnect', uid, rid))), \
+             patch('apps.github_integration.services.update_repo_connection_in_cache'), \
+             patch('apps.pr_review.views.db.get_pr_review', side_effect=lambda rid, pr, uid=None: saved_pr_reports.get((uid, rid, pr))), \
+             patch('apps.pr_review.services.post_review_to_github', side_effect=lambda tok, o, r, pr, rep: seen_calls.append(('post_pr', tok, o, r, pr))), \
+             patch('apps.docs_generator.services.commit_docs_to_github', side_effect=lambda tok, o, r, fp, c, m: seen_calls.append(('commit_docs', tok, o, r, fp)) or {'ok': True}), \
+             patch('apps.bug_triage.services.apply_labels_to_github', side_effect=lambda tok, o, r, num, lbl: seen_calls.append(('labels', tok, o, r, num))), \
+             patch('apps.test_scaffolding.services.commit_test_to_github', side_effect=lambda tok, o, r, tp, c, m: seen_calls.append(('commit_test', tok, o, r, tp)) or {'ok': True}):
+
+            # Connect / disconnect bind strictly to caller uid
+            r1 = client.post(
+                '/api/github/repos/connect/',
+                data=_json.dumps({'repo_id': 99, 'full_name': 'octo/private'}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-a',
+            )
+            r2 = client.post(
+                '/api/github/repos/disconnect/',
+                data=_json.dumps({'repo_id': 99}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-b',
+            )
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r2.status_code, 200)
+
+            # User beta cannot post user alpha's PR review (scoped lookup returns None -> 404)
+            r3 = client.post(
+                '/api/pr-review/post-to-github/',
+                data=_json.dumps({'repo': 'octo/private', 'pr_number': 11}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-b',
+            )
+            self.assertEqual(r3.status_code, 404)
+
+            # User alpha can post and uses alpha's token only
+            r4 = client.post(
+                '/api/pr-review/post-to-github/',
+                data=_json.dumps({'repo': 'octo/private', 'pr_number': 11}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-a',
+            )
+            self.assertEqual(r4.status_code, 200)
+
+            # Beta's write actions use beta's own GitHub token, never alpha's
+            r5 = client.post(
+                '/api/docs/commit/',
+                data=_json.dumps({'repo': 'beta/repo', 'file_path': 'README.md', 'content': 'hi'}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-b',
+            )
+            r6 = client.post(
+                '/api/bug-triage/apply-labels/',
+                data=_json.dumps({'repo': 'beta/repo', 'issue_number': 5, 'labels': ['bug']}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-b',
+            )
+            r7 = client.post(
+                '/api/test-scaffolding/commit/',
+                data=_json.dumps({'repo': 'beta/repo', 'test_path': 'tests/test_a.py', 'content': 'def test_x(): pass'}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-b',
+            )
+            self.assertEqual((r5.status_code, r6.status_code, r7.status_code), (200, 200, 200))
+
+        self.assertIn(('connect', 'synth-alpha', '99'), seen_calls)
+        self.assertIn(('disconnect', 'synth-beta', '99'), seen_calls)
+        self.assertIn(('post_pr', 'gho_alpha_only', 'octo', 'private', 11), seen_calls)
+        self.assertIn(('commit_docs', 'gho_beta_only', 'beta', 'repo', 'README.md'), seen_calls)
+        self.assertIn(('labels', 'gho_beta_only', 'beta', 'repo', 5), seen_calls)
+        self.assertIn(('commit_test', 'gho_beta_only', 'beta', 'repo', 'tests/test_a.py'), seen_calls)
+
+    def test_brand_new_user_no_firestore_doc_zero_and_hundred_plus_repos(self):
+        client = Client()
+        many_repos = [
+            {'id': idx, 'name': f'r{idx}', 'full_name': f'newuser/r{idx}', 'private': False}
+            for idx in range(1, 106)
+        ]
+
+        with self.settings(DEBUG=False), \
+             patch('apps.core.views.db.get_user', return_value=None), \
+             patch('apps.core.firestore_client.get_user_repos', return_value=[]), \
+             patch('apps.core.redis_client.cache_get_json', return_value=None):
+            with patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'brand-new-zero'}):
+                me_res = client.get('/api/auth/me/', HTTP_AUTHORIZATION='Bearer tok-new-0')
+                self.assertEqual(me_res.status_code, 404)
+
+                with patch('apps.core.firestore_client.get_github_token', return_value='gho_new0'), \
+                     patch('apps.github_integration.github_client.list_user_repos_page', return_value=([], '"e0"', False, 200)):
+                    zero_res = client.get('/api/repos', HTTP_AUTHORIZATION='Bearer tok-new-0')
+                self.assertEqual(zero_res.status_code, 200)
+                self.assertEqual(zero_res.json()['repos'], [])
+
+            with patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'brand-new-many'}), \
+                 patch('apps.core.firestore_client.get_github_token', return_value='gho_new_many'), \
+                 patch(
+                     'apps.github_integration.github_client.list_user_repos_page',
+                     side_effect=[
+                         (many_repos[:100], '"e1"', True, 200),
+                         (many_repos[100:], '"e2"', False, 200),
+                     ],
+                 ):
+                many_res = client.get('/api/repos', HTTP_AUTHORIZATION='Bearer tok-new-m')
+            self.assertEqual(many_res.status_code, 200)
+            self.assertGreaterEqual(len(many_res.json()['repos']), 100)
