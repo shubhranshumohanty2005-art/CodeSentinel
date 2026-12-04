@@ -1,5 +1,5 @@
 # ── Stage 1: Build production Vite bundle ────────────────────────────────────
-FROM node:20-alpine AS builder
+FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS builder
 
 WORKDIR /app
 
@@ -32,7 +32,7 @@ RUN npm run build
 
 
 # ── Stage 2: Serve static assets with Nginx ──────────────────────────────────
-FROM nginx:1.27-alpine AS runtime
+FROM nginx:1-alpine-slim@sha256:c293b28729906d97fa5302fce3bd79bd27a3ea9a5d9604e21c6ff0ebf14549fc AS runtime
 
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=builder /app/dist /usr/share/nginx/html
