@@ -3,6 +3,7 @@ import { auth, getIdToken } from '../firebase';
 import { clearPersistedQueryCache } from '../queryClient';
 import { isFirebaseAuth401, retryWithFreshToken } from '../utils/authRetry';
 import { AI_CONSENT_VERSION, readAiConsent } from '../utils/aiConsent';
+import { withColdStartRetry } from '../utils/coldStart';
 
 // Direct backend URL in production (no serverless proxy hop)
 const DEFAULT_PROD_API = 'https://codesentinel-1-w52d.onrender.com/api';
@@ -87,16 +88,16 @@ export function getCurrentUser() {
 }
 
 export function getServiceStatus() {
-  return apiClient.get('/status/');
+  return withColdStartRetry(() => apiClient.get('/status/'));
 }
 
 export function getDeepHealth() {
-  return apiClient.get('/health/?deep=true');
+  return withColdStartRetry(() => apiClient.get('/health/?deep=true'));
 }
 
 // ── GitHub ────────────────────────────────────────────
 export function listRepos() {
-  return apiClient.get('/repos');
+  return withColdStartRetry(() => apiClient.get('/repos'));
 }
 
 export function connectRepo(repoId, fullName) {

@@ -24,6 +24,10 @@
 - **Cache**: Redis 7
 - **Container**: Docker + Docker Compose
 
+- **Hosting & Free-Tier Deployment**:
+  - Frontend on **Vercel Hobby**; Backend API on **Render Free** (`512 MB` RAM, `0.1 CPU`, sleeps after `15 min` idle; worst-case wake-up latency after sleep is ~`30–60s`); Redis cache on **Upstash Free**; Auth/Firestore/RTDB on **Firebase Spark**.
+  - On Landing and Login, the frontend issues a non-blocking health prefetch so Render begins waking before sign-in completes, and surfaces a wake-up notice during cold-start retries.
+
 ## Quick Start
 
 ### Prerequisites

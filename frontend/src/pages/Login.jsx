@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Navigate, useNavigate, Link } from 'react-router-dom';
+import { prefetchBackendHealth } from '../utils/coldStart';
 import { motion } from 'framer-motion';
 import { useAuth } from '../hooks/useAuth';
 import { OAUTH_SCOPE_MODES } from '../firebase';
@@ -12,6 +13,10 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [consentAgreed, setConsentAgreed] = useState(false);
+
+  useEffect(() => {
+    prefetchBackendHealth();
+  }, []);
 
   if (authLoading) {
     return (

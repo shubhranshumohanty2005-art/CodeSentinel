@@ -1,4 +1,6 @@
+import { useEffect } from 'react';
 import KageLanding from '../components/landing/KageLanding';
+import { prefetchBackendHealth } from '../utils/coldStart';
 
 /* ═══════════════════════════════════════════════════════════════════════════
    CodeSentinel Landing Page — Kage Design Language
@@ -8,5 +10,9 @@ import KageLanding from '../components/landing/KageLanding';
    ═══════════════════════════════════════════════════════════════════════════ */
 
 export default function Landing() {
+  useEffect(() => {
+    prefetchBackendHealth();
+  }, []);
+
   return <KageLanding />;
 }

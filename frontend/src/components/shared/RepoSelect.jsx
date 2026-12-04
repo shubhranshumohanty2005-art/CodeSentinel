@@ -1,9 +1,10 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { RepoDropdownSkeleton } from './SkeletonLoader';
 import ErrorNotice from './ErrorNotice';
 import { useAuth } from '../../hooks/useAuth';
 import { markOnce } from '../../utils/perf';
+import { subscribeWakeState } from '../../utils/coldStart';
 
 export default function RepoSelect({
   repos = [],
@@ -18,6 +19,9 @@ export default function RepoSelect({
   perfMarkName,
 }) {
   const { oauthScope, login } = useAuth();
+  const [wakeMessage, setWakeMessage] = useState(null);
+
+  useEffect(() => subscribeWakeState(setWakeMessage), []);
 
   useEffect(() => {
     if (perfMarkName && !loading) {
@@ -26,7 +30,16 @@ export default function RepoSelect({
   }, [perfMarkName, loading, repos.length]);
 
   if (loading) {
-    return <RepoDropdownSkeleton className={className} />;
+    return (
+      <div className={className}>
+        <RepoDropdownSkeleton />
+        {wakeMessage && (
+          <p role="status" className="text-xs text-cyan-300/90 mt-1.5">
+            {wakeMessage}
+          </p>
+        )}
+      </div>
+    );
   }
 
   if (errorDetails || error) {
