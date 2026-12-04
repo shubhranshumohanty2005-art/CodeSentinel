@@ -200,21 +200,25 @@ via the `aiProvider` field.
 ## Caching & Performance Architecture
 
 - **Repo List (`GET /api/repos`)**:
-  - Fetches GitHub `/user/repos?per_page=100&sort=updated` page 1 in parallel with Firestore `users/{uid}/repos` connected IDs (`ThreadPoolExecutor`), projecting only `{id, full_name, private, default_branch, updated_at, connected}`.
+  - Fetches GitHub `/user/repos?per_page=100&sort=updated` page 1 in parallel with Firestore `users/{uid}/repos` connected IDs (`ThreadPoolExecutor`, L1 cached for `120s` per uid), projecting only `{id, full_name, private, default_branch, updated_at, connected}`.
   - Remaining pages (pages 2+) are fetched in a background thread and merged into Redis.
   - Stored in Redis (`repos_swr:{uid}`) with a 5-minute fresh window and 30-minute stale-while-revalidate window, using `If-None-Match` / `ETag` conditional requests (304s refresh TTL without consuming rate limit) and a distributed Redis lock (`repos_lock:{uid}`) to prevent stampedes.
+  - **Redis Fail-Open Cooldown**: On Upstash quota exhaustion (`ERR max requests limit exceeded`) or transient network/Redis failure, `redis_client.py` triggers a `15s` fail-open cooldown returning cache misses cleanly instead of HTTP `500`, and pipelines batch operations (`cache_mget_json`, `cache_delete_many`).
   - Warmed asynchronously right after login (`POST /api/auth/session/`) and prefetched on the frontend right after Firebase auth resolves.
   - Frontend uses one shared query store (`useQueryCache` + `useRepos`) with request deduplication and `localStorage` persistence (5m `staleTime`, 30m `gcTime`) across Dashboard, PR Review, Docs, Bug Triage, Test Generator, and Connect Repo.
-- **Auth & Token Caching**:
+- **Auth, Firestore L1 & Token Caching**:
   - Firebase ID tokens are verified once per request via `verify_firebase_token()` and cached by SHA-256 token hash in L1 process LRU + L2 Redis (`fb_tok:{hash}`, 60s TTL capped at token `exp`).
+  - `get_user` (`60s` L1 LRU) and `get_user_repos` (`120s` L1 LRU) cache Firestore reads in memory and evict immediately on writes; `delete_user_data` uses `400`-operation `db.batch()` deletes across Firestore subcollections plus RTDB/Redis cleanup.
   - Sensitive mutating routes (`/api/auth/data/delete/`, `/api/auth/data/disconnect-github/`, `/api/pr-review/post-to-github/`, `/api/docs/commit/`, `/api/test-scaffolding/commit/`) enforce `verify_id_token(token, check_revoked=True)` bypassing cache.
   - Firebase Admin credentials load from `FIREBASE_ADMIN_SDK_JSON_PATH` (if present on disk) with fallback to `FIREBASE_ADMIN_SDK_JSON` (with escaped `\n` normalization), logging `project_id` and `credential_source` without secrets. Error classification returns distinct codes (`AUTH_TOKEN_EXPIRED`, `AUTH_TOKEN_REVOKED`, `AUTH_WRONG_PROJECT`, `AUTH_CLOCK_SKEW`, `AUTH_TOKEN_MALFORMED`) and `verify_id_token` allows 10s clock skew.
   - Decrypted GitHub tokens are cached in L1 process LRU (`_gh_token_cache`) and encrypted payloads in L2 Redis (`gh_enc_tok:{uid}`, 5m TTL, `rediss://` TLS verified via `certifi`) with explicit invalidation on login/disconnect/delete and comma-separated `MultiFernet` key rotation support in `FIELD_ENCRYPTION_KEY`.
-- **AI Analysis Result Caching & Diff Filtering**:
+- **AI Analysis Result Caching, Diff Filtering & Zero-RTDB SSE**:
   - Lockfiles, binaries, sourcemaps, and minified bundles are stripped and large files truncated before calling AI (`apps/ai/diff_utils.py`).
   - PR Review results are cached in Redis by `(uid, repo, pr_number, head_sha)`; Docs by `(uid, repo, mode, tree_sha|refs)`; Bug Triage by `(uid, repo, issue_number, updated_at)`; Test Scaffolding by `(uid, repo, file_path, file_sha, function_name)`.
-  - AI endpoints support SSE streaming (`?stream=true` / `Accept: text/event-stream`) while preserving Firebase RTDB `job_status/{uid}` updates.
-- **Public Multi-User Rate Limits, Cost Controls & Observability**:
-  - Per-user Redis throttles on AI endpoints (`AI_RATE_LIMIT_HOURLY=10/hour`, `AI_RATE_LIMIT_DAILY=50/day`), per-IP burst throttle (`API_IP_RATE_LIMIT=120/min`, exempting `/api/health` and `/api/status`), bounded AI concurrency (`AI_MAX_CONCURRENT=16`), global daily AI budget (`AI_DAILY_GLOBAL_BUDGET=5000`), and emergency kill switch (`AI_KILL_SWITCH`).
+  - AI endpoints stream progress over SSE (`?stream=true` / `Accept: text/event-stream`) skipping Firebase RTDB `job_status` writes completely, while `useJobStatus` only opens an RTDB listener during non-streaming fallback (`loading && !streamStatus`).
+- **Free-Tier Quotas, 512 MB Tuning, Cold-Start UX & Observability**:
+  - Per-user Redis throttles on AI endpoints (`AI_RATE_LIMIT_HOURLY=10/hour`, `AI_RATE_LIMIT_DAILY=25/day`), per-IP burst throttle (`API_IP_RATE_LIMIT=120/min`, exempting `/api/health` and `/api/status`), bounded AI concurrency (`AI_MAX_CONCURRENT=8`), global daily free budget (`AI_DAILY_GLOBAL_BUDGET=400`, exposed via `ai.quota_exhausted` on `/api/status`), friendly retry-after responses, and emergency kill switch (`AI_KILL_SWITCH`).
+  - Gunicorn defaults to `GUNICORN_WORKERS=1`, `GUNICORN_THREADS=8` (`12` on Render Singapore `CodeSentinel-1`), `max_requests=1000`, staying around `122 MiB` peak container RAM inside Render Free's `512 MB` limit.
+  - Cold starts (~`30–60s` after `15m` Render idle): UptimeRobot Free (`5m` primary monitor) + GitHub Actions secondary cron ping lightweight `GET /api/health` (zero DB/Redis I/O), Landing and Login issue non-blocking `GET /health` prefetches, and `withColdStartRetry` surfaces a wake notice on `502`/`503`/`504`/network timeouts.
   - GitHub REST client (`github_client.py`) maps `401` -> clears stored token (`GITHUB_TOKEN_EXPIRED` reconnect prompt), `403` org OAuth block -> `GITHUB_ORG_APPROVAL_REQUIRED` with org approval link, and `403`/`429` rate limit -> `429` with `Retry-After` and halts background pagination.
-  - Structured JSON logging (`request_id`, `uid_hash`, latency, breakdown), PII-scrubbed Sentry error tracking (`SENTRY_DSN` / `VITE_SENTRY_DSN`), and anonymous daily counters exposed at `GET /api/status/`.
+  - Structured JSON logging (`request_id`, `uid_hash`, `fs_reads`, `fs_writes`, latency, breakdown), PII-scrubbed Sentry error tracking (`SENTRY_DSN` / `VITE_SENTRY_DSN`, `SENTRY_TRACES_SAMPLE_RATE=0.05`), and anonymous daily counters exposed at `GET /api/status/`.

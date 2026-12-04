@@ -92,3 +92,38 @@
 3. Diff chunking uses character count, not token count — may occasionally exceed token limits for very dense code
 4. Firebase Admin SDK requires a service account JSON file that must be manually downloaded from Firebase Console
 5. FIELD_ENCRYPTION_KEY must be a valid Fernet key — if empty, tokens are stored in plaintext (dev mode only)
+
+---
+
+## Free-Tier Audit & Capacity Model (Checked 2026-12-04)
+
+All production services run exclusively on free plans with zero paid add-ons or billing accounts:
+
+| Service | Plan | Hard Free Limits (Official Docs, 2026-12-04) | Mitigation in Code / Infra |
+|---|---|---|---|
+| **Render** | Free Web Service | `512 MB` RAM, `0.1 CPU`, `1` instance, sleeps after `15m` idle (~`30–60s` cold wake), `750h/month` workspace cap (`31d = 744h` covers 1 24/7 service) | Deleted duplicate Oregon web service so only Singapore `CodeSentinel-1` uses workspace hours (`GUNICORN_WORKERS=1`, `GUNICORN_THREADS=12`, peak Docker load `161.5 MiB`); UptimeRobot Free `5m` monitor + Landing/Login `GET /health` prefetch + UI wake banner |
+| **Upstash Redis** | Free | `500,000` commands/month (~`16,666/day`), `250 MB` storage, `10 GB/mo` bandwidth | SWR repo caching in single JSON key + L1 `user`/`repos`/`token` caches + `15s` fail-open cooldown on quota/connection errors |
+| **Vercel** | Hobby | `100 GB/mo` Fast Data Transfer, `100` deploys/day & hour, `1` concurrent build, non-commercial personal use | Route code-splitting (`18.99 kB` entry / `6.29 kB` gz), `staleTime` React Query persistence |
+| **Firebase Spark** | Free | Firestore: `50,000` reads/day, `20,000` writes/day, `20,000` deletes/day, `1 GiB`; RTDB: `100` concurrent conns, `1 GB`, `10 GB/mo`; Auth: `50,000` MAU | `60s` L1 `_user_doc_cache` & `_gh_token_cache`, `120s` L1 `_user_repos_cache`, `400`-op batched deletes, SSE streaming skips RTDB `job_status` writes completely |
+| **GitHub Actions** | Free | Unlimited minutes on public repos (`2,000/mo` applies only to private repos) | Primary keep-alive moved to UptimeRobot Free (`5m`); GitHub cron left secondary only |
+| **UptimeRobot** | Free | `5`-minute HTTP(S) check interval, up to `50` monitors | Single monitor pinging `https://codesentinel-1-w52d.onrender.com/api/health` (0 Redis/Firestore ops) |
+| **AI Providers** | Free Tiers | **NVIDIA NIM**: ~`40 RPM` soft baseline; **Google Gemini (`gemini-2.5-flash`)**: `10 RPM`, `250–500 RPD`, `250K TPM`; **Groq**: `30 RPM`, `1,000 RPD`, `8K TPM` | Chain NVIDIA → Gemini → Groq with `60s` circuit breakers, `AI_MAX_CONCURRENT=8`, `AI_RATE_LIMIT_DAILY=25/day`, `AI_DAILY_GLOBAL_BUDGET=400`, `/status` `quota_exhausted` banner |
+| **Sentry** | Developer Free | `5,000` errors/mo, `5M` spans/mo, `50` replays/mo (drops excess cleanly, zero overage billing) | `SENTRY_TRACES_SAMPLE_RATE=0.05`, strict PII/token scrubbing before send |
+
+### Per-Session Usage & DAU Bottleneck
+
+- **Typical session (`login` + `/api/repos` + 1 PR review via SSE)**:
+  - **Redis commands:** ~`20–25` commands on cache miss (`~11–14` on warm L1 hits) → supports ~`300–660 DAU` inside `16,666/day` avg.
+  - **Firestore I/O:** ~`4–8` reads + `2` writes → supports `~6,250+ DAU`.
+  - **RTDB connections:** `0` writes on SSE; max `100` concurrent presence tabs on Spark.
+  - **AI calls:** `1` call per PR review/docs/triage (`2–7` for Repo Health Agent).
+- **First limit hit:** **AI Free-Tier Daily / Burst Quotas** (`AI_DAILY_GLOBAL_BUDGET=400`, ~`10–40 RPM`) at **~200–400 DAU** (1–2 AI calls/user/day), followed by RTDB `100` concurrent presence connections / Render `0.1 CPU`, then Upstash `500K/mo` commands.
+- **Zero-cost levers when full:** lower `AI_RATE_LIMIT_DAILY` (`25` -> `10/day`) and `AI_DAILY_GLOBAL_BUDGET`, enable invite-only UID allowlist mode, or add an optional Bring-Your-Own-Key (BYOK) flow.
+
+### Singapore Migration, Load & Security Verification (`2026-12-04`)
+
+- **Region Cutover:** Live Render backend moved from Oregon (`cold 35,362 ms`, `warm p50 328.7 ms`, `p95 809.5 ms`) to Singapore (`https://codesentinel-1-w52d.onrender.com/api`, `cold 376.0 ms`, `warm p50 141.7 ms`, `p95 155.4 ms`).
+- **Docker Load Tests (`scripts/loadtest.mjs`):**
+  - Default `2x8` (`workers=2, threads=8`): `50` users `647.2 req/s` (`p50=105.4ms` / `p95=187.8ms`, peak `158.9 MiB`); `200` users `924.0 req/s` (`p50=238.1ms` / `p95=443.9ms`, peak `161.5 MiB`, `0` 5xx).
+  - Tuned 512 MB-safe `1x8` (`GUNICORN_WORKERS=1`, `GUNICORN_THREADS=8`): `50` users `424.9 req/s` (`p50=110.6ms` / `p95=200.4ms`, peak `121.6 MiB`); `200` users `268.4 req/s` (`p50=410.1ms` / `p95=2276.1ms`, peak `122.1 MiB`, `0` 5xx, `0` network errors).
+- **Security Sweeps (`2026-12-04`):** `npm audit --omit=dev` `0` vulnerabilities (`frontend` & `infra`); `pip-audit` `No known vulnerabilities found`; Docker Scout `0C 0H 1M 29L` (`0` fixable Critical/High); Firebase Emulator rules `2/2` pass; backend `46/46` tests pass in Docker (`7.68s`).
