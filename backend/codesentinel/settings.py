@@ -107,7 +107,7 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'ip_burst': os.getenv('API_IP_RATE_LIMIT', '120/min'),
         'ai_hourly': os.getenv('AI_RATE_LIMIT_HOURLY', '10/hour'),
-        'ai_daily': os.getenv('AI_RATE_LIMIT_DAILY', '50/day'),
+        'ai_daily': os.getenv('AI_RATE_LIMIT_DAILY', '25/day'),
     },
     'DEFAULT_RENDERER_CLASSES': [
         'rest_framework.renderers.JSONRenderer',

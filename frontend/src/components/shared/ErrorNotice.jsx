@@ -48,7 +48,11 @@ export default function ErrorNotice({ error, onRetry, compact = false }) {
     >
       <p className="font-medium text-red-300">
         {isRateLimit && errObj.retryAfter
-          ? `${errObj.message} (Retry in ${errObj.retryAfter}s)`
+          ? `${errObj.message} (Retry in ${
+              errObj.retryAfter >= 60
+                ? `~${Math.ceil(errObj.retryAfter / 60)} min`
+                : `${errObj.retryAfter}s`
+            })`
           : errObj.message || 'Something went wrong.'}
       </p>
 

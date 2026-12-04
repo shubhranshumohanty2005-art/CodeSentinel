@@ -44,7 +44,7 @@ export default function ConsentCheckbox({
           <Link to="/privacy" className="text-accent hover:underline">
             Privacy Policy
           </Link>
-          , v{AI_CONSENT_VERSION}).
+          , v{AI_CONSENT_VERSION}). Free shared AI quota (~25 analyses/day per user).
         </span>
       </label>
 

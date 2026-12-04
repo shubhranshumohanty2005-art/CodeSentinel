@@ -76,7 +76,7 @@ def init_sentry():
         sentry_sdk.init(
             dsn=dsn,
             integrations=[DjangoIntegration()],
-            traces_sample_rate=float(os.getenv('SENTRY_TRACES_SAMPLE_RATE', '0.1')),
+            traces_sample_rate=float(os.getenv('SENTRY_TRACES_SAMPLE_RATE', '0.05')),
             send_default_pii=False,
             before_send=scrub_sentry_event,
             environment=os.getenv('ENVIRONMENT', 'production'),

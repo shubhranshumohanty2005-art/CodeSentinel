@@ -101,6 +101,22 @@ export default function Status() {
               </p>
             </div>
           </div>
+          {(statusData.ai?.quota_exhausted ||
+            (statusData.ai?.daily_budget > 0 &&
+              (statusData.ai?.daily_used ?? 0) >= statusData.ai?.daily_budget)) && (
+            <div
+              role="status"
+              className="mt-4 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-xs text-amber-200"
+            >
+              Free AI quota exhausted for this window — new AI analyses pause temporarily during peak
+              demand and resume automatically after reset or cooldown. Existing cached reports and
+              repository views remain available.
+            </div>
+          )}
+          <p className="mt-4 text-xs text-white/45">
+            Hosting note: runs on free-tier infrastructure (Render Free sleeps after 15 min idle —
+            first request after idle takes ~30–60s to wake).
+          </p>
           <div className="mt-6 pt-4 border-t border-white/10 text-xs text-white/40 flex items-center justify-between">
             <span>Feedback or bug report?</span>
             <a

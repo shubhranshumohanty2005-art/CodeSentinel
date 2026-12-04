@@ -52,7 +52,7 @@ _local_daily_budget = {}
 
 def _get_ai_semaphore():
     global _concurrency_cap, _concurrency_sem
-    cap = max(1, int(os.getenv("AI_MAX_CONCURRENT", "16")))
+    cap = max(1, int(os.getenv("AI_MAX_CONCURRENT", "8")))
     with _concurrency_lock:
         if _concurrency_sem is None or _concurrency_cap != cap:
             _concurrency_cap = cap
@@ -66,7 +66,7 @@ def _check_kill_switch():
 
 
 def _consume_daily_budget():
-    budget = int(os.getenv("AI_DAILY_GLOBAL_BUDGET", "5000"))
+    budget = int(os.getenv("AI_DAILY_GLOBAL_BUDGET", "400"))
     if budget <= 0:
         return
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -79,7 +79,7 @@ def _consume_daily_budget():
                 r.expire(key, 48 * 3600)
             if count > budget:
                 raise AIRateLimitError(
-                    "Daily AI processing budget reached. Please try again tomorrow.",
+                    "High demand right now — daily free AI quota reached. Please try again in ~60 minutes.",
                     retry_after=3600,
                     code="AI_DAILY_BUDGET_EXCEEDED",
                 )
@@ -119,7 +119,7 @@ def _ai_concurrency_guard():
 def get_ai_guard_status():
     """Return non-secret operational state of AI budgets & circuits for /api/status."""
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    budget = int(os.getenv("AI_DAILY_GLOBAL_BUDGET", "5000"))
+    budget = int(os.getenv("AI_DAILY_GLOBAL_BUDGET", "400"))
     kill = os.getenv("AI_KILL_SWITCH", "false").lower() in ("true", "1", "yes")
     used = 0
     r = get_redis()
@@ -136,6 +136,7 @@ def get_ai_guard_status():
         "enabled": not kill,
         "daily_budget": budget,
         "daily_used": used,
+        "quota_exhausted": bool(kill or (budget > 0 and used >= budget)),
         "open_circuits": [name for name, _ in PROVIDER_NAMES if _is_circuit_open(name)],
     }
 
@@ -477,8 +478,8 @@ def generate(prompt, system=None, json_mode=False):  # NOSONAR
     logger.error(f"All AI providers failed: {error_summary}")
     if rate_limited_count > 0 and rate_limited_count == len(providers):
         raise AIRateLimitError(
-            "All upstream AI providers are currently rate-limited. Please retry in a minute.",
-            retry_after=60,
+            "High demand right now — please try again in 5 minutes.",
+            retry_after=300,
         )
     raise RuntimeError(f"All AI providers failed: {error_summary}")
 
