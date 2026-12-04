@@ -65,7 +65,7 @@ export default function Login() {
 
         {/* OAuth scope choice */}
         <div className="text-left mb-5 space-y-2">
-          <p className="text-xs font-semibold uppercase tracking-wider text-white/40">
+          <p className="text-xs font-semibold uppercase tracking-wider text-white/60">
             Choose GitHub access level
           </p>
           {Object.values(OAUTH_SCOPE_MODES).map((mode) => (
@@ -93,10 +93,10 @@ export default function Login() {
               </div>
             </label>
           ))}
-          <p className="text-[11px] text-white/40 leading-relaxed pt-1">
-            Tip: Start with <span className="text-white/70">public_repo</span> if you only work on public repositories.
+          <p className="text-[11px] text-white/60 leading-relaxed pt-1">
+            Tip: Start with <span className="text-white/80">public_repo</span> if you only work on public repositories.
             Write actions (PR reviews, issue labels, docs/test commits) only run when you explicitly trigger them, and
-            you can upgrade to <span className="text-white/70">repo</span> or disconnect GitHub anytime.
+            you can upgrade to <span className="text-white/80">repo</span> or disconnect GitHub anytime.
           </p>
         </div>
 
@@ -108,8 +108,14 @@ export default function Login() {
             className="mt-1 w-4 h-4 rounded accent-accent bg-white/5 border-white/20"
           />
           <span className="text-xs text-white/60 group-hover:text-white/80 transition-colors leading-relaxed">
-            I agree to the <Link to="/terms" className="text-accent hover:underline">Terms &amp; Conditions</Link> and{' '}
-            <Link to="/privacy" className="text-accent hover:underline">Privacy Policy</Link>, including encrypted
+            I agree to the{' '}
+            <Link to="/terms" className="text-accent underline underline-offset-2 hover:text-accent-light">
+              Terms &amp; Conditions
+            </Link>{' '}
+            and{' '}
+            <Link to="/privacy" className="text-accent underline underline-offset-2 hover:text-accent-light">
+              Privacy Policy
+            </Link>, including encrypted
             OAuth token storage (for the selected <span className="text-white/80">{selectedScope}</span> scope) and
             sending requested code diffs to NVIDIA NIM, Google Gemini, or Groq for analysis.
           </span>
@@ -130,7 +136,7 @@ export default function Login() {
           {loading ? 'Signing in...' : 'Sign in with GitHub'}
         </button>
 
-        <div className="mt-5 flex items-center justify-center gap-4 text-xs text-white/40">
+        <div className="mt-5 flex items-center justify-center gap-4 text-xs text-white/60">
           <Link to="/status" className="hover:text-white transition-colors">System Status</Link>
           <span>•</span>
           <a

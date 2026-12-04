@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { motion, AnimatePresence } from 'framer-motion';
 import { useConsent } from '../../hooks/useConsent';
 
 /**
@@ -31,25 +30,20 @@ export default function CookieBanner() {
   };
 
   return (
-    <AnimatePresence>
-      <motion.div
-        initial={{ y: 100, opacity: 0 }}
-        animate={{ y: 0, opacity: 1 }}
-        exit={{ y: 100, opacity: 0 }}
-        transition={{ type: 'spring', damping: 25 }}
-        role="dialog"
-        aria-label="Cookie consent"
-        className="fixed bottom-0 left-0 right-0 z-[100] p-4"
-      >
-        <div className="max-w-3xl mx-auto glass-card p-5 sm:p-6 border-accent/20">
-          {!showPreferences ? (
-            /* ── Compact banner ── */
-            <div>
-              <p className="text-sm text-white/70 mb-4">
-                We use essential cookies to keep you signed in, and optional functional cookies for real-time features.
-                Read our <Link to="/cookies" className="text-accent hover:underline">Cookie Policy</Link> and{' '}
-                <Link to="/privacy" className="text-accent hover:underline">Privacy Policy</Link>.
-              </p>
+    <div
+      role="dialog"
+      aria-label="Cookie consent"
+      className="fixed bottom-0 left-0 right-0 z-[100] p-4"
+    >
+      <div className="max-w-3xl mx-auto glass-card p-5 sm:p-6 border-accent/20">
+        {!showPreferences ? (
+          /* ── Compact banner ── */
+          <div>
+            <p className="text-sm text-white/70 mb-4">
+              We use essential cookies to keep you signed in, and optional functional cookies for real-time features.
+              Read our <Link to="/cookies" className="text-accent underline underline-offset-2 hover:text-accent-light">Cookie Policy</Link> and{' '}
+              <Link to="/privacy" className="text-accent underline underline-offset-2 hover:text-accent-light">Privacy Policy</Link>.
+            </p>
               <div className="flex flex-wrap gap-2">
                 <button onClick={acceptAll} className="btn-accent text-sm py-2 px-4">
                   Accept all
@@ -119,7 +113,6 @@ export default function CookieBanner() {
             </div>
           )}
         </div>
-      </motion.div>
-    </AnimatePresence>
+      </div>
   );
 }

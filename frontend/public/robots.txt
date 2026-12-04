@@ -1,0 +1,10 @@
+User-agent: *
+Allow: /
+Disallow: /dashboard
+Disallow: /pr-review
+Disallow: /docs
+Disallow: /bug-triage
+Disallow: /test-scaffolding
+Disallow: /connect-repo
+Disallow: /settings
+Disallow: /data
