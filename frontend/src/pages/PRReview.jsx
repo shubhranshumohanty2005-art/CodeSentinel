@@ -6,6 +6,7 @@ import Badge from '../components/shared/Badge';
 import RiskScoreGauge from '../components/shared/RiskScoreGauge';
 import EmptyState from '../components/shared/EmptyState';
 import SkeletonLoader from '../components/shared/SkeletonLoader';
+import RepoSelect from '../components/shared/RepoSelect';
 import { analyzePR, postPRToGithub } from '../api/client';
 import { useJobStatus } from '../hooks/useJobStatus';
 import { useRepos } from '../hooks/useRepos';
@@ -66,22 +67,14 @@ export default function PRReview() {
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="md:col-span-2">
             <label className="text-xs text-white/40 mb-1 block">Repository</label>
-            {reposLoading ? (
-              <div className="glass-input w-full text-white/40 text-sm animate-pulse">Loading repos...</div>
-            ) : reposError ? (
-              <div className="glass-input w-full text-red-400 text-sm">Failed to load repos</div>
-            ) : (
-              <select
-                value={repo}
-                onChange={(e) => setRepo(e.target.value)}
-                className="glass-input w-full"
-              >
-                <option value="">Select a repository...</option>
-                {repos.map((r) => (
-                  <option key={r.id} value={r.full_name}>{r.full_name}</option>
-                ))}
-              </select>
-            )}
+            <RepoSelect
+              repos={repos}
+              loading={reposLoading}
+              error={reposError}
+              value={repo}
+              onChange={setRepo}
+              perfMarkName="pr-review-repos-dropdown-render"
+            />
           </div>
           <div>
             <label className="text-xs text-white/40 mb-1 block">PR Number</label>

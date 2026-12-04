@@ -58,6 +58,8 @@ def delete_my_account(request):
     try:
         db.delete_user_data(uid)
         db.invalidate_github_token_cache(uid)
+        from apps.github_integration.services import invalidate_user_repos_cache
+        invalidate_user_repos_cache(uid)
 
         # Attempt to delete Firebase Auth user
         try:
@@ -89,6 +91,8 @@ def disconnect_github(request):
 
     db.create_or_update_user(uid, {'githubTokenEncrypted': '', 'githubLogin': ''})
     db.invalidate_github_token_cache(uid)
+    from apps.github_integration.services import invalidate_user_repos_cache
+    invalidate_user_repos_cache(uid)
     return Response({'message': 'GitHub disconnected. Token removed.'})
 
 

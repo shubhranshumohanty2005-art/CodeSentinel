@@ -55,7 +55,7 @@ export function getCurrentUser() {
 
 // ── GitHub ────────────────────────────────────────────
 export function listRepos() {
-  return apiClient.get('/github/repos/');
+  return apiClient.get('/repos');
 }
 
 export function connectRepo(repoId, fullName) {

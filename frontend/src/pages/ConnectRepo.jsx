@@ -1,6 +1,6 @@
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
-import Loader from '../components/shared/Loader';
+import { RepoGridSkeleton } from '../components/shared/SkeletonLoader';
 import EmptyState from '../components/shared/EmptyState';
 import { Link } from 'react-router-dom';
 import { useRepos } from '../hooks/useRepos';
@@ -16,7 +16,7 @@ export default function ConnectRepo() {
         </Link>
       </div>
       {loading ? (
-        <Loader text="Loading your repositories..." />
+        <RepoGridSkeleton />
       ) : error ? (
         <EmptyState
           icon="⚠️"

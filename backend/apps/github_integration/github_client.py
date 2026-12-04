@@ -1,23 +1,18 @@
 """
 GitHub REST API client wrapper.
 
-Provides methods for all GitHub API interactions needed by CodeSentinel:
-- List user repos
-- Get PR diff
-- Post PR review comments
-- List issues
-- Get commit history
-- Get file contents
-- Create commits/files
-
-All methods accept a `token` parameter — the user's GitHub OAuth access token.
-Results are cached in Redis for 60 seconds to respect rate limits.
+Provides connection-pooled HTTP requests via a module-level `requests.Session`,
+conditional ETag/If-None-Match support, and Redis caching.
 """
-import json
 import hashlib
+import json
 import logging
+import threading
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from django.conf import settings
+from apps.core.redis_client import get_redis, cache_get_json, cache_set_json
 from apps.core.timing import timed
 
 logger = logging.getLogger(__name__)
@@ -25,23 +20,36 @@ logger = logging.getLogger(__name__)
 GITHUB_API_BASE = "https://api.github.com"
 CACHE_TTL = 60  # seconds
 
-_redis_client = None
+_session_lock = threading.Lock()
+_session = None
+
+
+def get_session():
+    """Return a module-level requests.Session with keep-alive connection pooling."""
+    global _session
+    if _session is not None:
+        return _session
+
+    with _session_lock:
+        if _session is not None:
+            return _session
+        session = requests.Session()
+        retry = Retry(
+            total=2,
+            backoff_factor=0.2,
+            status_forcelist=[502, 503, 504],
+            allowed_methods=["GET", "HEAD"],
+        )
+        adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=retry)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _session = session
+        return _session
 
 
 def _get_redis():
-    """Get or create a Redis client for caching."""
-    global _redis_client
-    if _redis_client is not None:
-        return _redis_client
-
-    try:
-        import redis
-        _redis_client = redis.from_url(settings.REDIS_URL, decode_responses=True)
-        _redis_client.ping()
-        return _redis_client
-    except Exception as e:
-        logger.warning(f"Redis not available for caching: {e}")
-        return None
+    """Return the shared Redis client singleton."""
+    return get_redis()
 
 
 def _cache_key(method, url, params=None):
@@ -51,39 +59,24 @@ def _cache_key(method, url, params=None):
 
 
 def _cached_get(url, token, params=None):
-    """GET with Redis caching."""
-    cache = _get_redis()
+    """GET with Redis caching and pooled keep-alive session."""
     key = _cache_key("GET", url, params)
+    cached = cache_get_json(key)
+    if cached is not None:
+        logger.debug(f"Cache hit: {url}")
+        return cached
 
-    # Try cache first
-    if cache:
-        try:
-            with timed('redis_get'):
-                cached = cache.get(key)
-            if cached:
-                logger.debug(f"Cache hit: {url}")
-                return json.loads(cached)
-        except Exception:
-            pass
-
-    # Make the actual request
     headers = {
         "Authorization": f"token {token}",
         "Accept": "application/vnd.github.v3+json",
     }
+    session = get_session()
     with timed('github_api', desc=url.replace(GITHUB_API_BASE, '')):
-        response = requests.get(url, headers=headers, params=params, timeout=30)
+        response = session.get(url, headers=headers, params=params, timeout=30)
     response.raise_for_status()
     data = response.json()
 
-    # Cache the result
-    if cache:
-        try:
-            with timed('redis_set'):
-                cache.setex(key, CACHE_TTL, json.dumps(data))
-        except Exception:
-            pass
-
+    cache_set_json(key, data, CACHE_TTL)
     return data
 
 
@@ -96,8 +89,9 @@ def _github_request(method, url, token, data=None, headers_extra=None):
     if headers_extra:
         headers.update(headers_extra)
 
+    session = get_session()
     with timed('github_api', desc=f"{method} {url.replace(GITHUB_API_BASE, '')}"):
-        response = requests.request(
+        response = session.request(
             method, url, headers=headers, json=data, timeout=30
         )
     response.raise_for_status()
@@ -108,8 +102,38 @@ def _github_request(method, url, token, data=None, headers_extra=None):
 
 # ── Repository Operations ─────────────────────────────────────
 
+def list_user_repos_page(token, page=1, per_page=100, etag=None):
+    """
+    Fetch one page of user repos from GitHub with optional ETag conditional request.
+
+    Returns:
+        tuple: (repos_list_or_None, new_etag, has_next, status_code)
+    """
+    url = f"{GITHUB_API_BASE}/user/repos"
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json",
+    }
+    if etag:
+        headers["If-None-Match"] = etag
+
+    params = {"per_page": per_page, "sort": "updated", "page": page}
+    session = get_session()
+    with timed('github_api', desc=f"/user/repos?page={page}"):
+        response = session.get(url, headers=headers, params=params, timeout=15)
+
+    if response.status_code == 304:
+        return None, etag, False, 304
+
+    response.raise_for_status()
+    new_etag = response.headers.get("ETag") or response.headers.get("etag")
+    link_header = response.headers.get("Link") or response.headers.get("link") or ""
+    has_next = 'rel="next"' in link_header
+    return response.json(), new_etag, has_next, response.status_code
+
+
 def list_user_repos(token, per_page=100):
-    """List all repos accessible to the authenticated user."""
+    """List all repos accessible to the authenticated user (first page)."""
     url = f"{GITHUB_API_BASE}/user/repos"
     return _cached_get(url, token, {"per_page": per_page, "sort": "updated"})
 
@@ -157,8 +181,9 @@ def get_pr_diff(token, owner, repo, pr_number):
         "Authorization": f"token {token}",
         "Accept": "application/vnd.github.v3.diff",
     }
+    session = get_session()
     with timed('github_api', desc=f"/repos/{owner}/{repo}/pulls/{pr_number} diff"):
-        response = requests.get(url, headers=headers, timeout=30)
+        response = session.get(url, headers=headers, timeout=30)
     response.raise_for_status()
     return response.text
 

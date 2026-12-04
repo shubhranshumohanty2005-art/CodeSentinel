@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
+import { RepoDropdownSkeleton } from '../components/shared/SkeletonLoader';
 import { useAuth } from '../hooks/useAuth';
 import { useRepos } from '../hooks/useRepos';
 import { runHealthAgent } from '../api/client';
@@ -46,7 +47,7 @@ export default function Dashboard() {
 
   const renderRepoControls = () => {
     if (reposLoading) {
-      return <span className="text-xs text-white/40 animate-pulse">Loading repos...</span>;
+      return <RepoDropdownSkeleton className="text-sm py-1.5 px-3 w-52" />;
     }
     if (reposError) {
       return <span className="text-xs text-red-400">Failed to load repos — is the backend running?</span>;

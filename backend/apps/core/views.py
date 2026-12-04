@@ -113,6 +113,10 @@ def create_session(request):
 
     db.create_or_update_user(uid, user_data)
 
+    if github_token:
+        from apps.github_integration.services import warm_repos_cache_async
+        warm_repos_cache_async(uid, token=github_token)
+
     return Response({
         'uid': uid,
         'githubLogin': github_login,

@@ -1,52 +1,73 @@
-import { useState, useEffect } from 'react';
+import { useCallback } from 'react';
 import { listRepos, connectRepo, disconnectRepo } from '../api/client';
+import { useAuth } from './useAuth';
+import { useQueryCache, prefetchQuery, setQueryData, clearQueryCache } from './useQueryCache';
 import { markPerf, measurePerf } from '../utils/perf';
 
+const REPOS_STALE_TIME = 5 * 60 * 1000;  // 5 minutes
+const REPOS_GC_TIME = 30 * 60 * 1000;    // 30 minutes
+
+export function reposQueryKey(uid) {
+  return ['repos', uid || 'anonymous'];
+}
+
+async function fetchReposList() {
+  markPerf('repos-fetch-start');
+  const res = await listRepos();
+  const repos = res.data?.repos || [];
+  measurePerf('repos-fetch', 'repos-fetch-start', 'repos-fetch-end');
+  return repos;
+}
+
+export function prefetchRepos(uid) {
+  if (!uid) return Promise.resolve(null);
+  return prefetchQuery(reposQueryKey(uid), fetchReposList, {
+    staleTime: REPOS_STALE_TIME,
+    gcTime: REPOS_GC_TIME,
+  });
+}
+
+export function clearReposCache() {
+  clearQueryCache('"repos"');
+}
+
 export function useRepos() {
-  const [repos, setRepos] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const { user } = useAuth();
+  const queryKey = reposQueryKey(user?.uid);
 
-  const fetchRepos = async () => {
-    setLoading(true);
-    setError(null);
-    markPerf('repos-fetch-start');
-    try {
-      const res = await listRepos();
-      setRepos(res.data.repos || []);
-      measurePerf('repos-fetch', 'repos-fetch-start', 'repos-fetch-end');
-    } catch (e) {
-      setError(e.message || 'Failed to load repos');
-    } finally {
-      setLoading(false);
+  const { data, isLoading, isFetching, error, refetch } = useQueryCache(
+    queryKey,
+    fetchReposList,
+    {
+      enabled: Boolean(user?.uid),
+      staleTime: REPOS_STALE_TIME,
+      gcTime: REPOS_GC_TIME,
     }
+  );
+
+  const repos = data || [];
+
+  const connect = useCallback(async (repoId, fullName) => {
+    await connectRepo(repoId, fullName);
+    setQueryData(queryKey, (prev = []) =>
+      prev.map((r) => (r.id === repoId ? { ...r, connected: true } : r))
+    );
+  }, [queryKey]);
+
+  const disconnect = useCallback(async (repoId) => {
+    await disconnectRepo(repoId);
+    setQueryData(queryKey, (prev = []) =>
+      prev.map((r) => (r.id === repoId ? { ...r, connected: false } : r))
+    );
+  }, [queryKey]);
+
+  return {
+    repos,
+    loading: isLoading && repos.length === 0,
+    isFetching,
+    error,
+    fetchRepos: refetch,
+    connect,
+    disconnect,
   };
-
-  const connect = async (repoId, fullName) => {
-    try {
-      await connectRepo(repoId, fullName);
-      setRepos(prev =>
-        prev.map(r => r.id === repoId ? { ...r, connected: true } : r)
-      );
-    } catch (e) {
-      setError(e.message);
-    }
-  };
-
-  const disconnect = async (repoId) => {
-    try {
-      await disconnectRepo(repoId);
-      setRepos(prev =>
-        prev.map(r => r.id === repoId ? { ...r, connected: false } : r)
-      );
-    } catch (e) {
-      setError(e.message);
-    }
-  };
-
-  useEffect(() => {
-    fetchRepos();
-  }, []);
-
-  return { repos, loading, error, fetchRepos, connect, disconnect };
 }

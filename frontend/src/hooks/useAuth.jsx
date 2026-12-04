@@ -2,6 +2,7 @@ import { useState, useEffect, useContext, createContext } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth, signInWithGithub, logOut } from '../firebase';
 import { createSession } from '../api/client';
+import { prefetchRepos, clearReposCache } from './useRepos';
 
 const AuthContext = createContext(null);
 
@@ -13,19 +14,25 @@ export function AuthProvider({ children }) {
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
       setLoading(false);
+      if (firebaseUser?.uid) {
+        prefetchRepos(firebaseUser.uid);
+      }
     });
     return () => unsubscribe();
   }, []);
 
   const login = async () => {
     const result = await signInWithGithub();
-    // Create session on backend
+    // Create session on backend (which also warms Redis repo cache)
     try {
       await createSession(
         result.firebaseToken,
         result.githubToken,
         result.user.displayName || result.user.email || ''
       );
+      if (result.user?.uid) {
+        prefetchRepos(result.user.uid);
+      }
     } catch (e) {
       console.warn('Session creation failed (backend may be unreachable):', e);
     }
@@ -33,6 +40,7 @@ export function AuthProvider({ children }) {
   };
 
   const logout = async () => {
+    clearReposCache();
     await logOut();
     setUser(null);
   };
