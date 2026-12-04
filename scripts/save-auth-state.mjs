@@ -6,7 +6,8 @@
  *
  * Usage:
  *   node scripts/save-auth-state.mjs
- *   node scripts/save-auth-state.mjs --url https://code-sentinel-seven.vercel.app --out auth.json
+ *   node scripts/save-auth-state.mjs --url https://code-sentinel-seven.vercel.app --out auth.json --timeout-ms 600000
+ *   node scripts/save-auth-state.mjs --cdp http://127.0.0.1:9222
  */
 
 import fs from 'node:fs';
@@ -14,12 +15,19 @@ import fs from 'node:fs';
 const args = process.argv.slice(2);
 function getArg(name, fallback) {
   const idx = args.indexOf(name);
-  return idx !== -1 && args[idx + 1] ? args[idx + 1] : fallback;
+  return idx !== -1 && args[idx + 1] && !args[idx + 1].startsWith('--') ? args[idx + 1] : fallback;
+}
+function getCdpUrl() {
+  const idx = args.indexOf('--cdp');
+  if (idx === -1) return process.env.CDP_URL || '';
+  const next = args[idx + 1];
+  return next && !next.startsWith('--') ? next : 'http://127.0.0.1:9222';
 }
 
 const BASE_URL = getArg('--url', process.env.FRONTEND_URL || 'https://code-sentinel-seven.vercel.app');
 const OUT_FILE = getArg('--out', 'auth.json');
-const TIMEOUT_MS = Number(getArg('--timeout-ms', '300000'));
+const TIMEOUT_MS = Number(getArg('--timeout-ms', '600000'));
+const CDP_URL = getCdpUrl();
 
 let chromium;
 try {
@@ -29,15 +37,28 @@ try {
   process.exit(1);
 }
 
-console.log(`Launching headed Chromium for ${BASE_URL}/login ...`);
+if (CDP_URL) {
+  console.log(`Attaching to existing Chrome via CDP at ${CDP_URL} ...`);
+} else {
+  console.log(`Launching headed Chromium for ${BASE_URL}/login ...`);
+}
 console.log(`Complete the GitHub sign-in flow in the browser window. Waiting up to ${Math.round(TIMEOUT_MS / 1000)}s...`);
 
-const browser = await chromium.launch({ headless: false });
+const browser = CDP_URL
+  ? await chromium.connectOverCDP(CDP_URL)
+  : await chromium.launch({ headless: false });
 try {
-  const context = await browser.newContext();
-  const page = await context.newPage();
-
-  await page.goto(`${BASE_URL}/login`, { waitUntil: 'commit', timeout: 60000 });
+  const context = CDP_URL
+    ? (browser.contexts()[0] || (await browser.newContext()))
+    : await browser.newContext();
+  let page = CDP_URL
+    ? context.pages().find((p) => p.url().startsWith(BASE_URL))
+    : null;
+  if (!page) {
+    page = await context.newPage();
+    await page.goto(`${BASE_URL}/login`, { waitUntil: 'commit', timeout: 60000 });
+  }
+  await page.bringToFront().catch(() => {});
 
   // Poll from Node using page.evaluate (Playwright waitForFunction treats unawaited Promises as truthy)
   const deadline = Date.now() + TIMEOUT_MS;
@@ -112,5 +133,9 @@ try {
   console.log('Next, run authenticated Playwright perf checks:');
   console.log(`  node scripts/playwright-perf.mjs --url ${BASE_URL} --storage-state ${OUT_FILE} --network both`);
 } finally {
-  await browser.close();
+  if (!CDP_URL) {
+    await browser.close();
+  } else {
+    await browser.close().catch(() => {});
+  }
 }
