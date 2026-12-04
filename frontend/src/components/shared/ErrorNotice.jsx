@@ -1,16 +1,33 @@
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../hooks/useAuth';
 
 export default function ErrorNotice({ error, onRetry, compact = false }) {
-  const { login, oauthScope } = useAuth();
+  const { login, logout, oauthScope } = useAuth();
+  const navigate = useNavigate();
   const [reconnecting, setReconnecting] = useState(false);
 
   if (!error) return null;
 
   const errObj = typeof error === 'string' ? { message: error } : error;
   const isReconnect = Boolean(errObj.reconnect) || errObj.code === 'GITHUB_TOKEN_EXPIRED' || errObj.code === 'GITHUB_TOKEN_MISSING';
+  const isAuthExpired =
+    !isReconnect &&
+    (Boolean(errObj.authExpired) || String(errObj.code || '').startsWith('AUTH_') || errObj.status === 401);
   const isOrgBlock = errObj.code === 'GITHUB_ORG_APPROVAL_REQUIRED';
   const isRateLimit = errObj.status === 429 || errObj.code === 'RATE_LIMITED' || errObj.code === 'AI_RATE_LIMITED' || errObj.code === 'GITHUB_RATE_LIMIT';
+
+  const handleSignInAgain = async () => {
+    setReconnecting(true);
+    try {
+      await logout();
+    } catch {
+      // Proceed to login screen regardless
+    } finally {
+      setReconnecting(false);
+      navigate('/login', { replace: true });
+    }
+  };
 
   const handleReconnect = async (scopeOverride) => {
     setReconnecting(true);
@@ -63,6 +80,17 @@ export default function ErrorNotice({ error, onRetry, compact = false }) {
               </button>
             )}
           </>
+        )}
+
+        {isAuthExpired && (
+          <button
+            type="button"
+            onClick={handleSignInAgain}
+            disabled={reconnecting}
+            className="btn-accent text-xs py-1.5 px-3 disabled:opacity-50"
+          >
+            {reconnecting ? 'Signing out...' : 'Please sign in again'}
+          </button>
         )}
 
         {!isReconnect && !isOrgBlock && onRetry && (

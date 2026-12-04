@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { listRepos, connectRepo, disconnectRepo } from '../api/client';
+import { getIdToken } from '../firebase';
 import { useAuth } from './useAuth';
 import { queryClient, clearPersistedQueryCache } from '../queryClient';
 import { markPerf, measurePerf } from '../utils/perf';
@@ -63,13 +64,18 @@ export function useRepos() {
     );
   }, [rqClient, queryKey]);
 
+  const retryRepos = useCallback(async () => {
+    await getIdToken(true).catch(() => null);
+    return refetch();
+  }, [refetch]);
+
   return {
     repos,
     loading: isLoading && repos.length === 0,
     isFetching,
     error: error?.message || (error ? 'Failed to load repos' : null),
     errorDetails: error || null,
-    fetchRepos: refetch,
+    fetchRepos: retryRepos,
     connect,
     disconnect,
   };

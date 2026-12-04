@@ -61,8 +61,11 @@ export async function logOut() {
   await signOut(auth);
 }
 
-export function getIdToken() {
-  return auth.currentUser?.getIdToken();
+export async function getIdToken(forceRefresh = false) {
+  if (!auth.currentUser && typeof auth.authStateReady === 'function') {
+    await auth.authStateReady();
+  }
+  return auth.currentUser?.getIdToken(forceRefresh);
 }
 
 // Realtime Database helpers (uid-scoped job_status)

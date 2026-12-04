@@ -3,7 +3,7 @@ import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
 import { AuthProvider, useAuth } from './hooks/useAuth';
 import { ConsentProvider } from './hooks/useConsent';
-import { queryClient, queryPersister } from './queryClient';
+import { queryClient, queryPersister, PERSIST_DEHYDRATE_OPTIONS } from './queryClient';
 import Navbar from './components/layout/Navbar';
 import CookieBanner from './components/shared/CookieBanner';
 import Loader from './components/shared/Loader';
@@ -165,7 +165,11 @@ export default function App() {
   return (
     <PersistQueryClientProvider
       client={queryClient}
-      persistOptions={{ persister: queryPersister, maxAge: 30 * 60 * 1000 }}
+      persistOptions={{
+        persister: queryPersister,
+        maxAge: 30 * 60 * 1000,
+        dehydrateOptions: PERSIST_DEHYDRATE_OPTIONS,
+      }}
     >
       <AuthProvider>
         <ConsentProvider>

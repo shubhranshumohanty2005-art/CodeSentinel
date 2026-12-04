@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { getIdToken } from '../firebase';
 import { clearPersistedQueryCache } from '../queryClient';
+import { isFirebaseAuth401, retryWithFreshToken } from '../utils/authRetry';
 
 // Direct backend URL in production (no serverless proxy hop)
 const DEFAULT_PROD_API = 'https://codesentinel-1-w52d.onrender.com/api';
@@ -29,10 +30,19 @@ apiClient.interceptors.request.use(async (config) => {
   return config;
 });
 
-// Response error handling
+// Response error handling with automatic single 401 Firebase ID token refresh + retry
 apiClient.interceptors.response.use(
   (response) => response,
-  (error) => {
+  async (error) => {
+    const retriedResponse = await retryWithFreshToken(error, {
+      getIdToken,
+      replayRequest: (cfg) => apiClient(cfg),
+      onAuthFailed: clearPersistedQueryCache,
+    });
+    if (retriedResponse) {
+      return retriedResponse;
+    }
+
     const data = error.response?.data || {};
     const status = error.response?.status;
     const retryAfterHeader = error.response?.headers?.['retry-after'];
@@ -43,7 +53,8 @@ apiClient.interceptors.response.use(
       error.message ||
       'An unexpected error occurred';
 
-    if (data.code === 'GITHUB_TOKEN_EXPIRED' || data.code === 'GITHUB_TOKEN_MISSING') {
+    const authExpired = isFirebaseAuth401(status, data.code);
+    if (authExpired || data.code === 'GITHUB_TOKEN_EXPIRED' || data.code === 'GITHUB_TOKEN_MISSING') {
       clearPersistedQueryCache();
     }
 
@@ -52,6 +63,7 @@ apiClient.interceptors.response.use(
       message,
       status,
       code: data.code,
+      authExpired,
       reconnect: Boolean(data.reconnect),
       approvalUrl: data.approval_url,
       retryAfter,
@@ -96,25 +108,41 @@ export function disconnectRepo(repoId) {
 
 // ── SSE Streaming Helper ──────────────────────────────
 async function streamPost(path, body, { onProgress } = {}) {
-  const token = await getIdToken().catch(() => null);
   const url = `${API_BASE}${path}${path.includes('?') ? '&' : '?'}stream=true`;
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream, application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify(body),
-  });
+  const sendFetch = (tok) =>
+    fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream, application/json',
+        ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+
+  let token = await getIdToken().catch(() => null);
+  let response = await sendFetch(token);
+
+  if (response.status === 401) {
+    const firstErr = await response.clone().json().catch(() => ({}));
+    if (isFirebaseAuth401(401, firstErr.code)) {
+      const freshToken = await getIdToken(true).catch(() => null);
+      if (freshToken) {
+        response = await sendFetch(freshToken);
+      }
+    }
+  }
 
   if (!response.ok) {
     const errJson = await response.json().catch(() => ({}));
     const retryAfter = errJson.retry_after || parseInt(response.headers.get('retry-after') || '0', 10) || undefined;
+    const authExpired = isFirebaseAuth401(response.status, errJson.code);
+    if (authExpired) clearPersistedQueryCache();
     throw {
       message: (typeof errJson.error === 'string' && errJson.error) || errJson.message || `Request failed (${response.status})`,
       status: response.status,
       code: errJson.code,
+      authExpired,
       reconnect: Boolean(errJson.reconnect),
       approvalUrl: errJson.approval_url,
       retryAfter,

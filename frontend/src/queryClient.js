@@ -1,7 +1,12 @@
 import { QueryClient } from '@tanstack/react-query';
 import { createSyncStoragePersister } from '@tanstack/query-sync-storage-persister';
+import { shouldDehydrateSuccessQuery } from './utils/authRetry';
 
 export const RQ_STORAGE_KEY = 'codesentinel_rq_cache_v1';
+
+export const PERSIST_DEHYDRATE_OPTIONS = {
+  shouldDehydrateQuery: shouldDehydrateSuccessQuery,
+};
 
 export const queryClient = new QueryClient({
   defaultOptions: {
