@@ -3,6 +3,7 @@ Data management views — download, delete, disconnect, consent recording.
 
 Business logic is intentionally thin: parse request → call firestore_client → return response.
 """
+from concurrent.futures import ThreadPoolExecutor
 import logging
 from datetime import datetime
 from rest_framework.decorators import api_view
@@ -23,12 +24,15 @@ def download_my_data(request):
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
-    user_profile = db.get_user(uid) or {}
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        f_user = executor.submit(db.get_user, uid)
+        f_repos = executor.submit(db.get_user_repos, uid)
+        f_consents = executor.submit(db.get_consent_records, uid)
+        user_profile = f_user.result() or {}
+        repos = f_repos.result()
+        consent_records = f_consents.result()
     # Remove encrypted token from export
     user_profile.pop('githubTokenEncrypted', None)
-
-    repos = db.get_user_repos(uid)
-    consent_records = db.get_consent_records(uid)
 
     return Response({
         'exportedAt': datetime.utcnow().isoformat(),
@@ -53,6 +57,7 @@ def delete_my_account(request):
 
     try:
         db.delete_user_data(uid)
+        db.invalidate_github_token_cache(uid)
 
         # Attempt to delete Firebase Auth user
         try:
@@ -83,6 +88,7 @@ def disconnect_github(request):
         return Response({'error': 'Not authenticated'}, status=401)
 
     db.create_or_update_user(uid, {'githubTokenEncrypted': '', 'githubLogin': ''})
+    db.invalidate_github_token_cache(uid)
     return Response({'message': 'GitHub disconnected. Token removed.'})
 
 

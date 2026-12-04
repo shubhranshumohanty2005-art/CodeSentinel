@@ -1,7 +1,12 @@
 """Unit tests for core middleware, timing instrumentation, and auth/cache helpers."""
-from unittest.mock import patch
+import sys
+import time
+from types import SimpleNamespace
+from unittest.mock import patch, MagicMock
 from django.test import TestCase, Client
 from apps.core.timing import timed, start_request_timings, clear_request_timings, _get_timings_list
+from apps.core.firebase_auth import verify_firebase_token, clear_token_cache
+from apps.core import firestore_client as db
 
 
 class TimingMiddlewareTests(TestCase):
@@ -26,3 +31,53 @@ class TimingMiddlewareTests(TestCase):
             self.assertEqual(timings[0][2], '/user/repos')
         finally:
             clear_request_timings()
+
+
+class FirebaseAuthCacheTests(TestCase):
+    """Verify Firebase ID token verification is cached by token hash."""
+
+    def setUp(self):
+        clear_token_cache()
+
+    def test_verify_firebase_token_uses_l1_cache(self):
+        fake_auth = MagicMock()
+        fake_auth.verify_id_token.return_value = {'uid': 'u123', 'exp': time.time() + 600}
+        fake_fb_module = SimpleNamespace(auth=fake_auth)
+
+        with patch('apps.core.firebase_auth._get_firebase_app', return_value=object()), \
+             patch('apps.core.firebase_auth.cache_get_json', return_value=None), \
+             patch('apps.core.firebase_auth.cache_set_json', return_value=True), \
+             patch.dict(sys.modules, {'firebase_admin': fake_fb_module}):
+            first = verify_firebase_token('tok-abc')
+            second = verify_firebase_token('tok-abc')
+
+        self.assertEqual(first['uid'], 'u123')
+        self.assertEqual(second['uid'], 'u123')
+        fake_auth.verify_id_token.assert_called_once_with('tok-abc')
+
+
+class GithubTokenCacheTests(TestCase):
+    """Verify GitHub token lookup and Fernet decrypt are cached and invalidated."""
+
+    def setUp(self):
+        db.invalidate_github_token_cache('u-cache-test')
+
+    def test_get_github_token_cached_and_invalidated(self):
+        from cryptography.fernet import Fernet
+        key = Fernet.generate_key().decode()
+        with self.settings(FIELD_ENCRYPTION_KEY=key):
+            encrypted = db.encrypt_github_token('ghp_secret123')
+            with patch('apps.core.firestore_client.cache_get_json', return_value=None), \
+                 patch('apps.core.firestore_client.cache_set_json', return_value=True), \
+                 patch('apps.core.firestore_client.get_user', return_value={'githubTokenEncrypted': encrypted}) as mock_get_user:
+                t1 = db.get_github_token('u-cache-test')
+                t2 = db.get_github_token('u-cache-test')
+
+                self.assertEqual(t1, 'ghp_secret123')
+                self.assertEqual(t2, 'ghp_secret123')
+                mock_get_user.assert_called_once_with('u-cache-test')
+
+                db.invalidate_github_token_cache('u-cache-test')
+                t3 = db.get_github_token('u-cache-test')
+                self.assertEqual(t3, 'ghp_secret123')
+                self.assertEqual(mock_get_user.call_count, 2)

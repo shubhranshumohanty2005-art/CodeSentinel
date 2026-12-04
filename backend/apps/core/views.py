@@ -91,17 +91,13 @@ def create_session(request):
     if not firebase_token:
         return Response({'error': 'firebase_token is required'}, status=400)
 
-    # Verify the Firebase ID token
+    # Verify the Firebase ID token using the shared cached verifier
     try:
-        from apps.core.firebase_auth import _get_firebase_app
-        app = _get_firebase_app()
-
-        if app:
-            from firebase_admin import auth
-            decoded = auth.verify_id_token(firebase_token)
+        from apps.core.firebase_auth import verify_firebase_token
+        decoded = verify_firebase_token(firebase_token)
+        if decoded:
             uid = decoded['uid']
         else:
-            # Dev fallback
             uid = 'dev-user'
     except Exception as e:
         logger.warning(f"Token verification failed in session creation: {e}")

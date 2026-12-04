@@ -3,16 +3,28 @@ Firestore client wrapper — singleton access to Firestore and Realtime Database
 
 Provides helper methods for common operations on the CodeSentinel data model.
 """
+from collections import OrderedDict
 import logging
 import json
+import threading
+import time
 from datetime import datetime
 from django.conf import settings
+from apps.core.redis_client import cache_get_json, cache_set_json, cache_delete
 from apps.core.timing import timed
 
 logger = logging.getLogger(__name__)
 
+_client_lock = threading.Lock()
 _firestore_client = None
 _rtdb_ref = None
+_fernet_lock = threading.Lock()
+_fernet_cache = {'key': None, 'instance': None}
+
+_GH_TOKEN_TTL = 300  # 5 minutes
+_GH_TOKEN_CACHE_MAX = 512
+_gh_token_cache_lock = threading.Lock()
+_gh_token_cache = OrderedDict()  # uid -> (expires_at, plaintext_token)
 
 
 def _get_firestore_client():
@@ -21,15 +33,18 @@ def _get_firestore_client():
     if _firestore_client is not None:
         return _firestore_client
 
-    try:
-        from apps.core.firebase_auth import _get_firebase_app
-        _get_firebase_app()  # Ensure Firebase is initialized
-        from firebase_admin import firestore
-        _firestore_client = firestore.client()
-        return _firestore_client
-    except Exception as e:
-        logger.warning(f"Firestore client not available: {e}")
-        return None
+    with _client_lock:
+        if _firestore_client is not None:
+            return _firestore_client
+        try:
+            from apps.core.firebase_auth import _get_firebase_app
+            _get_firebase_app()  # Ensure Firebase is initialized
+            from firebase_admin import firestore
+            _firestore_client = firestore.client()
+            return _firestore_client
+        except Exception as e:
+            logger.warning(f"Firestore client not available: {e}")
+            return None
 
 
 def _get_rtdb_ref():
@@ -38,15 +53,33 @@ def _get_rtdb_ref():
     if _rtdb_ref is not None:
         return _rtdb_ref
 
-    try:
-        from apps.core.firebase_auth import _get_firebase_app
-        _get_firebase_app()
-        from firebase_admin import db
-        _rtdb_ref = db.reference()
-        return _rtdb_ref
-    except Exception as e:
-        logger.warning(f"RTDB reference not available: {e}")
+    with _client_lock:
+        if _rtdb_ref is not None:
+            return _rtdb_ref
+        try:
+            from apps.core.firebase_auth import _get_firebase_app
+            _get_firebase_app()
+            from firebase_admin import db
+            _rtdb_ref = db.reference()
+            return _rtdb_ref
+        except Exception as e:
+            logger.warning(f"RTDB reference not available: {e}")
+            return None
+
+
+def _get_fernet():
+    """Return a cached Fernet instance for settings.FIELD_ENCRYPTION_KEY."""
+    key = settings.FIELD_ENCRYPTION_KEY
+    if not key:
         return None
+    with _fernet_lock:
+        if _fernet_cache['key'] == key and _fernet_cache['instance'] is not None:
+            return _fernet_cache['instance']
+        from cryptography.fernet import Fernet
+        instance = Fernet(key.encode() if isinstance(key, str) else key)
+        _fernet_cache['key'] = key
+        _fernet_cache['instance'] = instance
+        return instance
 
 
 # ── Firestore Operations ──────────────────────────────────────────
@@ -69,7 +102,22 @@ def create_or_update_user(uid, data):
     data['updatedAt'] = datetime.utcnow().isoformat()
     with timed('firestore_write_user'):
         db.collection('users').document(uid).set(data, merge=True)
+    if 'githubTokenEncrypted' in data:
+        invalidate_github_token_cache(uid)
     return True
+
+
+def get_documents_batch(doc_refs):
+    """Batch-read multiple Firestore document references via db.get_all()."""
+    db = _get_firestore_client()
+    if not db or not doc_refs:
+        return []
+    with timed('firestore_batch_get'):
+        return [
+            {'id': snap.id, **snap.to_dict()}
+            for snap in db.get_all(doc_refs)
+            if snap.exists
+        ]
 
 
 def get_user_repos(uid):
@@ -218,37 +266,71 @@ def get_latest_health_report(repo_id):
     return None
 
 
-def get_github_token(uid):
-    """Get the user's encrypted GitHub token from Firestore and decrypt it."""
-    user = get_user(uid)
-    if not user or 'githubTokenEncrypted' not in user:
-        return None
+def invalidate_github_token_cache(uid):
+    """Evict cached decrypted and encrypted GitHub tokens for a user."""
+    with _gh_token_cache_lock:
+        _gh_token_cache.pop(uid, None)
+    cache_delete(f"gh_enc_tok:{uid}")
 
-    encrypted = user['githubTokenEncrypted']
-    key = settings.FIELD_ENCRYPTION_KEY
-    if not key:
-        # If no encryption key, assume token is stored in plaintext (dev mode)
+
+def _decrypt_token(encrypted):
+    f = _get_fernet()
+    if not f:
         return encrypted
+    with timed('fernet_decrypt'):
+        return f.decrypt(encrypted.encode() if isinstance(encrypted, str) else encrypted).decode()
+
+
+def get_github_token(uid):
+    """
+    Get the user's decrypted GitHub token with L1 (in-process LRU) +
+    L2 (Redis encrypted-payload) caching so Firestore + Fernet decrypt
+    do not run on every request.
+    """
+    now = time.time()
+    with _gh_token_cache_lock:
+        entry = _gh_token_cache.get(uid)
+        if entry is not None:
+            exp_at, token = entry
+            if exp_at > now:
+                _gh_token_cache.move_to_end(uid)
+                return token
+            _gh_token_cache.pop(uid, None)
+
+    encrypted = None
+    redis_cached = cache_get_json(f"gh_enc_tok:{uid}")
+    if isinstance(redis_cached, dict) and redis_cached.get('enc'):
+        encrypted = redis_cached['enc']
+    else:
+        user = get_user(uid)
+        if not user or not user.get('githubTokenEncrypted'):
+            return None
+        encrypted = user['githubTokenEncrypted']
+        cache_set_json(f"gh_enc_tok:{uid}", {'enc': encrypted}, _GH_TOKEN_TTL)
 
     try:
-        from cryptography.fernet import Fernet
-        with timed('fernet_decrypt'):
-            f = Fernet(key.encode() if isinstance(key, str) else key)
-            return f.decrypt(encrypted.encode() if isinstance(encrypted, str) else encrypted).decode()
+        token = _decrypt_token(encrypted)
     except Exception as e:
         logger.error(f"Failed to decrypt GitHub token: {e}")
         return None
 
+    if token:
+        with _gh_token_cache_lock:
+            _gh_token_cache[uid] = (now + _GH_TOKEN_TTL, token)
+            _gh_token_cache.move_to_end(uid)
+            while len(_gh_token_cache) > _GH_TOKEN_CACHE_MAX:
+                _gh_token_cache.popitem(last=False)
+
+    return token
+
 
 def encrypt_github_token(token):
     """Encrypt a GitHub token for storage."""
-    key = settings.FIELD_ENCRYPTION_KEY
-    if not key:
+    f = _get_fernet()
+    if not f:
         return token  # Store in plaintext in dev mode
 
     try:
-        from cryptography.fernet import Fernet
-        f = Fernet(key.encode() if isinstance(key, str) else key)
         return f.encrypt(token.encode()).decode()
     except Exception as e:
         logger.error(f"Failed to encrypt GitHub token: {e}")
