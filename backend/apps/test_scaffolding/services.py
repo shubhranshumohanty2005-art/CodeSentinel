@@ -107,9 +107,15 @@ def _detect_test_framework_fast(token, owner, repo, language, tree_paths):
     return detector.get('default', 'unknown')
 
 
-def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, job_id=None, progress_cb=None, uid='anonymous'):
+def generate_tests(
+    token, owner, repo, file_path, repo_id,
+    function_name=None, job_id=None, progress_cb=None, uid='anonymous',
+):
     """Generate unit tests for a file or function with per-user Redis caching by file SHA."""
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching source file & repo structure...', uid=uid)
+    _report_progress(
+        repo_id, job_id, progress_cb, 'fetching_diff', 10,
+        'Fetching source file & repo structure...', uid=uid,
+    )
 
     language = _detect_language(file_path)
     if language == 'unknown':
@@ -140,7 +146,10 @@ def generate_tests(token, owner, repo, file_path, repo_id, function_name=None, j
     _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 35, 'Detecting test framework...', uid=uid)
     test_framework = _detect_test_framework_fast(token, owner, repo, language, tree_paths)
 
-    _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 55, f'Generating {test_framework} tests with AI...', uid=uid)
+    _report_progress(
+        repo_id, job_id, progress_cb, 'calling_ai', 55,
+        f'Generating {test_framework} tests with AI...', uid=uid,
+    )
 
     system, user_prompt = test_scaffolding_prompt(
         file_content, file_path, language, test_framework, function_name

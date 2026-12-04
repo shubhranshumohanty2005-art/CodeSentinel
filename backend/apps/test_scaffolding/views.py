@@ -56,7 +56,9 @@ def generate_tests_view(request):
 
     if wants_stream(request):
         def _worker(emit):
-            emit('progress', {'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting test generation...'})
+            emit('progress', {
+                'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting test generation...',
+            })
             try:
                 result = services.generate_tests(
                     token, owner, repo_name, file_path, repo_id, function_name, None,
@@ -109,7 +111,11 @@ def commit_test_view(request):
     token = db.get_github_token(uid)
     if not token:
         return Response(
-            {'error': 'GitHub token not found. Please reconnect GitHub.', 'code': 'GITHUB_TOKEN_MISSING', 'reconnect': True},
+            {
+                'error': 'GitHub token not found. Please reconnect GitHub.',
+                'code': 'GITHUB_TOKEN_MISSING',
+                'reconnect': True,
+            },
             status=401,
         )
 

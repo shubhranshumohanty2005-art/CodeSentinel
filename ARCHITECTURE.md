@@ -205,7 +205,7 @@ via the `aiProvider` field.
   - Stored in Redis (`repos_swr:{uid}`) with a 5-minute fresh window and 30-minute stale-while-revalidate window, using `If-None-Match` / `ETag` conditional requests (304s refresh TTL without consuming rate limit) and a distributed Redis lock (`repos_lock:{uid}`) to prevent stampedes.
   - **Redis Fail-Open Cooldown**: On Upstash quota exhaustion (`ERR max requests limit exceeded`) or transient network/Redis failure, `redis_client.py` triggers a `15s` fail-open cooldown returning cache misses cleanly instead of HTTP `500`, and pipelines batch operations (`cache_mget_json`, `cache_delete_many`).
   - Warmed asynchronously right after login (`POST /api/auth/session/`) and prefetched on the frontend right after Firebase auth resolves.
-  - Frontend uses one shared query store (`useQueryCache` + `useRepos`) with request deduplication and `localStorage` persistence (5m `staleTime`, 30m `gcTime`) across Dashboard, PR Review, Docs, Bug Triage, Test Generator, and Connect Repo.
+  - Frontend uses one shared TanStack React Query store (`queryClient.js` + `useRepos`) with request deduplication and `localStorage` persistence (5m `staleTime`, 30m `gcTime`) across Dashboard, PR Review, Docs, Bug Triage, Test Generator, and Connect Repo.
 - **Auth, Firestore L1 & Token Caching**:
   - Firebase ID tokens are verified once per request via `verify_firebase_token()` and cached by SHA-256 token hash in L1 process LRU + L2 Redis (`fb_tok:{hash}`, 60s TTL capped at token `exp`).
   - `get_user` (`60s` L1 LRU) and `get_user_repos` (`120s` L1 LRU) cache Firestore reads in memory and evict immediately on writes; `delete_user_data` uses `400`-operation `db.batch()` deletes across Firestore subcollections plus RTDB/Redis cleanup.

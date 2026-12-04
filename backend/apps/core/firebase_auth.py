@@ -82,7 +82,10 @@ def _get_firebase_app():
                             "(set FIREBASE_ADMIN_SDK_JSON instead); falling back to ADC/projectId"
                         )
                     else:
-                        logger.warning(f"FIREBASE_ADMIN_SDK_JSON_PATH not found at {json_path}; falling back to ADC/projectId")
+                        logger.warning(
+                            f"FIREBASE_ADMIN_SDK_JSON_PATH not found at {json_path}; "
+                            "falling back to ADC/projectId"
+                        )
                 if not settings.FIREBASE_PROJECT_ID:
                     cred = credentials.ApplicationDefault()
                     cred_source = 'application_default'
@@ -202,7 +205,10 @@ def verify_firebase_token(token, check_revoked=False):
                 decoded = auth.verify_id_token(token, **kwargs)
             except TypeError:
                 # Fallback for simple unit-test mocks that do not accept clock_skew_seconds
-                decoded = auth.verify_id_token(token, check_revoked=True) if check_revoked else auth.verify_id_token(token)
+                if check_revoked:
+                    decoded = auth.verify_id_token(token, check_revoked=True)
+                else:
+                    decoded = auth.verify_id_token(token)
     except Exception:
         _evict_cached_claims(tok_hash)
         raise

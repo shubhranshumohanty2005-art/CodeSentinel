@@ -127,7 +127,10 @@ def _fetch_remaining_pages_and_merge(uid, token, initial_repos, etag, connected_
         invalidate_user_repos_cache(uid)
         logger.warning(f"Background pagination stopped: expired GitHub token cleared for uid={uid}")
     except gh.GitHubRateLimitError as e:
-        logger.warning(f"Background pagination stopped cleanly on GitHub rate limit for uid={uid}: retry_after={e.retry_after}s")
+        logger.warning(
+            f"Background pagination stopped cleanly on GitHub rate limit for uid={uid}: "
+            f"retry_after={e.retry_after}s"
+        )
     except Exception as e:
         logger.warning(f"Background repo pagination failed for uid={uid}: {e}")
 

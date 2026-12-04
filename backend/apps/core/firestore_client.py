@@ -5,7 +5,6 @@ Provides helper methods for common operations on the CodeSentinel data model.
 """
 from collections import OrderedDict
 import logging
-import json
 import threading
 import time
 from datetime import datetime
@@ -267,7 +266,13 @@ def get_consent_records(uid):
     db = _get_firestore_client()
     if not db:
         return []
-    docs = db.collection('users').document(uid).collection('consent_records').order_by('timestamp', direction='DESCENDING').stream()
+    docs = (
+        db.collection('users')
+        .document(uid)
+        .collection('consent_records')
+        .order_by('timestamp', direction='DESCENDING')
+        .stream()
+    )
     return [{'id': doc.id, **doc.to_dict()} for doc in docs]
 
 

@@ -18,14 +18,14 @@
 ## Tech Stack
 
 - **Frontend**: React 18 + Vite 5 + TailwindCSS + Three.js + Framer Motion
-- **Backend**: Django 4.2 + Django REST Framework + Gunicorn
+- **Backend**: Django 5.2 + Django REST Framework + Gunicorn
 - **Database**: Firebase (Firestore + Realtime Database + Auth)
 - **AI Chain**: NVIDIA NIM → Google Gemini → Groq (automatic fallback)
-- **Cache**: Redis 7
+- **Cache**: Redis 7 (local Docker) / Upstash Redis Free Mumbai (`ap-south-1`, `rediss://` TLS)
 - **Container**: Docker + Docker Compose
 
 - **Hosting & Free-Tier Deployment**:
-  - Frontend on **Vercel Hobby**; Backend API on **Render Free** (`512 MB` RAM, `0.1 CPU`, sleeps after `15 min` idle; worst-case wake-up latency after sleep is ~`30–60s`); Redis cache on **Upstash Free**; Auth/Firestore/RTDB on **Firebase Spark**.
+  - Frontend on **Vercel Hobby** (`https://code-sentinel-seven.vercel.app`); Backend API on **Render Free Singapore** (`CodeSentinel-1` / `https://codesentinel-1-w52d.onrender.com`, `512 MB` RAM, `0.1 CPU`, sleeps after `15 min` idle; worst-case wake-up latency after sleep is ~`30–60s`); Redis cache on **Upstash Free Mumbai** (`ap-south-1`); Auth/Firestore/RTDB on **Firebase Spark**.
   - On Landing and Login, the frontend issues a non-blocking health prefetch so Render begins waking before sign-in completes, and surfaces a wake-up notice during cold-start retries.
 
 ## Quick Start
@@ -74,7 +74,8 @@
 | Variable | Description | Where to get |
 |----------|-------------|-------------|
 | `FIREBASE_PROJECT_ID` | Firebase project ID | Firebase Console |
-| `FIREBASE_ADMIN_SDK_JSON_PATH` | Path to service account JSON | Firebase Console → Service Accounts |
+| `FIREBASE_ADMIN_SDK_JSON_PATH` | Path to service account JSON (local Docker) | Firebase Console → Service Accounts |
+| `FIREBASE_ADMIN_SDK_JSON` | Inline service account JSON (Render/cloud) | Firebase Console → Service Accounts |
 | `FIREBASE_RTDB_URL` | Realtime Database URL | Firebase Console → Realtime Database |
 | `GITHUB_CLIENT_ID` | GitHub OAuth App client ID | GitHub Developer Settings |
 | `GITHUB_CLIENT_SECRET` | GitHub OAuth App secret | GitHub Developer Settings |
@@ -83,6 +84,28 @@
 | `GROQ_API_KEY` | Groq API key | console.groq.com |
 | `DJANGO_SECRET_KEY` | Django secret key | Generate a random string |
 | `FIELD_ENCRYPTION_KEY` | Fernet key for token encryption | `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` |
+| `REDIS_URL` | Redis URL (`redis://redis:6379/0` local; `rediss://...` Upstash prod) | Local Docker / Upstash Console |
+| `CORS_ALLOWED_ORIGINS` | Allowed frontend origins for CORS | Your Vercel URL + `http://localhost:5173` |
+| `VITE_API_BASE_URL` | Backend API base URL for Vite frontend | Render service URL + `/api` |
+| `VITE_FIREBASE_*` & `VITE_GITHUB_CLIENT_ID` | Public frontend Firebase & GitHub client config | Firebase Console / GitHub OAuth App |
+
+## Deployment (Render Singapore + Vercel Hobby)
+
+1. **Upstash Redis (`ap-south-1` Mumbai, Free):**
+   - Create a TLS-enabled Redis database in Upstash and copy its `rediss://` URL for `REDIS_URL`.
+
+2. **Backend on Render Free (`singapore`, via [render.yaml](render.yaml)):**
+   - Create a Web Service from this repo using `render.yaml` (`name: CodeSentinel-1`, `runtime: docker`, `region: singapore`, `plan: free`, `dockerfilePath: ./backend/Dockerfile`, `healthCheckPath: /api/health`, `GUNICORN_WORKERS=1`, `GUNICORN_THREADS=12`).
+   - Set the secret env vars (`FIREBASE_PROJECT_ID`, `FIREBASE_ADMIN_SDK_JSON`, `FIREBASE_RTDB_URL`, `FIELD_ENCRYPTION_KEY`, `REDIS_URL`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `NVIDIA_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`) and verify `CORS_ALLOWED_ORIGINS` includes your Vercel domain.
+   - Verify `/api/health` and `/api/health?deep=true` return HTTP `200` (`redis: ok`, `firebase: ok`).
+
+3. **Frontend on Vercel Hobby (`frontend/`):**
+   - Import the repo in Vercel with **Root Directory** set to `frontend`, framework preset **Vite** (`npm run build`, output `dist`). SPA rewrites and immutable asset cache headers are configured in [frontend/vercel.json](frontend/vercel.json).
+   - Set `VITE_API_BASE_URL` to `https://<your-render-service>.onrender.com/api` (defaults to `https://codesentinel-1-w52d.onrender.com/api` in [frontend/.env.production](frontend/.env.production)), plus `VITE_FIREBASE_*` and `VITE_GITHUB_CLIENT_ID`.
+   - Add the Vercel domain to Firebase Auth **Authorized domains** and the GitHub OAuth App callback URL (`https://<firebase-auth-domain>/__/auth/handler`).
+
+4. **Keep-Alive (Optional for Render Free):**
+   - Configure a 5-minute `GET /api/health` monitor on UptimeRobot or cron-job.org (see [scripts/keepalive-external.md](scripts/keepalive-external.md)); [.github/workflows/keep-alive.yml](.github/workflows/keep-alive.yml) provides a secondary smoke check.
 
 ## Demo Each Feature (< 2 minutes)
 
@@ -127,7 +150,7 @@ codesentinel/
 ├── AGENTS_AND_SKILLS.md        # Custom agent & skill docs
 ├── DECISIONS.md                # Design decisions log
 ├── frontend/                   # React + Vite + Three.js
-│   ├── src/pages/              # All 9 pages
+│   ├── src/pages/              # Route pages (Dashboard, PRReview, Docs, Triage, Tests, Legal, Status)
 │   ├── src/components/         # Layout + landing + shared
 │   ├── src/hooks/              # Auth, repos, job status, presence
 │   └── src/api/client.js       # Axios API client

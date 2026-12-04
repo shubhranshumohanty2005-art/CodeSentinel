@@ -4,7 +4,6 @@ and diff filtering.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
-import uuid
 from datetime import datetime
 from apps.ai.ai_client import generate
 from apps.ai.diff_utils import filter_and_cap_diff
@@ -93,20 +92,26 @@ def run(repo_full, uid, job_id=None, progress_cb=None):
     pr_targets = prs[:MAX_PRS_TO_REVIEW]
     pr_summaries = []
     if pr_targets:
-        _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 25, f'Reviewing {len(pr_targets)} open PRs...', uid=uid)
+        _report_progress(
+            repo_id, job_id, progress_cb, 'calling_ai', 25,
+            f'Reviewing {len(pr_targets)} open PRs...', uid=uid,
+        )
         with ThreadPoolExecutor(max_workers=min(4, len(pr_targets))) as executor:
             futures = [executor.submit(_review_single_pr, token, owner, repo_name, pr) for pr in pr_targets]
             for idx, future in enumerate(as_completed(futures), start=1):
                 pr_summaries.append(future.result())
                 pct = 25 + int((idx / len(pr_targets)) * 35)
-                _report_progress(repo_id, job_id, progress_cb, 'calling_ai', pct, f'Reviewed {idx}/{len(pr_targets)} PRs...', uid=uid)
+                _report_progress(
+                    repo_id, job_id, progress_cb, 'calling_ai', pct,
+                    f'Reviewed {idx}/{len(pr_targets)} PRs...', uid=uid,
+                )
 
     issue_summaries = [
         {
             'number': issue['number'],
             'title': issue.get('title', ''),
             'url': issue.get('html_url', ''),
-            'labels': [l.get('name', '') for l in issue.get('labels', [])],
+            'labels': [lbl.get('name', '') for lbl in issue.get('labels', [])],
             'state': issue.get('state', 'open'),
             'created_at': issue.get('created_at', ''),
         }

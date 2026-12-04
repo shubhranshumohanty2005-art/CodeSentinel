@@ -1,7 +1,7 @@
 """
 Tests for the AI client fallback chain and GitHub service functions.
 """
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 from django.test import TestCase, override_settings
 
 
@@ -135,6 +135,7 @@ class GithubDiffSummarizerSkillTests(TestCase):
         result = summarize_diff("diff content", context="PR #42: Fix bug")
 
         # Verify context was included in the prompt
+        self.assertEqual(result['provider'], 'gemini')
         call_args = mock_generate.call_args
         self.assertIn("PR #42", call_args[0][0])
 
@@ -205,7 +206,8 @@ class DiffUtilsAndCircuitBreakerTests(TestCase):
     def test_pr_review_cached_by_head_sha(self):
         from apps.pr_review import services
         cached_report = {'summary': 'cached', 'riskScore': 0, 'comments': []}
-        with patch('apps.pr_review.services.gh.get_pull_request', return_value={'head': {'sha': 'sha123'}, 'title': 't'}), \
+        pr_payload = {'head': {'sha': 'sha123'}, 'title': 't'}
+        with patch('apps.pr_review.services.gh.get_pull_request', return_value=pr_payload), \
              patch('apps.pr_review.services.gh.get_pr_diff', return_value='diff'), \
              patch('apps.pr_review.services.cache_get_json', return_value=cached_report) as mock_get, \
              patch('apps.pr_review.services.summarize_diff') as mock_sum:

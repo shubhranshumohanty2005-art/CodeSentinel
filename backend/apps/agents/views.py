@@ -44,7 +44,9 @@ def run_health_agent_view(request):
 
     if wants_stream(request):
         def _worker(emit):
-            emit('progress', {'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting health agent...'})
+            emit('progress', {
+                'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting health agent...',
+            })
             try:
                 report = repo_health_agent.run(
                     clean_full, uid, None,

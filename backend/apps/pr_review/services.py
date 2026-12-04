@@ -181,7 +181,9 @@ def post_review_to_github(token, owner, repo, pr_number, report):
 
     for comment in report['comments']:
         icon = {'critical': '🔴', 'warning': '🟡', 'info': '🔵'}.get(comment.get('severity', 'info'), '⚪')
-        body += f"- {icon} **{comment.get('file', 'unknown')}** (line {comment.get('line', '?')}): {comment.get('comment', '')}\n"
+        file_name = comment.get('file', 'unknown')
+        line_num = comment.get('line', '?')
+        body += f"- {icon} **{file_name}** (line {line_num}): {comment.get('comment', '')}\n"
 
     try:
         gh.post_pr_review(token, owner, repo, pr_number, body, event="COMMENT")
