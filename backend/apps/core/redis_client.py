@@ -1,13 +1,15 @@
 """
 Shared Redis connection pool singleton and lightweight cache/lock helpers.
 
-Gracefully degrades (returns None / False) if Redis is unreachable or the
-`redis` package is not installed, so the application never crashes on cache loss.
+Gracefully degrades (fail-open cache miss with a short cooldown) when Redis is
+unreachable or Upstash hits its free-tier command limit, so the app never
+returns HTTP 500 or stalls on cache loss.
 """
 import json
 import logging
 import os
 import threading
+import time
 import uuid
 from django.conf import settings
 from apps.core.timing import timed
@@ -17,17 +19,33 @@ logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _redis_pool = None
 _redis_client = None
+_redis_down_until = 0.0
+_FAIL_OPEN_COOLDOWN_SEC = int(os.getenv('REDIS_FAIL_OPEN_COOLDOWN', '15'))
+
+
+def _trip_fail_open(exc):
+    """Enter a short fail-open cooldown on Redis connection/quota errors."""
+    global _redis_pool, _redis_client, _redis_down_until
+    with _lock:
+        _redis_client = None
+        _redis_pool = None
+        _redis_down_until = time.time() + _FAIL_OPEN_COOLDOWN_SEC
+    logger.warning(f"Redis fail-open triggered for {_FAIL_OPEN_COOLDOWN_SEC}s: {exc}")
 
 
 def get_redis():
     """Return a module-level Redis client backed by a shared ConnectionPool."""
-    global _redis_pool, _redis_client
+    global _redis_pool, _redis_client, _redis_down_until
     if _redis_client is not None:
         return _redis_client
+    if time.time() < _redis_down_until:
+        return None
 
     with _lock:
         if _redis_client is not None:
             return _redis_client
+        if time.time() < _redis_down_until:
+            return None
         try:
             import redis
             pool_kwargs = {
@@ -53,20 +71,22 @@ def get_redis():
             _redis_client = client
             return _redis_client
         except Exception as e:
+            _redis_down_until = time.time() + _FAIL_OPEN_COOLDOWN_SEC
             logger.warning(f"Redis unavailable (falling back to no-cache): {e}")
             return None
 
 
 def reset_redis_client():
-    """Reset cached Redis singletons (useful in tests or reconnects)."""
-    global _redis_pool, _redis_client
+    """Reset cached Redis singletons and fail-open cooldown (used in tests or reconnects)."""
+    global _redis_pool, _redis_client, _redis_down_until
     with _lock:
         _redis_client = None
         _redis_pool = None
+        _redis_down_until = 0.0
 
 
 def cache_get_json(key):
-    """Fetch and JSON-decode a value from Redis, returning None on miss/error."""
+    """Fetch and JSON-decode a value from Redis, returning None on miss/error/quota."""
     client = get_redis()
     if not client:
         return None
@@ -75,8 +95,28 @@ def cache_get_json(key):
             raw = client.get(key)
         return json.loads(raw) if raw is not None else None
     except Exception as e:
-        logger.debug(f"Redis GET failed for {key}: {e}")
+        _trip_fail_open(e)
         return None
+
+
+def cache_mget_json(keys):
+    """Batch-fetch and JSON-decode multiple keys in a single Redis round-trip."""
+    if not keys:
+        return {}
+    client = get_redis()
+    if not client:
+        return {}
+    try:
+        with timed('redis_mget'):
+            raw_values = client.mget(keys)
+        return {
+            k: json.loads(v)
+            for k, v in zip(keys, raw_values)
+            if v is not None
+        }
+    except Exception as e:
+        _trip_fail_open(e)
+        return {}
 
 
 def cache_set_json(key, value, ttl_seconds):
@@ -90,7 +130,7 @@ def cache_set_json(key, value, ttl_seconds):
             client.setex(key, int(ttl_seconds), payload)
         return True
     except Exception as e:
-        logger.debug(f"Redis SETEX failed for {key}: {e}")
+        _trip_fail_open(e)
         return False
 
 
@@ -102,12 +142,31 @@ def cache_delete(key):
     try:
         client.delete(key)
         return True
-    except Exception:
+    except Exception as e:
+        _trip_fail_open(e)
+        return False
+
+
+def cache_delete_many(keys):
+    """Delete multiple keys via one Redis pipeline round-trip."""
+    if not keys:
+        return False
+    client = get_redis()
+    if not client:
+        return False
+    try:
+        pipe = client.pipeline()
+        for k in keys:
+            pipe.delete(k)
+        pipe.execute()
+        return True
+    except Exception as e:
+        _trip_fail_open(e)
         return False
 
 
 def acquire_lock(lock_key, ttl_seconds=30):
-    """Acquire a short-lived distributed lock in Redis; returns token or None."""
+    """Acquire a short-lived distributed lock in Redis; returns token or fail-open fallback."""
     client = get_redis()
     if not client:
         return 'local-fallback'
@@ -115,7 +174,8 @@ def acquire_lock(lock_key, ttl_seconds=30):
     try:
         acquired = client.set(lock_key, token, nx=True, ex=int(ttl_seconds))
         return token if acquired else None
-    except Exception:
+    except Exception as e:
+        _trip_fail_open(e)
         return 'local-fallback'
 
 
@@ -130,5 +190,5 @@ def release_lock(lock_key, token):
         current = client.get(lock_key)
         if current == token:
             client.delete(lock_key)
-    except Exception:
-        pass
+    except Exception as e:
+        _trip_fail_open(e)

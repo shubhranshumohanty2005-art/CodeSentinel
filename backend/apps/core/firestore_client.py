@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from django.conf import settings
 from apps.core.redis_client import cache_get_json, cache_set_json, cache_delete
-from apps.core.timing import timed
+from apps.core.timing import timed, record_fs_io
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +25,13 @@ _GH_TOKEN_TTL = 300  # 5 minutes
 _GH_TOKEN_CACHE_MAX = 512
 _gh_token_cache_lock = threading.Lock()
 _gh_token_cache = OrderedDict()  # uid -> (expires_at, plaintext_token)
+
+_USER_DOC_TTL = 60
+_USER_REPOS_TTL = 120
+_user_doc_cache_lock = threading.Lock()
+_user_doc_cache = OrderedDict()  # uid -> (expires_at, user_dict)
+_user_repos_cache_lock = threading.Lock()
+_user_repos_cache = OrderedDict()  # uid -> (expires_at, repos_list)
 
 
 def _get_firestore_client():
@@ -89,13 +96,32 @@ def _get_fernet():
 # ── Firestore Operations ──────────────────────────────────────────
 
 def get_user(uid):
-    """Get a user document from Firestore."""
+    """Get a user document from Firestore with L1 TTL caching."""
+    now = time.time()
+    with _user_doc_cache_lock:
+        entry = _user_doc_cache.get(uid)
+        if entry is not None:
+            exp_at, cached_doc = entry
+            if exp_at > now:
+                _user_doc_cache.move_to_end(uid)
+                return dict(cached_doc)
+            _user_doc_cache.pop(uid, None)
+
     db = _get_firestore_client()
     if not db:
         return None
     with timed('firestore_get_user'):
         doc = db.collection('users').document(uid).get()
-    return doc.to_dict() if doc.exists else None
+    record_fs_io(reads=1)
+    if not doc.exists:
+        return None
+    data = doc.to_dict()
+    with _user_doc_cache_lock:
+        _user_doc_cache[uid] = (now + _USER_DOC_TTL, dict(data))
+        _user_doc_cache.move_to_end(uid)
+        while len(_user_doc_cache) > _GH_TOKEN_CACHE_MAX:
+            _user_doc_cache.popitem(last=False)
+    return data
 
 
 def create_or_update_user(uid, data):
@@ -106,6 +132,9 @@ def create_or_update_user(uid, data):
     data['updatedAt'] = datetime.utcnow().isoformat()
     with timed('firestore_write_user'):
         db.collection('users').document(uid).set(data, merge=True)
+    record_fs_io(writes=1)
+    with _user_doc_cache_lock:
+        _user_doc_cache.pop(uid, None)
     if 'githubTokenEncrypted' in data:
         invalidate_github_token_cache(uid)
     return True
@@ -117,21 +146,40 @@ def get_documents_batch(doc_refs):
     if not db or not doc_refs:
         return []
     with timed('firestore_batch_get'):
-        return [
+        snaps = [
             {'id': snap.id, **snap.to_dict()}
             for snap in db.get_all(doc_refs)
             if snap.exists
         ]
+    record_fs_io(reads=len(doc_refs))
+    return snaps
 
 
 def get_user_repos(uid):
-    """Get all connected repos for a user."""
+    """Get all connected repos for a user with L1 TTL caching."""
+    now = time.time()
+    with _user_repos_cache_lock:
+        entry = _user_repos_cache.get(uid)
+        if entry is not None:
+            exp_at, cached_repos = entry
+            if exp_at > now:
+                _user_repos_cache.move_to_end(uid)
+                return list(cached_repos)
+            _user_repos_cache.pop(uid, None)
+
     db = _get_firestore_client()
     if not db:
         return []
     with timed('firestore_get_repos'):
         docs = db.collection('users').document(uid).collection('repos').stream()
-        return [{'id': doc.id, **doc.to_dict()} for doc in docs]
+        repos = [{'id': doc.id, **doc.to_dict()} for doc in docs]
+    record_fs_io(reads=max(1, len(repos)))
+    with _user_repos_cache_lock:
+        _user_repos_cache[uid] = (now + _USER_REPOS_TTL, list(repos))
+        _user_repos_cache.move_to_end(uid)
+        while len(_user_repos_cache) > _GH_TOKEN_CACHE_MAX:
+            _user_repos_cache.popitem(last=False)
+    return repos
 
 
 def connect_repo(uid, repo_id, repo_data):
@@ -141,6 +189,9 @@ def connect_repo(uid, repo_id, repo_data):
         return False
     repo_data['connectedAt'] = datetime.utcnow().isoformat()
     db.collection('users').document(uid).collection('repos').document(repo_id).set(repo_data)
+    record_fs_io(writes=1)
+    with _user_repos_cache_lock:
+        _user_repos_cache.pop(uid, None)
     return True
 
 
@@ -150,29 +201,50 @@ def disconnect_repo(uid, repo_id):
     if not db:
         return False
     db.collection('users').document(uid).collection('repos').document(repo_id).delete()
+    record_fs_io(writes=1)
+    with _user_repos_cache_lock:
+        _user_repos_cache.pop(uid, None)
     return True
 
 
 def delete_user_data(uid):
-    """Delete a user's profile and all subcollections from Firestore."""
+    """Delete a user's profile and all subcollections from Firestore using batched writes."""
+    with _user_doc_cache_lock:
+        _user_doc_cache.pop(uid, None)
+    with _user_repos_cache_lock:
+        _user_repos_cache.pop(uid, None)
+
     db = _get_firestore_client()
     if not db:
         return False
-    
-    # Recursively delete subcollections
+
+    batch = db.batch()
+    ops_in_batch = 0
+
+    def _queue_delete(ref):
+        nonlocal batch, ops_in_batch
+        batch.delete(ref)
+        ops_in_batch += 1
+        record_fs_io(writes=1)
+        if ops_in_batch >= 400:
+            batch.commit()
+            batch = db.batch()
+            ops_in_batch = 0
+
     def delete_collection(coll_ref):
         for doc in coll_ref.stream():
-            # Recursively delete subcollections of this doc
+            record_fs_io(reads=1)
             for sub_coll in doc.reference.collections():
                 delete_collection(sub_coll)
-            doc.reference.delete()
+            _queue_delete(doc.reference)
 
     user_ref = db.collection('users').document(uid)
     for sub_coll in user_ref.collections():
         delete_collection(sub_coll)
-    
-    # Delete the user document itself
-    user_ref.delete()
+
+    _queue_delete(user_ref)
+    if ops_in_batch > 0:
+        batch.commit()
 
     # Clear ephemeral RTDB nodes for this user (job_status/{uid} and presence/*/{uid})
     clear_user_rtdb_data(uid)
@@ -213,6 +285,7 @@ def save_pr_review(repo_id, pr_number, data, uid=None):
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('pr_reviews').document(str(pr_number)).set(data)
+    record_fs_io(writes=1)
     return True
 
 
@@ -222,6 +295,7 @@ def get_pr_review(repo_id, pr_number, uid=None):
     if not db:
         return None
     doc = _repo_doc_ref(db, repo_id, uid=uid).collection('pr_reviews').document(str(pr_number)).get()
+    record_fs_io(reads=1)
     return doc.to_dict() if doc.exists else None
 
 
@@ -232,6 +306,7 @@ def save_docs(repo_id, doc_id, data, uid=None):
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('docs').document(doc_id).set(data)
+    record_fs_io(writes=1)
     return True
 
 
@@ -242,6 +317,7 @@ def save_triage(repo_id, issue_number, data, uid=None):
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('triage').document(str(issue_number)).set(data)
+    record_fs_io(writes=1)
     return True
 
 
@@ -252,6 +328,7 @@ def save_test(repo_id, test_id, data, uid=None):
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('tests').document(test_id).set(data)
+    record_fs_io(writes=1)
     return True
 
 
@@ -262,6 +339,7 @@ def save_health_report(repo_id, report_id, data, uid=None):
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('health_reports').document(report_id).set(data)
+    record_fs_io(writes=1)
     return True
 
 
@@ -289,9 +367,11 @@ def clear_github_token(uid):
 
 
 def invalidate_github_token_cache(uid):
-    """Evict cached decrypted and encrypted GitHub tokens for a user."""
+    """Evict cached decrypted/encrypted GitHub tokens and user doc for a user."""
     with _gh_token_cache_lock:
         _gh_token_cache.pop(uid, None)
+    with _user_doc_cache_lock:
+        _user_doc_cache.pop(uid, None)
     cache_delete(f"gh_enc_tok:{uid}")
 
 

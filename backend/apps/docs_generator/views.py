@@ -61,7 +61,6 @@ def generate_docs_view(request):
         )
 
     job_id = f"docs_{mode}_{uuid.uuid4().hex[:8]}"
-    db.update_job_status(repo_id, job_id, 'queued', 0, f'Starting {mode} generation...', uid=uid)
 
     if wants_stream(request):
         def _worker(emit):
@@ -70,21 +69,22 @@ def generate_docs_view(request):
             try:
                 if mode == 'changelog':
                     result = services.generate_changelog(
-                        token, owner, repo_name, base_ref, head_ref, repo_id, job_id, progress_cb=cb, uid=uid
+                        token, owner, repo_name, base_ref, head_ref, repo_id, None, progress_cb=cb, uid=uid
                     )
                 else:
                     result = services.generate_readme(
-                        token, owner, repo_name, repo_id, job_id, progress_cb=cb, uid=uid
+                        token, owner, repo_name, repo_id, None, progress_cb=cb, uid=uid
                     )
                 metrics.increment('analyses')
                 emit('result', {'result': result, 'job_id': job_id})
             except Exception as exc:
                 payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
                 logger.error(f"Docs generation failed (status={status_code}): {exc}")
-                db.update_job_status(repo_id, job_id, 'error', 0, payload['error'], uid=uid)
                 emit('error', {**payload, 'status_code': status_code, 'job_id': job_id})
 
         return sse_job_response(_worker)
+
+    db.update_job_status(repo_id, job_id, 'queued', 0, f'Starting {mode} generation...', uid=uid)
 
     try:
         if mode == 'changelog':

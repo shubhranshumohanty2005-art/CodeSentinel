@@ -52,14 +52,13 @@ def analyze_issue_view(request):
         )
 
     job_id = f"triage_{issue_number}_{uuid.uuid4().hex[:8]}"
-    db.update_job_status(repo_id, job_id, 'queued', 0, 'Starting triage...', uid=uid)
 
     if wants_stream(request):
         def _worker(emit):
             emit('progress', {'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting triage...'})
             try:
                 report = services.analyze_issue(
-                    token, owner, repo_name, issue_number, repo_id, job_id,
+                    token, owner, repo_name, issue_number, repo_id, None,
                     progress_cb=lambda pct, st, msg: emit('progress', {
                         'job_id': job_id, 'status': st, 'percent': pct, 'message': msg,
                     }),
@@ -70,10 +69,11 @@ def analyze_issue_view(request):
             except Exception as exc:
                 payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
                 logger.error(f"Triage failed (status={status_code}): {exc}")
-                db.update_job_status(repo_id, job_id, 'error', 0, payload['error'], uid=uid)
                 emit('error', {**payload, 'status_code': status_code, 'job_id': job_id})
 
         return sse_job_response(_worker)
+
+    db.update_job_status(repo_id, job_id, 'queued', 0, 'Starting triage...', uid=uid)
 
     try:
         report = services.analyze_issue(

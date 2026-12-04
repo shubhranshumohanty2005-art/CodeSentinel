@@ -63,9 +63,6 @@ def run(repo_full, uid, job_id=None, progress_cb=None):
     owner, repo_name = parts
     repo_id = repo_full.replace('/', '_')
 
-    if not job_id:
-        job_id = f"health_{uuid.uuid4().hex[:8]}"
-
     token = db.get_github_token(uid)
     if not token:
         raise ValueError("GitHub token not found for user")
@@ -166,7 +163,8 @@ Provide:
     db.save_health_report(repo_id, report_id, report, uid=uid)
 
     _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Health report complete!', uid=uid)
-    db.clear_job_status(repo_id, job_id, uid=uid)
+    if job_id:
+        db.clear_job_status(repo_id, job_id, uid=uid)
 
     return {**report, 'id': report_id}
 

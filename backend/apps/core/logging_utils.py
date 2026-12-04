@@ -32,7 +32,7 @@ class JsonLogFormatter(logging.Formatter):
             'logger': record.name,
             'message': scrub_text(record.getMessage()),
         }
-        for attr in ('request_id', 'uid_hash', 'method', 'path', 'status', 'latency_ms', 'breakdown'):
+        for attr in ('request_id', 'uid_hash', 'method', 'path', 'status', 'latency_ms', 'fs_reads', 'fs_writes', 'breakdown'):
             val = getattr(record, attr, None)
             if val is not None:
                 payload[attr] = val

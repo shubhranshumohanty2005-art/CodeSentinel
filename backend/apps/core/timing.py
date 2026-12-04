@@ -25,13 +25,27 @@ def _get_timings_list():
 
 
 def start_request_timings():
-    """Initialize thread-local timing storage for the current request."""
+    """Initialize thread-local timing and Firestore I/O counters for the current request."""
     _local.timings = []
+    _local.fs_reads = 0
+    _local.fs_writes = 0
 
 
 def clear_request_timings():
     """Clear thread-local timing storage at the end of a request."""
     _local.timings = None
+    _local.fs_reads = 0
+    _local.fs_writes = 0
+
+
+def record_fs_io(reads=0, writes=0):
+    """Increment per-request Firestore read/write counters when inside a request context."""
+    if getattr(_local, 'timings', None) is None:
+        return
+    if reads:
+        _local.fs_reads = getattr(_local, 'fs_reads', 0) + int(reads)
+    if writes:
+        _local.fs_writes = getattr(_local, 'fs_writes', 0) + int(writes)
 
 
 def record_timing(name, duration_ms, desc=None):
@@ -95,6 +109,8 @@ class TimingMiddleware:
         finally:
             total_ms = (time.perf_counter() - t0) * 1000.0
             timings = _get_timings_list() or []
+            fs_reads = getattr(_local, 'fs_reads', 0)
+            fs_writes = getattr(_local, 'fs_writes', 0)
             clear_request_timings()
 
         header_value, breakdown = format_server_timing(timings, total_ms)
@@ -105,13 +121,15 @@ class TimingMiddleware:
 
         uid_hash = hash_uid(getattr(request, 'user_id', None))
         logger.info(
-            '[TIMING] %s %s status=%s total=%.2fms request_id=%s uid_hash=%s breakdown=%s',
+            '[TIMING] %s %s status=%s total=%.2fms request_id=%s uid_hash=%s fs_reads=%d fs_writes=%d breakdown=%s',
             request.method,
             request.path,
             getattr(response, 'status_code', '?'),
             total_ms,
             request_id,
             uid_hash or 'anon',
+            fs_reads,
+            fs_writes,
             breakdown,
             extra={
                 'request_id': request_id,
@@ -120,6 +138,8 @@ class TimingMiddleware:
                 'path': request.path,
                 'status': getattr(response, 'status_code', None),
                 'latency_ms': round(total_ms, 2),
+                'fs_reads': fs_reads,
+                'fs_writes': fs_writes,
                 'breakdown': breakdown,
             },
         )

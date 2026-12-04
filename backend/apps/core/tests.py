@@ -464,3 +464,96 @@ class AiConsentRequirementTests(TestCase):
                     )
                     self.assertEqual(resp.status_code, 400, f'Expected 400 on {url} with {extra}')
                     self.assertEqual(resp.json().get('code'), 'CONSENT_REQUIRED')
+
+
+class RedisFailOpenTests(TestCase):
+    """Verify Redis quota/connection errors fail open cleanly instead of crashing API routes."""
+
+    def test_quota_error_triggers_fail_open_and_repos_returns_200(self):
+        from apps.core import redis_client
+
+        broken_client = MagicMock()
+        broken_client.get.side_effect = Exception('ERR max requests limit exceeded')
+
+        with patch.object(redis_client, '_redis_client', broken_client), \
+             patch.object(redis_client, '_redis_down_until', 0.0):
+            self.assertIsNone(redis_client.cache_get_json('repos:u-quota'))
+            self.assertGreater(redis_client._redis_down_until, time.time())
+            self.assertIsNone(redis_client._redis_client)
+            # During cooldown, subsequent calls fail open immediately without calling Redis
+            self.assertIsNone(redis_client.get_redis())
+            self.assertIsNone(redis_client.cache_get_json('repos:u-quota'))
+            self.assertEqual(broken_client.get.call_count, 1)
+
+            client = Client()
+            with patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-quota'}), \
+                 patch('apps.core.firestore_client.get_github_token', return_value='gho_valid'), \
+                 patch(
+                     'apps.github_integration.github_client.list_user_repos_page',
+                     return_value=([{'id': 1, 'name': 'demo', 'full_name': 'octo/demo'}], '"etag-1"', False, 200),
+                 ), \
+                 patch('apps.core.firestore_client.get_user_repos', return_value=[]):
+                resp = client.get('/api/repos', HTTP_AUTHORIZATION='Bearer tok-quota')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(resp.json().get('repos', [])), 1)
+
+
+class FirestoreL1CacheAndIOCounterTests(TestCase):
+    """Verify L1 user/repos caches reduce Firestore reads, invalidate on writes, and log fs I/O."""
+
+    def setUp(self):
+        with db._user_doc_cache_lock:
+            db._user_doc_cache.clear()
+        with db._user_repos_cache_lock:
+            db._user_repos_cache.clear()
+
+    def test_user_doc_and_repos_l1_cache_hit_and_invalidation(self):
+        user_snap = SimpleNamespace(exists=True, to_dict=lambda: {'uid': 'u1', 'displayName': 'Alice'})
+        user_doc_ref = MagicMock()
+        user_doc_ref.get.return_value = user_snap
+
+        repo_snap = SimpleNamespace(
+            id='octo_app',
+            to_dict=lambda: {'repoId': 'octo_app', 'fullName': 'octo/app'},
+        )
+        repos_col_ref = MagicMock()
+        repos_col_ref.stream.return_value = [repo_snap]
+        user_doc_ref.collection.return_value = repos_col_ref
+
+        mock_fs = MagicMock()
+        mock_fs.collection.return_value.document.return_value = user_doc_ref
+
+        with patch.object(db, '_get_firestore_client', return_value=mock_fs):
+            first_user = db.get_user('u1')
+            second_user = db.get_user('u1')
+            self.assertEqual(first_user['displayName'], 'Alice')
+            self.assertEqual(second_user['displayName'], 'Alice')
+            self.assertEqual(user_doc_ref.get.call_count, 1)
+
+            db.create_or_update_user('u1', {'displayName': 'Alice Updated'})
+            db.get_user('u1')
+            self.assertEqual(user_doc_ref.get.call_count, 2)
+
+            first_repos = db.get_user_repos('u1')
+            second_repos = db.get_user_repos('u1')
+            self.assertEqual(len(first_repos), 1)
+            self.assertEqual(len(second_repos), 1)
+            self.assertEqual(repos_col_ref.stream.call_count, 1)
+
+            db.connect_repo('u1', 'octo_new-app', {'fullName': 'octo/new-app'})
+            db.get_user_repos('u1')
+            self.assertEqual(repos_col_ref.stream.call_count, 2)
+
+    def test_timing_logs_include_fs_io_counts(self):
+        from apps.core.timing import record_fs_io
+
+        client = Client()
+        with self.assertLogs('codesentinel.timing', level='INFO') as cm, \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-log'}), \
+             patch('apps.core.views.db.get_user', side_effect=lambda uid: (record_fs_io(reads=2, writes=1) or {'uid': uid})):
+            resp = client.get('/api/auth/me/', HTTP_AUTHORIZATION='Bearer tok-log')
+
+        self.assertEqual(resp.status_code, 200)
+        joined = '\n'.join(cm.output)
+        self.assertIn('fs_reads=2', joined)
+        self.assertIn('fs_writes=1', joined)

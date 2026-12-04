@@ -41,14 +41,13 @@ def run_health_agent_view(request):
 
     clean_full = f"{owner}/{repo_name}"
     job_id = f"health_{uuid.uuid4().hex[:8]}"
-    db.update_job_status(repo_id, job_id, 'queued', 0, 'Starting health agent...', uid=uid)
 
     if wants_stream(request):
         def _worker(emit):
             emit('progress', {'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting health agent...'})
             try:
                 report = repo_health_agent.run(
-                    clean_full, uid, job_id,
+                    clean_full, uid, None,
                     progress_cb=lambda pct, st, msg: emit('progress', {
                         'job_id': job_id, 'status': st, 'percent': pct, 'message': msg,
                     }),
@@ -58,10 +57,11 @@ def run_health_agent_view(request):
             except Exception as exc:
                 payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
                 logger.error(f"Health agent failed (status={status_code}): {exc}")
-                db.update_job_status(repo_id, job_id, 'error', 0, payload['error'], uid=uid)
                 emit('error', {**payload, 'status_code': status_code, 'job_id': job_id})
 
         return sse_job_response(_worker)
+
+    db.update_job_status(repo_id, job_id, 'queued', 0, 'Starting health agent...', uid=uid)
 
     try:
         report = repo_health_agent.run(clean_full, uid, job_id)
