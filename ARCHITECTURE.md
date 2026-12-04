@@ -44,8 +44,8 @@ authentication, and a triple-provider AI fallback chain for reliability.
 | Frontend | React 18 + Vite 5 | SPA framework with `React.lazy` route splitting & `manualChunks` |
 | UI | TailwindCSS + Framer Motion | Styling and animations |
 | 3D / WebGL | Ray-marched WebGL (`BlackHoleBackground`) & Three.js | Deferred after first paint; skipped on mobile/low-power/`prefers-reduced-motion` |
-| Backend | Django 4.2 + DRF | REST API + SSE (`StreamingHttpResponse`) + `TimingMiddleware` (`Server-Timing`) |
-| Server | Gunicorn (`gthread`, `preload_app`) | Production WSGI server (2 workers × 4 threads, keepalive 5s, timeout 120s) |
+| Backend | Django 5.2 LTS + DRF | REST API + SSE (`StreamingHttpResponse`), `TimingMiddleware` (`Server-Timing`, `X-Request-ID`), Redis throttling, input validation |
+| Server | Gunicorn (`gthread`, `preload_app`) | Production WSGI server (2 workers × 8 threads, keepalive 5s, timeout 120s) |
 | Auth | Firebase Auth (GitHub OAuth) | Identity and authentication (L1+L2 cached ID token verification) |
 | Database | Cloud Firestore | System-of-record data store + composite indexes (`infra/firestore.indexes.json`) |
 | Live Data | Firebase Realtime Database | Ephemeral job progress and presence (alongside SSE streaming) |
@@ -61,49 +61,28 @@ authentication, and a triple-provider AI fallback chain for reliability.
 users/{uid}
 ├── githubLogin: string
 ├── githubTokenEncrypted: string
+├── oauthScope: "public_repo" | "repo"
 ├── createdAt: string
 ├── updatedAt: string
-└── repos/{repoId}
-    ├── fullName: string
-    └── connectedAt: string
-
-repos/{repoId}
-├── pr_reviews/{prNumber}
-│   ├── summary: string
-│   ├── riskScore: number (0-100)
-│   ├── comments: [{file, line, severity, comment}]
-│   ├── aiProvider: string
-│   └── createdAt: string
-├── docs/{docId}
-│   ├── mode: "readme" | "changelog"
-│   ├── content: string (Markdown)
-│   ├── aiProvider: string
-│   └── createdAt: string
-├── triage/{issueNumber}
-│   ├── labels: string[]
-│   ├── severity: "P0" | "P1" | "P2" | "P3"
-│   ├── likelyOwner: string
-│   ├── duplicateOf: number | null
-│   ├── aiProvider: string
-│   └── createdAt: string
-├── tests/{testId}
-│   ├── filePath: string
-│   ├── generatedTest: string
-│   ├── aiProvider: string
-│   └── createdAt: string
-└── health_reports/{reportId}
-    ├── healthSummary: string
-    ├── prReviews: object[]
-    ├── issueSummaries: object[]
-    ├── aiProvider: string
-    └── createdAt: string
+├── repos/{repoId}
+│   ├── fullName: string
+│   └── connectedAt: string
+├── consent_records/{timestamp}
+│   └── essential, functional, analytics, policyVersion
+└── repo_data/{repoId}
+    ├── pr_reviews/{prNumber}
+    ├── docs/{docId}
+    ├── triage/{issueNumber}
+    ├── tests/{testId}
+    └── health_reports/{reportId}
 ```
+
+> **Multi-User Isolation Guarantee:** All analysis reports (`pr_reviews`, `docs`, `triage`, `tests`, `health_reports`), Firestore rules (`users/{uid}/**` only; `/repos/**` denied to clients), RTDB `job_status/{uid}/{repoId}/{jobId}`, Redis keys (`fb_tok:{hash}`, `gh_enc_tok:{uid}`, `repos_swr:{uid}`, `ai_cache:*:{uid}:*`, `gh_cache:{sha256(token)[:16]}:*`), and GitHub REST calls are strictly isolated per authenticated caller `uid`. Account deletion deletes Firestore subtrees, RTDB nodes, Redis caches, browser `localStorage`, and Firebase Auth user records.
 
 ## Realtime Database (Ephemeral)
 
 ```
-job_status/{repoId}/{jobId}
-├── type: "pr_review" | "docs" | "triage" | "test_scaffold"
+job_status/{uid}/{repoId}/{jobId}
 ├── status: "queued" | "fetching_diff" | "calling_ai" | "saving" | "done" | "error"
 ├── percent: number (0-100)
 ├── message: string
@@ -233,5 +212,9 @@ via the `aiProvider` field.
   - Decrypted GitHub tokens are cached in L1 process LRU (`_gh_token_cache`) and encrypted payloads in L2 Redis (`gh_enc_tok:{uid}`, 5m TTL, `rediss://` TLS verified via `certifi`) with explicit invalidation on login/disconnect/delete.
 - **AI Analysis Result Caching & Diff Filtering**:
   - Lockfiles, binaries, sourcemaps, and minified bundles are stripped and large files truncated before calling AI (`apps/ai/diff_utils.py`).
-  - PR Review results are cached in Redis by `(repo, pr_number, head_sha)`; Docs by `(repo, mode, tree_sha|refs)`; Bug Triage by `(repo, issue_number, updated_at)`; Test Scaffolding by `(repo, file_path, file_sha, function_name)`.
-  - AI endpoints support SSE streaming (`?stream=true` / `Accept: text/event-stream`) while preserving Firebase RTDB `job_status` updates.
+  - PR Review results are cached in Redis by `(uid, repo, pr_number, head_sha)`; Docs by `(uid, repo, mode, tree_sha|refs)`; Bug Triage by `(uid, repo, issue_number, updated_at)`; Test Scaffolding by `(uid, repo, file_path, file_sha, function_name)`.
+  - AI endpoints support SSE streaming (`?stream=true` / `Accept: text/event-stream`) while preserving Firebase RTDB `job_status/{uid}` updates.
+- **Public Multi-User Rate Limits, Cost Controls & Observability**:
+  - Per-user Redis throttles on AI endpoints (`AI_RATE_LIMIT_HOURLY=10/hour`, `AI_RATE_LIMIT_DAILY=50/day`), per-IP burst throttle (`API_IP_RATE_LIMIT=120/min`, exempting `/api/health` and `/api/status`), bounded AI concurrency (`AI_MAX_CONCURRENT=16`), global daily AI budget (`AI_DAILY_GLOBAL_BUDGET=5000`), and emergency kill switch (`AI_KILL_SWITCH`).
+  - GitHub REST client (`github_client.py`) maps `401` -> clears stored token (`GITHUB_TOKEN_EXPIRED` reconnect prompt), `403` org OAuth block -> `GITHUB_ORG_APPROVAL_REQUIRED` with org approval link, and `403`/`429` rate limit -> `429` with `Retry-After` and halts background pagination.
+  - Structured JSON logging (`request_id`, `uid_hash`, latency, breakdown), PII-scrubbed Sentry error tracking (`SENTRY_DSN` / `VITE_SENTRY_DSN`), and anonymous daily counters exposed at `GET /api/status/`.
