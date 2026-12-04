@@ -12,8 +12,18 @@
 | Accent color | Electric blue `#00D4FF` | High contrast on dark navy, matches tech/code aesthetic |
 | Duplicate detection | Keyword/Jaccard similarity | Simple but effective for hackathon; documented where embedding search would go |
 | GitHub token encryption | Fernet symmetric encryption | Industry standard; key from `FIELD_ENCRYPTION_KEY` env var |
-| Redis cache TTL | 60 seconds | Balances freshness vs. rate limit protection |
+| Redis cache TTL | 5m fresh + 30m SWR (`repos_swr`), 1h AI result caches | Balances freshness, stampede protection, and instant UI loads |
 | RTDB cleanup | Backend deletes job_status after Firestore write | Ensures RTDB stays ephemeral per spec |
+| WSGI concurrency | Gunicorn `gthread` (`2` workers × `4` threads, `preload_app=True`) | Concurrent I/O without gRPC/Firestore monkey-patching issues and lower RAM on small containers |
+| AI timeouts & circuit breaker | 10s per-provider timeout (`AI_PROVIDER_TIMEOUT`), 60s circuit breaker | Fails fast to Gemini/Groq instead of hanging up to 170s per provider |
+| Repo list endpoint | Single `GET /api/repos` (with `/api/github/repos/` alias) + `If-None-Match` ETag | Eliminates per-page duplicate requests, bulky JSON payloads, and rate-limit burn |
+| Frontend bundle splitting | `React.lazy` per route, `manualChunks`, deferred WebGL background | Cuts initial JS chunk from 870 kB to ~18.5 kB entry + deferred vendor/firebase/webgl |
+
+### Hosting & Region Strategy
+
+- The deployed backend (`codesentinel-backend-nk87.onrender.com`) was provisioned on Render free tier in `oregon` (US-West), adding ~500–1000 ms cross-Pacific RTT per request from India and ~30–60 s cold starts after 15 min of inactivity (aggravated by `.github/workflows/keep-alive.yml` previously pinging the wrong hostname).
+- `render.yaml` is updated to `region: singapore` (closest Render region to India and Firebase RTDB `asia-southeast1`), and `keep-alive.yml` pings `codesentinel-backend-nk87.onrender.com/api/health` every 5 minutes.
+- For lowest latency from India (`asia-south1`) and zero cold starts, migrate the container to **Google Cloud Run (`asia-south1`, Mumbai)** with `min-instances=1` (or Fly.io `bom`/`sin`, Railway Singapore, or Render Starter in Singapore).
 
 ### Tool Substitutions
 

@@ -41,18 +41,18 @@ authentication, and a triple-provider AI fallback chain for reliability.
 
 | Layer | Technology | Purpose |
 |-------|-----------|---------|
-| Frontend | React 18 + Vite 5 | SPA framework and build tool |
+| Frontend | React 18 + Vite 5 | SPA framework with `React.lazy` route splitting & `manualChunks` |
 | UI | TailwindCSS + Framer Motion | Styling and animations |
-| 3D | Three.js (react-three-fiber) | Animated hero on landing page |
-| Backend | Django 4.2 + DRF | REST API server |
-| Server | Gunicorn | Production WSGI server |
-| Auth | Firebase Auth (GitHub OAuth) | Identity and authentication |
-| Database | Cloud Firestore | System-of-record data store |
-| Live Data | Firebase Realtime Database | Job progress and presence |
-| Cache | Redis 7 | GitHub API response caching |
-| AI (Primary) | NVIDIA NIM API | Code analysis and generation |
-| AI (Fallback 1) | Google Gemini API | Planning and summarization |
-| AI (Fallback 2) | Groq API | Fast last-resort fallback |
+| 3D / WebGL | Ray-marched WebGL (`BlackHoleBackground`) & Three.js | Deferred after first paint; skipped on mobile/low-power/`prefers-reduced-motion` |
+| Backend | Django 4.2 + DRF | REST API + SSE (`StreamingHttpResponse`) + `TimingMiddleware` (`Server-Timing`) |
+| Server | Gunicorn (`gthread`, `preload_app`) | Production WSGI server (2 workers × 4 threads, keepalive 5s, timeout 120s) |
+| Auth | Firebase Auth (GitHub OAuth) | Identity and authentication (L1+L2 cached ID token verification) |
+| Database | Cloud Firestore | System-of-record data store + composite indexes (`infra/firestore.indexes.json`) |
+| Live Data | Firebase Realtime Database | Ephemeral job progress and presence (alongside SSE streaming) |
+| Cache | Redis 7 (shared `ConnectionPool`) | Repo list SWR + ETag 304 cache, auth/token caches, AI result caches, circuit breakers |
+| AI (Primary) | NVIDIA NIM API | Code analysis and generation (10s timeout + circuit breaker) |
+| AI (Fallback 1) | Google Gemini API | Planning and summarization (10s timeout + circuit breaker) |
+| AI (Fallback 2) | Groq API | Fast last-resort fallback (10s timeout + circuit breaker) |
 | Container | Docker + Docker Compose | Development and deployment |
 
 ## Data Model (Firestore)
@@ -202,18 +202,34 @@ Trigger (API or scheduled) → repo_health_agent.run(repo_id)
 ## AI Fallback Chain
 
 ```
-Request → ai_client.generate()
-  ├── Try: NVIDIA NIM API (meta/llama-3.1-70b-instruct)
-  │   ├── Success → return {content, provider: "nvidia"}
-  │   └── Fail (timeout/429/5xx) → continue
-  ├── Try: Google Gemini API (gemini-1.5-flash)
-  │   ├── Success → return {content, provider: "gemini"}
-  │   └── Fail → continue
-  ├── Try: Groq API (llama-3.1-70b-versatile)
-  │   ├── Success → return {content, provider: "groq"}
-  │   └── Fail → raise RuntimeError
+Request → ai_client.generate() (10s per-provider timeout, Redis+memory circuit breaker)
+  ├── Try: NVIDIA NIM API (meta/llama-3.2-11b-vision-instruct)
+  │   ├── Success → reset circuit, return {content, provider: "nvidia"}
+  │   └── Fail (timeout/429/5xx) → trip circuit (60s) & fail fast
+  ├── Try: Google Gemini API (gemini-2.0-flash)
+  │   ├── Success → reset circuit, return {content, provider: "gemini"}
+  │   └── Fail → trip circuit (60s) & fail fast
+  ├── Try: Groq API (llama-3.3-70b-versatile)
+  │   ├── Success → reset circuit, return {content, provider: "groq"}
+  │   └── Fail → trip circuit (60s), raise RuntimeError
   └── All failed → RuntimeError("All AI providers failed")
 ```
 
 Every AI-generated result stored in Firestore records which provider produced it
 via the `aiProvider` field.
+
+## Caching & Performance Architecture
+
+- **Repo List (`GET /api/repos`)**:
+  - Fetches GitHub `/user/repos?per_page=100&sort=updated` page 1 in parallel with Firestore `users/{uid}/repos` connected IDs (`ThreadPoolExecutor`), projecting only `{id, full_name, private, default_branch, updated_at, connected}`.
+  - Remaining pages (pages 2+) are fetched in a background thread and merged into Redis.
+  - Stored in Redis (`repos_swr:{uid}`) with a 5-minute fresh window and 30-minute stale-while-revalidate window, using `If-None-Match` / `ETag` conditional requests (304s refresh TTL without consuming rate limit) and a distributed Redis lock (`repos_lock:{uid}`) to prevent stampedes.
+  - Warmed asynchronously right after login (`POST /api/auth/session/`) and prefetched on the frontend right after Firebase auth resolves.
+  - Frontend uses one shared query store (`useQueryCache` + `useRepos`) with request deduplication and `localStorage` persistence (5m `staleTime`, 30m `gcTime`) across Dashboard, PR Review, Docs, Bug Triage, Test Generator, and Connect Repo.
+- **Auth & Token Caching**:
+  - Firebase ID tokens are verified once per request via `verify_firebase_token()` and cached by SHA-256 token hash in L1 process LRU + L2 Redis (`fb_tok:{hash}`, capped at token `exp`).
+  - Decrypted GitHub tokens are cached in L1 process LRU (`_gh_token_cache`) and encrypted payloads in L2 Redis (`gh_enc_tok:{uid}`, 5m TTL) with explicit invalidation on login/disconnect/delete.
+- **AI Analysis Result Caching & Diff Filtering**:
+  - Lockfiles, binaries, sourcemaps, and minified bundles are stripped and large files truncated before calling AI (`apps/ai/diff_utils.py`).
+  - PR Review results are cached in Redis by `(repo, pr_number, head_sha)`; Docs by `(repo, mode, tree_sha|refs)`; Bug Triage by `(repo, issue_number, updated_at)`; Test Scaffolding by `(repo, file_path, file_sha, function_name)`.
+  - AI endpoints support SSE streaming (`?stream=true` / `Accept: text/event-stream`) while preserving Firebase RTDB `job_status` updates.
