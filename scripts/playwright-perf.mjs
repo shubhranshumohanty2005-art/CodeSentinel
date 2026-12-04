@@ -2,20 +2,27 @@
 /**
  * Playwright Performance Audit for /dashboard and /pr-review
  *
- * Launches headless Chromium under throttled network (Fast 3G), measures
- * First Paint / First Contentful Paint, checks perf.js marks
- * (repos-fetch, dashboard-repos-dropdown-render, pr-review-repos-dropdown-render),
- * and verifies that BlackHoleBackground, three, and markdown chunks are NOT
- * loaded on initial render.
+ * Supports authenticated runs via Playwright `--storage-state <file>` (or
+ * PW_STORAGE_STATE) or Firebase IndexedDB injection (`AUTH_TOKEN` + `--api-key`).
+ * Measures First Paint, First Contentful Paint, and perf.js dropdown marks
+ * across cold cache vs warm persisted localStorage cache, on Fast 3G & normal network.
  *
  * Usage:
- *   npm install --no-save playwright && npx playwright install chromium
- *   node scripts/playwright-perf.mjs --url http://localhost:5173
+ *   node scripts/playwright-perf.mjs --url https://code-sentinel-seven.vercel.app
+ *   node scripts/playwright-perf.mjs --url https://code-sentinel-seven.vercel.app --storage-state auth.json --network both
  */
 
 const args = process.argv.slice(2);
-const urlIdx = args.indexOf('--url');
-const BASE_URL = (urlIdx !== -1 && args[urlIdx + 1]) || process.env.FRONTEND_URL || 'http://localhost:5173';
+function getArg(name, fallback) {
+  const idx = args.indexOf(name);
+  return idx !== -1 && args[idx + 1] ? args[idx + 1] : fallback;
+}
+
+const BASE_URL = getArg('--url', process.env.FRONTEND_URL || 'http://localhost:5173');
+const STORAGE_STATE = getArg('--storage-state', process.env.PW_STORAGE_STATE || '');
+const NETWORK_MODE = getArg('--network', 'both'); // fast3g | normal | both
+const AUTH_TOKEN = getArg('--firebase-token', process.env.AUTH_TOKEN || '').trim();
+const API_KEY = getArg('--api-key', process.env.VITE_FIREBASE_API_KEY || '').trim();
 
 let chromium;
 try {
@@ -25,21 +32,69 @@ try {
   process.exit(1);
 }
 
-async function auditRoute(browser, path) {
-  const context = await browser.newContext();
-  const page = await context.newPage();
-
+async function applyNetworkProfile(context, page, profile) {
+  if (profile !== 'fast3g') return;
   const cdp = await context.newCDPSession(page);
   await cdp.send('Network.enable');
-  // Fast 3G throttling (~1.6 Mbps down, 750 Kbps up, 150ms RTT)
   await cdp.send('Network.emulateNetworkConditions', {
     offline: false,
     downloadThroughput: (1.6 * 1024 * 1024) / 8,
     uploadThroughput: (750 * 1024) / 8,
     latency: 150,
   });
+}
+
+function decodeJwtClaims(token) {
+  try {
+    const b64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    return JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function seedFirebaseIndexedDb(context, token, apiKey) {
+  if (!token || !apiKey) return;
+  const claims = decodeJwtClaims(token);
+  const uid = claims?.user_id || claims?.sub || 'bench-user';
+  const expMs = (claims?.exp || Math.floor(Date.now() / 1000) + 3600) * 1000;
+  const key = `firebase:authUser:${apiKey}:[DEFAULT]`;
+  const value = {
+    uid,
+    email: claims?.email || '',
+    displayName: claims?.name || 'Benchmark User',
+    stsTokenManager: {
+      accessToken: token,
+      expirationTime: expMs,
+      refreshToken: 'bench-refresh-placeholder',
+    },
+    apiKey,
+    appName: '[DEFAULT]',
+  };
+
+  await context.addInitScript(({ key: k, value: v }) => {
+    const req = indexedDB.open('firebaseLocalStorageDb', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('firebaseLocalStorage')) {
+        db.createObjectStore('firebaseLocalStorage', { keyPath: 'fbase_key' });
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('firebaseLocalStorage', 'readwrite');
+      tx.objectStore('firebaseLocalStorage').put({ fbase_key: k, value: v });
+    };
+  }, { key, value });
+}
+
+async function measureVisit(context, path, profile, cacheLabel) {
+  const page = await context.newPage();
+  await applyNetworkProfile(context, page, profile);
 
   const requestedChunks = [];
+  const navStart = performance.now();
   page.on('request', (req) => {
     const u = req.url();
     if (u.includes('/assets/') && u.endsWith('.js')) {
@@ -47,9 +102,17 @@ async function auditRoute(browser, path) {
     }
   });
 
-  const navStart = performance.now();
   await page.goto(`${BASE_URL}${path}`, { waitUntil: 'domcontentloaded' });
-  await page.waitForTimeout(1200);
+  await page
+    .waitForFunction(
+      () =>
+        performance
+          .getEntriesByType('mark')
+          .some((m) => m.name.endsWith('repos-dropdown-render')),
+      { timeout: 3500 }
+    )
+    .catch(() => null);
+  await page.waitForTimeout(400);
 
   const metrics = await page.evaluate(() => {
     const paints = performance.getEntriesByType('paint').reduce((acc, p) => {
@@ -64,7 +127,7 @@ async function auditRoute(browser, path) {
       name: m.name,
       duration: Math.round(m.duration),
     }));
-    return { paints, marks, measures };
+    return { paints, marks, measures, pathname: window.location.pathname };
   });
 
   const elapsedMs = Math.round(performance.now() - navStart);
@@ -74,20 +137,34 @@ async function auditRoute(browser, path) {
     /BlackHoleBackground|three|markdown/i.test(c)
   );
 
-  console.log(`\n=== Route: ${path} (${elapsedMs}ms under Fast 3G) ===`);
+  console.log(`\n=== ${path} [${profile} | ${cacheLabel}] (landed on ${metrics.pathname}, ${elapsedMs}ms) ===`);
   console.log('  Paints:', metrics.paints);
   console.log('  perf.js marks:', metrics.marks);
   console.log('  perf.js measures:', metrics.measures);
   console.log('  Loaded JS chunks:', requestedChunks.map((c) => c.file));
   console.log('  Forbidden heavy chunks before FCP:', forbiddenOnFirstPaint);
 
-  await context.close();
+  await page.close();
 }
 
+const profiles = NETWORK_MODE === 'both' ? ['fast3g', 'normal'] : [NETWORK_MODE];
 const browser = await chromium.launch({ headless: true });
+
 try {
-  await auditRoute(browser, '/dashboard');
-  await auditRoute(browser, '/pr-review');
+  for (const profile of profiles) {
+    const contextOpts = STORAGE_STATE ? { storageState: STORAGE_STATE } : {};
+    const context = await browser.newContext(contextOpts);
+    if (!STORAGE_STATE && AUTH_TOKEN && API_KEY) {
+      await seedFirebaseIndexedDb(context, AUTH_TOKEN, API_KEY);
+    }
+
+    await measureVisit(context, '/dashboard', profile, 'cold-cache');
+    await measureVisit(context, '/pr-review', profile, 'cold-cache');
+    await measureVisit(context, '/dashboard', profile, 'warm-cache');
+    await measureVisit(context, '/pr-review', profile, 'warm-cache');
+
+    await context.close();
+  }
 } finally {
   await browser.close();
 }
