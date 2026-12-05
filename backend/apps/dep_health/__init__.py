@@ -1,0 +1,1 @@
+"""Dependency health analyzer application."""

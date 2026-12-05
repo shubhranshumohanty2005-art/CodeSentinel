@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import tomllib
 import requests
 
 from apps.core.redis_client import get_redis
@@ -302,6 +303,452 @@ def extract_dependencies_from_file_lines(
         return _parse_package_json_lines(file_path, lines)
     if base == 'package-lock.json':
         return _parse_package_lock_lines(file_path, lines)
+    return []
+
+
+_NPM_SKIP_PREFIXES = (
+    'http://', 'https://', 'git+', 'git://', 'github:', 'gitlab:',
+    'bitbucket:', 'file:', 'link:', 'portal:',
+)
+_NPM_SEMVER_RE = re.compile(r'(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)')
+_NPM_MAJOR_ONLY_RE = re.compile(r'^[\^~>=<v=\s]*(\d+)(?:\.[xX*])?(?:\.[xX*])?$')
+_PEP508_RE = re.compile(r'^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$')
+_PEP508_VER_RE = re.compile(r'([0-9][0-9A-Za-z.*+-]*)')
+_PKG_JSON_SECTIONS = (
+    'dependencies',
+    'devDependencies',
+    'peerDependencies',
+    'optionalDependencies',
+)
+
+
+def _normalize_npm_version(raw_ver: str) -> tuple[str, bool]:
+    """Normalize an npm version/range string to ``(concrete_semver, is_pinned)``."""
+    raw = raw_ver.strip()
+    if not raw:
+        return '', False
+    lower = raw.lower()
+    if lower.startswith(_NPM_SKIP_PREFIXES):
+        return '', False
+    if lower.startswith('workspace:'):
+        raw = raw.split(':', 1)[1].strip()
+        if not raw or raw in {'*', '^', '~'}:
+            return '', False
+    elif lower.startswith('npm:'):
+        target = raw[4:].strip()
+        if '@' in target[1:]:
+            raw = target.rsplit('@', 1)[1].strip()
+        else:
+            return '', False
+
+    if raw.lower() in {'*', 'latest', 'next', 'beta', 'alpha', 'canary', 'x'}:
+        return '', False
+
+    is_pinned = not any(tok in raw for tok in ('^', '~', '>', '<', '*', 'x', 'X', '||', ' '))
+    match = _NPM_SEMVER_RE.search(raw)
+    if match:
+        return match.group(1), is_pinned
+    major_match = _NPM_MAJOR_ONLY_RE.match(raw)
+    if major_match:
+        return f'{major_match.group(1)}.0.0', False
+    return '', False
+
+
+def _normalize_pep508_spec(spec: str) -> tuple[str, str, bool] | None:
+    """Parse a PEP 508 requirement string into ``(package, version, is_pinned)``."""
+    cleaned = spec.split('#', 1)[0].split(';', 1)[0].strip()
+    if not cleaned or cleaned.startswith('-'):
+        return None
+    if ' @ ' in cleaned or '://' in cleaned:
+        return None
+    cleaned = re.split(r'\s+--|\s+-[A-Za-z]', cleaned, maxsplit=1)[0].strip()
+    match = _PEP508_RE.match(cleaned)
+    if not match:
+        return None
+    pkg = match.group(1)
+    if pkg.lower() == 'python':
+        return None
+    rest = match.group(2).strip()
+    if not rest:
+        return pkg, '', False
+    if rest[0] not in '=<>!~':
+        return None
+    first = rest.split(',', 1)[0].strip()
+    ver_match = _PEP508_VER_RE.search(first)
+    if not ver_match:
+        return None
+    raw_ver = ver_match.group(1)
+    ver = re.sub(r'\.\*$', '', raw_ver)
+    is_pinned = (
+        first.startswith('==')
+        and '.*' not in raw_ver
+        and ',' not in rest
+    )
+    return pkg, ver, is_pinned
+
+
+def _normalize_poetry_version(raw_ver: str) -> tuple[str, bool]:
+    """Normalize a Poetry dependency constraint string to ``(version, is_pinned)``."""
+    raw = raw_ver.strip()
+    if not raw or raw in {'*', 'latest'}:
+        return '', False
+    first = raw.split(',', 1)[0].strip()
+    is_pinned = not any(tok in raw for tok in ('^', '~', '>', '<', '*', ',', ' '))
+    ver_match = _PEP508_VER_RE.search(first)
+    if not ver_match:
+        return '', False
+    ver = re.sub(r'\.\*$', '', ver_match.group(1))
+    return ver, is_pinned
+
+
+def _build_json_key_line_map(content: str) -> dict[tuple[str, str], int]:
+    """Map ``(section_name, key)`` and ``('*', key)`` to 1-based line numbers."""
+    line_map: dict[tuple[str, str], int] = {}
+    current_section = '*'
+    section_re = re.compile(
+        r'^\s*"(dependencies|devDependencies|peerDependencies|optionalDependencies)"\s*:\s*\{'
+    )
+    key_re = re.compile(r'^\s*"([^"]+)"\s*:')
+    for idx, line in enumerate(content.splitlines(), 1):
+        sec_match = section_re.match(line)
+        if sec_match:
+            current_section = sec_match.group(1)
+            continue
+        if line.strip().startswith('}'):
+            current_section = '*'
+            continue
+        key_match = key_re.match(line)
+        if key_match:
+            key = key_match.group(1)
+            line_map.setdefault((current_section, key), idx)
+            line_map.setdefault(('*', key), idx)
+    return line_map
+
+
+def _parse_full_package_json(file_path: str, content: str) -> list[dict]:
+    """Parse ``package.json`` using ``json.loads`` with fallback to line-based parsing."""
+    try:
+        data = json.loads(content)
+    except (ValueError, TypeError):
+        data = None
+
+    if isinstance(data, dict):
+        line_map = _build_json_key_line_map(content)
+        items: list[dict] = []
+        for section in _PKG_JSON_SECTIONS:
+            deps_obj = data.get(section)
+            if not isinstance(deps_obj, dict):
+                continue
+            for pkg, raw_ver in deps_obj.items():
+                if not isinstance(pkg, str) or not isinstance(raw_ver, str):
+                    continue
+                ver, is_pinned = _normalize_npm_version(raw_ver)
+                if not ver:
+                    continue
+                line_no = line_map.get((section, pkg)) or line_map.get(('*', pkg)) or 1
+                items.append({
+                    'ecosystem': 'npm',
+                    'package': pkg,
+                    'version': ver,
+                    'file': file_path,
+                    'line': line_no,
+                    'isPinned': is_pinned,
+                })
+        return items
+
+    lines = [(idx, line, True) for idx, line in enumerate(content.splitlines(), 1)]
+    raw_lines = content.splitlines()
+    parsed = _parse_package_json_lines(file_path, lines)
+    for item in parsed:
+        raw_line = raw_lines[item['line'] - 1] if 0 < item['line'] <= len(raw_lines) else ''
+        item['isPinned'] = not any(tok in raw_line for tok in ('^', '~', '>', '<', '*'))
+    return parsed
+
+
+def _parse_full_package_lock(file_path: str, content: str) -> list[dict]:
+    """Parse ``package-lock.json`` (v1/v2/v3) via ``json.loads`` with line-parser fallback."""
+    try:
+        data = json.loads(content)
+    except (ValueError, TypeError):
+        data = None
+
+    if isinstance(data, dict):
+        line_map: dict[str, int] = {}
+        key_re = re.compile(r'^\s*"([^"]+)"\s*:\s*\{')
+        for idx, line in enumerate(content.splitlines(), 1):
+            match = key_re.match(line)
+            if match:
+                line_map.setdefault(match.group(1), idx)
+
+        items: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+
+        packages_obj = data.get('packages')
+        if isinstance(packages_obj, dict) and packages_obj:
+            # Prefer top-level node_modules/<pkg> entries before nested node_modules
+            ordered_keys = sorted(
+                packages_obj.keys(),
+                key=lambda k: (k.count('node_modules/'), k),
+            )
+            for key in ordered_keys:
+                if not key or 'node_modules/' not in key:
+                    continue
+                meta = packages_obj.get(key)
+                if not isinstance(meta, dict) or meta.get('link') is True:
+                    continue
+                raw_ver = meta.get('version')
+                if not isinstance(raw_ver, str) or not raw_ver.strip():
+                    continue
+                pkg_name = key.rsplit('node_modules/', 1)[-1]
+                if not pkg_name:
+                    continue
+                ver = _clean_version(raw_ver)
+                dedup_key = (pkg_name.lower(), ver)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                items.append({
+                    'ecosystem': 'npm',
+                    'package': pkg_name,
+                    'version': ver,
+                    'file': file_path,
+                    'line': line_map.get(key) or line_map.get(pkg_name) or 1,
+                    'isPinned': True,
+                })
+
+        if not items and isinstance(data.get('dependencies'), dict):
+            def _walk_v1_deps(deps_dict: dict) -> None:
+                for pkg_name, meta in deps_dict.items():
+                    if not isinstance(meta, dict) or meta.get('bundled'):
+                        continue
+                    raw_ver = meta.get('version')
+                    if isinstance(raw_ver, str) and raw_ver.strip():
+                        ver = _clean_version(raw_ver)
+                        dedup_key = (pkg_name.lower(), ver)
+                        if dedup_key not in seen:
+                            seen.add(dedup_key)
+                            items.append({
+                                'ecosystem': 'npm',
+                                'package': pkg_name,
+                                'version': ver,
+                                'file': file_path,
+                                'line': line_map.get(pkg_name) or 1,
+                                'isPinned': True,
+                            })
+                    nested = meta.get('dependencies')
+                    if isinstance(nested, dict):
+                        _walk_v1_deps(nested)
+
+            _walk_v1_deps(data['dependencies'])
+
+        return items
+
+    lines = [(idx, line, True) for idx, line in enumerate(content.splitlines(), 1)]
+    parsed = _parse_package_lock_lines(file_path, lines)
+    for item in parsed:
+        item['isPinned'] = True
+    return parsed
+
+
+def _parse_full_requirements(file_path: str, content: str) -> list[dict]:
+    """Parse a full ``requirements*.txt`` file supporting line continuations and markers."""
+    logical_lines: list[tuple[int, str]] = []
+    buffer = ''
+    start_line = 1
+    for idx, raw_line in enumerate(content.splitlines(), 1):
+        stripped = raw_line.rstrip()
+        if not buffer:
+            start_line = idx
+        if stripped.endswith('\\'):
+            buffer += stripped[:-1] + ' '
+            continue
+        buffer += raw_line
+        logical_lines.append((start_line, buffer))
+        buffer = ''
+    if buffer:
+        logical_lines.append((start_line, buffer))
+
+    items: list[dict] = []
+    for line_no, text in logical_lines:
+        parsed = _normalize_pep508_spec(text)
+        if parsed is None:
+            continue
+        pkg, ver, is_pinned = parsed
+        items.append({
+            'ecosystem': 'PyPI',
+            'package': pkg,
+            'version': ver,
+            'file': file_path,
+            'line': line_no,
+            'isPinned': is_pinned,
+        })
+    return items
+
+
+def _find_pkg_line(lines: list[str], pkg: str) -> int:
+    """Find the first 1-based line number mentioning ``pkg`` in a TOML file."""
+    needle = pkg.lower()
+    for idx, line in enumerate(lines, 1):
+        if needle in line.lower():
+            return idx
+    return 1
+
+
+def _parse_full_pyproject(file_path: str, content: str) -> list[dict]:
+    """Parse ``pyproject.toml`` via ``tomllib`` with line-parser fallback."""
+    try:
+        data = tomllib.loads(content)
+    except (tomllib.TOMLDecodeError, ValueError):
+        data = None
+
+    if isinstance(data, dict):
+        raw_lines = content.splitlines()
+        items: list[dict] = []
+
+        def _add_pep508_list(entries: object) -> None:
+            if not isinstance(entries, list):
+                return
+            for spec in entries:
+                if not isinstance(spec, str):
+                    continue
+                parsed = _normalize_pep508_spec(spec)
+                if parsed is None:
+                    continue
+                pkg, ver, is_pinned = parsed
+                items.append({
+                    'ecosystem': 'PyPI',
+                    'package': pkg,
+                    'version': ver,
+                    'file': file_path,
+                    'line': _find_pkg_line(raw_lines, pkg),
+                    'isPinned': is_pinned,
+                })
+
+        def _add_poetry_dict(entries: object) -> None:
+            if not isinstance(entries, dict):
+                return
+            for pkg, spec in entries.items():
+                if not isinstance(pkg, str) or pkg.lower() == 'python':
+                    continue
+                raw_ver = spec if isinstance(spec, str) else (
+                    spec.get('version', '') if isinstance(spec, dict) else ''
+                )
+                if not isinstance(raw_ver, str):
+                    continue
+                ver, is_pinned = _normalize_poetry_version(raw_ver)
+                items.append({
+                    'ecosystem': 'PyPI',
+                    'package': pkg,
+                    'version': ver,
+                    'file': file_path,
+                    'line': _find_pkg_line(raw_lines, pkg),
+                    'isPinned': is_pinned,
+                })
+
+        project = data.get('project') or {}
+        if isinstance(project, dict):
+            _add_pep508_list(project.get('dependencies'))
+            opt_deps = project.get('optional-dependencies')
+            if isinstance(opt_deps, dict):
+                for group_deps in opt_deps.values():
+                    _add_pep508_list(group_deps)
+
+        dep_groups = data.get('dependency-groups')
+        if isinstance(dep_groups, dict):
+            for group_deps in dep_groups.values():
+                _add_pep508_list(group_deps)
+
+        poetry = (data.get('tool') or {}).get('poetry') or {}
+        if isinstance(poetry, dict):
+            _add_poetry_dict(poetry.get('dependencies'))
+            _add_poetry_dict(poetry.get('dev-dependencies'))
+            groups = poetry.get('group')
+            if isinstance(groups, dict):
+                for group_cfg in groups.values():
+                    if isinstance(group_cfg, dict):
+                        _add_poetry_dict(group_cfg.get('dependencies'))
+
+        return items
+
+    lines = [(idx, line, True) for idx, line in enumerate(content.splitlines(), 1)]
+    raw_lines = content.splitlines()
+    parsed = _parse_pyproject_lines(file_path, lines)
+    for item in parsed:
+        raw_line = raw_lines[item['line'] - 1] if 0 < item['line'] <= len(raw_lines) else ''
+        item['isPinned'] = '==' in raw_line and not any(tok in raw_line for tok in ('^', '~', '>', '<', '*'))
+    return parsed
+
+
+def _parse_full_poetry_lock(file_path: str, content: str) -> list[dict]:
+    """Parse ``poetry.lock`` via ``tomllib`` with line-parser fallback."""
+    try:
+        data = tomllib.loads(content)
+    except (tomllib.TOMLDecodeError, ValueError):
+        data = None
+
+    if isinstance(data, dict) and isinstance(data.get('package'), list):
+        line_by_pkg: dict[str, int] = {}
+        current_name: str | None = None
+        for idx, raw_line in enumerate(content.splitlines(), 1):
+            stripped = raw_line.strip()
+            if stripped == '[[package]]':
+                current_name = None
+                continue
+            name_match = _POETRY_NAME_RE.match(stripped)
+            if name_match:
+                current_name = name_match.group(1)
+                line_by_pkg.setdefault(current_name.lower(), idx)
+                continue
+            if current_name and _POETRY_VERSION_RE.match(stripped):
+                line_by_pkg[current_name.lower()] = idx
+
+        items: list[dict] = []
+        for entry in data['package']:
+            if not isinstance(entry, dict):
+                continue
+            pkg = entry.get('name')
+            ver = entry.get('version')
+            if not isinstance(pkg, str) or not isinstance(ver, str) or not pkg or not ver:
+                continue
+            items.append({
+                'ecosystem': 'PyPI',
+                'package': pkg,
+                'version': _clean_version(ver),
+                'file': file_path,
+                'line': line_by_pkg.get(pkg.lower(), 1),
+                'isPinned': True,
+            })
+        return items
+
+    lines = [(idx, line, True) for idx, line in enumerate(content.splitlines(), 1)]
+    parsed = _parse_poetry_lock_lines(file_path, lines)
+    for item in parsed:
+        item['isPinned'] = True
+    return parsed
+
+
+def parse_manifest_content(file_path: str, content: str) -> list[dict]:
+    """
+    Extract all declared or resolved packages from full manifest/lockfile text.
+
+    Supports ``package.json``, ``package-lock.json``, ``requirements*.txt``,
+    ``pyproject.toml``, and ``poetry.lock``. Each returned dict contains
+    ``ecosystem``, ``package``, ``version``, ``file``, ``line``, and ``isPinned``.
+    """
+    if not file_path or not content:
+        return []
+    base = os.path.basename(file_path.replace('\\', '/').strip()).lower()
+
+    if base == 'package.json':
+        return _parse_full_package_json(file_path, content)
+    if base == 'package-lock.json':
+        return _parse_full_package_lock(file_path, content)
+    if base == 'requirements.txt' or (base.startswith('requirements') and base.endswith('.txt')):
+        return _parse_full_requirements(file_path, content)
+    if base == 'pyproject.toml':
+        return _parse_full_pyproject(file_path, content)
+    if base == 'poetry.lock':
+        return _parse_full_poetry_lock(file_path, content)
     return []
 
 
