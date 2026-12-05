@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/shubhranshumohanty2005-art/CodeSentinel/security/advisories/new
+    about: Report security issues privately instead of opening a public issue.
+  - name: Live System Status
+    url: https://code-sentinel-seven.vercel.app/status
+    about: Check current API health, Redis/Firebase status, and free AI daily quota status.
