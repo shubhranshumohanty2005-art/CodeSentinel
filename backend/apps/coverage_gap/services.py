@@ -214,6 +214,7 @@ def analyze_pr(
             'aiProvider': 'none',
         }
 
+    is_partial = bool(analysis.get('truncated', False) or diff_capped)
     consent = consent_meta or {}
     report = sanitize_report_secrets({
         **analysis,
@@ -223,7 +224,13 @@ def analyze_pr(
         'prTitle': pr_title,
         'prUrl': pr_info.get('html_url', ''),
         'headSha': head_sha,
-        'truncated': bool(analysis.get('truncated', False) or diff_capped),
+        'truncated': is_partial,
+        'partial': is_partial,
+        'partialMessage': (
+            'Coverage gap scan truncated to stay within free-tier time and file limits.'
+            if is_partial
+            else None
+        ),
         'includeAi': include_ai,
         'aiSummary': ai_meta['aiSummary'],
         'aiStatus': ai_meta['aiStatus'],

@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 DEP_HEALTH_CACHE_TTL = 3600  # 1 hour
 MAX_MANIFESTS = 30
-MANIFEST_FETCH_WORKERS = 8
+MANIFEST_FETCH_WORKERS = 4
 MANIFEST_FETCH_TIMEOUT_SEC = 4.0
 
 _AI_UNAVAILABLE_MESSAGE = (
@@ -69,7 +69,12 @@ def select_manifest_paths(tree_entries: list, max_manifests: int = MAX_MANIFESTS
     return paths[:max_manifests], len(paths) > max_manifests
 
 
-def analyze_repo_dependencies(manifests: dict[str, str], *, manifests_capped: bool = False) -> dict:
+def analyze_repo_dependencies(
+    manifests: dict[str, str],
+    *,
+    manifests_capped: bool = False,
+    progress_cb=None,
+) -> dict:
     """Delegate to analyzer.analyze_repo_dependencies (resolved dynamically for clean testability)."""
     import inspect
     from apps.dep_health.analyzer import analyze_repo_dependencies as _analyze_fn
@@ -78,9 +83,12 @@ def analyze_repo_dependencies(manifests: dict[str, str], *, manifests_capped: bo
     except (TypeError, ValueError):
         return _analyze_fn(manifests, manifests_capped=manifests_capped)
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs = {}
     if 'manifests_capped' in params or has_var_kw:
-        return _analyze_fn(manifests, manifests_capped=manifests_capped)
-    return _analyze_fn(manifests)
+        kwargs['manifests_capped'] = manifests_capped
+    if ('progress_cb' in params or has_var_kw) and progress_cb is not None:
+        kwargs['progress_cb'] = progress_cb
+    return _analyze_fn(manifests, **kwargs)
 
 
 def _fetch_manifests(
@@ -260,6 +268,11 @@ def analyze_repo(
 
     consume_daily_dep_health_quota(uid)
 
+    report_job_progress(
+        repo_id, job_id, progress_cb, 'finding_manifests', 25,
+        'Finding manifests...',
+        uid=uid,
+    )
     selected = select_manifest_paths(tree_entries, max_manifests=MAX_MANIFESTS)
     if isinstance(selected, tuple) and len(selected) == 2:
         manifest_paths, manifests_capped = list(selected[0] or []), bool(selected[1])
@@ -279,7 +292,13 @@ def analyze_repo(
         'Analyzing dependency versions, licenses, and advisories...',
         uid=uid,
     )
-    analysis = analyze_repo_dependencies(manifests, manifests_capped=manifests_capped)
+    analysis = analyze_repo_dependencies(
+        manifests,
+        manifests_capped=manifests_capped,
+        progress_cb=(
+            lambda pct, st, msg: report_job_progress(repo_id, job_id, progress_cb, st, pct, msg, uid=uid)
+        ),
+    )
     if not isinstance(analysis, dict):
         analysis = {}
 

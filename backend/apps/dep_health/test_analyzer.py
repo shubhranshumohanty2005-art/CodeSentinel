@@ -264,20 +264,20 @@ class AnalyzerBehaviorTests(unittest.TestCase):
         recent_date = _iso_days_ago(15)
         stale_date = _iso_days_ago(800)
 
-        def fake_get(url, timeout=4.0, headers=None):
-            if url == 'https://registry.npmjs.org/lodash':
+        def fake_get(url, timeout=4.0, headers=None, **_kw):
+            if url == 'https://registry.npmjs.org/lodash/latest':
                 return _make_mock_response({
                     'dist-tags': {'latest': '4.17.21'},
                     'time': {'4.17.21': recent_date},
                     'versions': {'4.17.21': {'license': 'MIT'}},
                 })
-            if url == 'https://registry.npmjs.org/@scope%2Fminor-pkg':
+            if url == 'https://registry.npmjs.org/@scope%2Fminor-pkg/latest':
                 return _make_mock_response({
                     'dist-tags': {'latest': '2.4.0'},
                     'time': {'2.4.0': recent_date},
                     'versions': {'2.4.0': {'license': 'Apache-2.0'}},
                 })
-            if url == 'https://registry.npmjs.org/legacy-pkg':
+            if url == 'https://registry.npmjs.org/legacy-pkg/latest':
                 return _make_mock_response({
                     'dist-tags': {'latest': '2.0.0'},
                     'time': {'2.0.0': stale_date},
@@ -391,7 +391,7 @@ class AnalyzerBehaviorTests(unittest.TestCase):
             'content': 'requests==2.31.0\nflaky-pkg==1.0.0\n',
         }]
 
-        def fake_get(url, timeout=4.0, headers=None):
+        def fake_get(url, timeout=4.0, headers=None, **_kw):
             if 'requests' in url:
                 return _make_mock_response({
                     'info': {'version': '2.31.0', 'license': 'Apache-2.0'},
@@ -507,7 +507,7 @@ class AnalyzerBehaviorTests(unittest.TestCase):
             },
         ]
 
-        def fake_get(url, timeout=4.0, headers=None):
+        def fake_get(url, timeout=4.0, headers=None, **_kw):
             if 'pypi.org' in url:
                 return _make_mock_response({
                     'info': {'version': '0.27.0', 'license': 'BSD-3-Clause'},
@@ -550,7 +550,7 @@ class AnalyzerBehaviorTests(unittest.TestCase):
 
         recent_date = _iso_days_ago(30)
 
-        def fake_get(url, timeout=4.0, headers=None):
+        def fake_get(url, timeout=4.0, headers=None, **_kw):
             if 'registry.npmjs.org' in url:
                 return _make_mock_response({
                     'dist-tags': {'latest': '1.0.0'},
@@ -583,6 +583,104 @@ class AnalyzerBehaviorTests(unittest.TestCase):
         self.assertEqual(result['grade'], 'A')
         self.assertLess(elapsed_sec, 5.0)
         self.assertGreater(peak_bytes, 0)
+
+    @patch('apps.dep_health.analyzer.get_redis', return_value=None)
+    @patch('apps.dep_health.analyzer.query_osv_batch', return_value=([], 'ok', None))
+    @patch('apps.dep_health.analyzer.requests.get')
+    def test_slim_npm_latest_payload_oversized_cap_and_429_degrade_cleanly(
+        self,
+        mock_get,
+        _mock_osv,
+        _mock_redis,
+    ):
+        manifests = [{
+            'path': 'package.json',
+            'content': json.dumps({
+                'dependencies': {
+                    'vite': '^5.0.0',
+                    'huge-pkg': '1.0.0',
+                    'throttled-pkg': '1.0.0',
+                },
+            }),
+        }]
+
+        def fake_get(url, timeout=4.0, headers=None, **_kw):
+            if url.endswith('/vite/latest'):
+                resp = MagicMock()
+                resp.raise_for_status.return_value = None
+                resp.headers = {'last-modified': 'Wed, 04 Dec 2024 12:00:00 GMT'}
+                body = json.dumps({'name': 'vite', 'version': '6.0.0', 'license': 'MIT'}).encode('utf-8')
+                resp.iter_content.return_value = [body]
+                return resp
+            if url.endswith('/huge-pkg/latest'):
+                resp = MagicMock()
+                resp.raise_for_status.return_value = None
+                resp.headers = {'content-length': str(20 * 1024 * 1024)}
+                resp.iter_content.return_value = []
+                return resp
+            resp = MagicMock()
+            resp.raise_for_status.side_effect = requests.HTTPError('429 Too Many Requests')
+            resp.headers = {}
+            resp.iter_content.return_value = []
+            return resp
+
+        mock_get.side_effect = fake_get
+        progress_events = []
+        res = analyze_repo_dependencies(
+            manifests,
+            progress_cb=lambda pct, st, msg: progress_events.append((pct, st, msg)),
+        )
+
+        self.assertEqual(res['dependencyStatus'], 'partial')
+        self.assertTrue(res['partial'])
+        by_pkg = {p['package']: p for p in res['packages']}
+        self.assertEqual(by_pkg['vite']['status'], 'ok')
+        self.assertEqual(by_pkg['vite']['latestVersion'], '6.0.0')
+        self.assertEqual(by_pkg['vite']['behindType'], 'major')
+        self.assertEqual(by_pkg['vite']['license'], 'MIT')
+        self.assertIsNotNone(by_pkg['vite']['latestReleaseDate'])
+        self.assertEqual(by_pkg['huge-pkg']['status'], 'unavailable')
+        self.assertEqual(by_pkg['throttled-pkg']['status'], 'unavailable')
+        self.assertTrue(any('Checking' in msg for _, _, msg in progress_events))
+
+    @patch('apps.dep_health.analyzer.get_redis', return_value=None)
+    @patch('apps.dep_health.analyzer.query_osv_batch', return_value=([], 'ok', None))
+    @patch('apps.dep_health.analyzer.requests.get')
+    def test_empty_repo_and_lockfile_only_repo_and_partial_budget_exceeded(
+        self,
+        mock_get,
+        _mock_osv,
+        _mock_redis,
+    ):
+        empty_res = analyze_repo_dependencies([])
+        self.assertEqual(empty_res['healthScore'], 100)
+        self.assertEqual(empty_res['grade'], 'A')
+        self.assertEqual(empty_res['counts']['totalPackages'], 0)
+        self.assertFalse(empty_res['partial'])
+        self.assertIn('No supported dependency manifests', empty_res['markdownReport'])
+
+        mock_get.return_value = _make_mock_response({
+            'version': '4.17.21',
+            'license': 'MIT',
+        })
+        lock_only = analyze_repo_dependencies([{
+            'path': 'package-lock.json',
+            'content': json.dumps({
+                'lockfileVersion': 3,
+                'packages': {'node_modules/lodash': {'version': '4.17.20'}},
+            }),
+        }])
+        self.assertEqual(lock_only['counts']['totalPackages'], 1)
+        self.assertEqual(lock_only['packages'][0]['source'], 'lockfile')
+        self.assertEqual(lock_only['packages'][0]['latestVersion'], '4.17.21')
+
+        partial_res = analyze_repo_dependencies(
+            [{'path': 'requirements.txt', 'content': 'pkg-a==1.0.0\npkg-b==1.0.0\n'}],
+            global_budget_sec=0.0,
+        )
+        self.assertTrue(partial_res['budgetExceeded'])
+        self.assertTrue(partial_res['partial'])
+        self.assertIn('Scanned 0 of 2 packages', partial_res['partialMessage'])
 
 
 if __name__ == '__main__':

@@ -9,11 +9,13 @@ risk ranking, and overall health score/grade.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import os
 import re
 import time
+from typing import Callable
 from urllib.parse import quote
 
 import requests
@@ -27,10 +29,11 @@ from apps.security_scan.deps import (
 
 logger = logging.getLogger(__name__)
 
-NPM_REGISTRY_URL = 'https://registry.npmjs.org/{package}'
+NPM_REGISTRY_URL = 'https://registry.npmjs.org/{package}/latest'
 PYPI_REGISTRY_URL = 'https://pypi.org/pypi/{package}/json'
 REGISTRY_CACHE_TTL_SECONDS = 86400
 UNMAINTAINED_DAYS_THRESHOLD = 730
+MAX_REGISTRY_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MB guard against huge packuments on 512 MB instances
 
 _SKIP_PATH_SEGMENTS = (
     '/node_modules/',
@@ -290,53 +293,153 @@ def _extract_pypi_license(info: dict) -> str | None:
     return None
 
 
+def _parse_http_last_modified(raw_header: object) -> str | None:
+    """Convert an HTTP Last-Modified header into an ISO-8601 UTC timestamp string."""
+    if not isinstance(raw_header, str) or not raw_header.strip():
+        return None
+    try:
+        dt = parsedate_to_datetime(raw_header.strip())
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _read_bounded_json(
+    url: str,
+    timeout: float,
+    *,
+    headers: dict | None = None,
+    max_bytes: int = MAX_REGISTRY_RESPONSE_BYTES,
+) -> tuple[dict | None, str | None]:
+    """
+    Fetch a JSON object from `url` while enforcing a strict byte ceiling so oversized
+    packuments cannot exhaust the 512 MB container memory budget.
+
+    Returns `(parsed_dict_or_None, iso_last_modified_or_None)`.
+    """
+    resp = None
+    try:
+        try:
+            resp = requests.get(
+                url,
+                timeout=timeout,
+                headers=headers or {'Accept': 'application/json'},
+                stream=True,
+            )
+        except TypeError:
+            resp = requests.get(
+                url,
+                timeout=timeout,
+                headers=headers or {'Accept': 'application/json'},
+            )
+        resp.raise_for_status()
+
+        resp_headers = getattr(resp, 'headers', None)
+        last_mod_raw = (
+            resp_headers.get('last-modified')
+            if isinstance(resp_headers, dict) or hasattr(resp_headers, 'get')
+            else None
+        )
+        last_modified = _parse_http_last_modified(last_mod_raw)
+
+        content_length = resp_headers.get('content-length') if hasattr(resp_headers, 'get') else None
+        if isinstance(content_length, (str, int)):
+            try:
+                if int(content_length) > max_bytes:
+                    logger.warning('Skipping oversized registry payload (%s bytes) for %s', content_length, url)
+                    return None, None
+            except ValueError:
+                pass
+
+        iter_fn = getattr(resp, 'iter_content', None)
+        if callable(iter_fn):
+            chunks: list[bytes] = []
+            total = 0
+            used_mock_json = False
+            for chunk in iter_fn(chunk_size=65536):
+                if not isinstance(chunk, (bytes, bytearray)):
+                    used_mock_json = True
+                    break
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    logger.warning('Aborted registry response exceeding %s bytes for %s', max_bytes, url)
+                    return None, None
+                chunks.append(bytes(chunk))
+            if not used_mock_json and chunks:
+                data = json.loads(b''.join(chunks).decode('utf-8', errors='replace'))
+                return (data if isinstance(data, dict) else None), last_modified
+
+        data = resp.json()
+        return (data if isinstance(data, dict) else None), last_modified
+    finally:
+        close_fn = getattr(resp, 'close', None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
 def _fetch_npm_metadata(package: str, installed_version: str, timeout: float) -> dict | None:
-    """Fetch package metadata from the public npm registry (fail-open)."""
+    """
+    Fetch package metadata from the lightweight npm `/latest` endpoint (fail-open).
+
+    Supports both `/latest` single-version responses (~2-5 KB) and full packument
+    objects (`dist-tags`, `versions`, `time`) for compatibility.
+    """
     encoded = quote(package, safe='@')
     url = NPM_REGISTRY_URL.format(package=encoded)
     try:
-        resp = requests.get(
-            url,
-            timeout=timeout,
-            headers={'Accept': 'application/json'},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        if not isinstance(data, dict):
+        data, last_modified = _read_bounded_json(url, timeout, headers={'Accept': 'application/json'})
+        if not data:
             return None
     except Exception as exc:
         logger.warning('npm registry lookup failed for %s: %s', package, exc)
         return None
 
-    dist_tags = data.get('dist-tags') or {}
-    latest = dist_tags.get('latest') if isinstance(dist_tags, dict) else None
-    if not isinstance(latest, str) or not latest.strip():
-        latest = None
+    # Full packument format (e.g., cached mocks or explicit packuments)
+    if isinstance(data.get('dist-tags'), dict) or isinstance(data.get('versions'), dict):
+        dist_tags = data.get('dist-tags') or {}
+        latest = dist_tags.get('latest') if isinstance(dist_tags, dict) else None
+        if not isinstance(latest, str) or not latest.strip():
+            latest = None
 
-    time_map = data.get('time') or {}
-    latest_date = time_map.get(latest) if isinstance(time_map, dict) and latest else None
-    if not isinstance(latest_date, str):
-        latest_date = None
+        time_map = data.get('time') or {}
+        latest_date = time_map.get(latest) if isinstance(time_map, dict) and latest else None
+        if not isinstance(latest_date, str):
+            latest_date = last_modified
 
-    versions_map = data.get('versions') or {}
-    latest_meta = versions_map.get(latest) if isinstance(versions_map, dict) and latest else {}
-    if not isinstance(latest_meta, dict):
-        latest_meta = {}
-    installed_meta = (
-        versions_map.get(installed_version)
-        if isinstance(versions_map, dict) and installed_version
-        else {}
-    )
-    if not isinstance(installed_meta, dict):
-        installed_meta = {}
+        versions_map = data.get('versions') or {}
+        latest_meta = versions_map.get(latest) if isinstance(versions_map, dict) and latest else {}
+        if not isinstance(latest_meta, dict):
+            latest_meta = {}
+        installed_meta = (
+            versions_map.get(installed_version)
+            if isinstance(versions_map, dict) and installed_version
+            else {}
+        )
+        if not isinstance(installed_meta, dict):
+            installed_meta = {}
 
-    deprecated_val = (
-        latest_meta.get('deprecated')
-        or data.get('deprecated')
-        or installed_meta.get('deprecated')
-    )
-    deprecated = bool(deprecated_val)
-    license_val = _extract_npm_license(latest_meta.get('license') or data.get('license'))
+        deprecated_val = (
+            latest_meta.get('deprecated')
+            or data.get('deprecated')
+            or installed_meta.get('deprecated')
+        )
+        deprecated = bool(deprecated_val)
+        license_val = _extract_npm_license(latest_meta.get('license') or data.get('license'))
+    else:
+        # Lightweight `/latest` payload
+        latest = data.get('version')
+        if not isinstance(latest, str) or not latest.strip():
+            latest = None
+        deprecated = bool(data.get('deprecated'))
+        license_val = _extract_npm_license(data.get('license'))
+        latest_date = last_modified
 
     return {
         'status': 'ok',
@@ -348,18 +451,12 @@ def _fetch_npm_metadata(package: str, installed_version: str, timeout: float) ->
 
 
 def _fetch_pypi_metadata(package: str, _installed_version: str, timeout: float) -> dict | None:
-    """Fetch package metadata from the public PyPI JSON API (fail-open)."""
+    """Fetch package metadata from the public PyPI JSON API with byte caps (fail-open)."""
     encoded = quote(package, safe='')
     url = PYPI_REGISTRY_URL.format(package=encoded)
     try:
-        resp = requests.get(
-            url,
-            timeout=timeout,
-            headers={'Accept': 'application/json'},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        if not isinstance(data, dict):
+        data, _ = _read_bounded_json(url, timeout, headers={'Accept': 'application/json'})
+        if not data:
             return None
     except Exception as exc:
         logger.warning('PyPI registry lookup failed for %s: %s', package, exc)
@@ -619,8 +716,10 @@ def _build_markdown_report(
             )
     elif counts['totalPackages'] > 0:
         lines.extend(['', 'All analyzed dependencies are up to date with no known issues.'])
+    elif manifests_analyzed == 0:
+        lines.extend(['', 'No supported dependency manifests were found in this repository.'])
     else:
-        lines.extend(['', 'No supported dependencies found in analyzed manifests.'])
+        lines.extend(['', 'Supported manifests were inspected, but no versioned packages were found.'])
 
     return '\n'.join(lines)
 
@@ -650,16 +749,18 @@ def analyze_repo_dependencies(
     *,
     manifests_capped: bool = False,
     max_packages: int = 150,
-    global_budget_sec: float = 25.0,
+    global_budget_sec: float = 15.0,
     request_timeout_sec: float = 4.0,
-    max_workers: int = 8,
+    max_workers: int = 3,
+    progress_cb: Callable[[int, str, str], None] | None = None,
 ) -> dict:
     """
     Analyze repository dependency health across parsed manifest files.
 
-    Queries npm and PyPI registries concurrently using a 24h Redis pipeline
-    cache, runs OSV.dev batch vulnerability lookups, computes version deltas,
-    maintenance age, license hygiene, risk ranking, and a 0-100 health score.
+    Queries slim npm `/latest` and PyPI JSON endpoints concurrently (max 3 workers,
+    4 MB response cap, 24h Redis pipeline cache, 15s default budget), runs OSV.dev
+    batch vulnerability lookups, emits incremental progress updates, and returns
+    partial results rather than failing if the time budget is exceeded.
     """
     start_time = time.monotonic()
     deadline = start_time + max(0.0, global_budget_sec)
@@ -702,18 +803,28 @@ def analyze_repo_dependencies(
             'unknownLicenseCount': 0,
             'unavailableCount': 0,
         }
+        empty_msg = (
+            None
+            if manifests_analyzed > 0
+            else (
+                'No supported dependency manifests (package.json, package-lock.json, '
+                'requirements.txt, pyproject.toml, poetry.lock) found.'
+            )
+        )
         return {
             'healthScore': 100,
             'grade': 'A',
             'counts': empty_counts,
             'packages': [],
             'dependencyStatus': 'ok',
-            'dependencyMessage': None,
+            'dependencyMessage': empty_msg,
             'manifestsAnalyzed': manifests_analyzed,
             'manifestsCapped': manifests_capped,
             'packagesCapped': packages_capped,
             'capNotice': cap_notice,
             'budgetExceeded': False,
+            'partial': bool(manifests_capped),
+            'partialMessage': cap_notice,
             'scanTimeMs': elapsed_ms,
             'markdownReport': _build_markdown_report(
                 health_score=100,
@@ -733,8 +844,16 @@ def analyze_repo_dependencies(
 
     budget_exceeded = False
     to_cache: list[tuple[dict, dict]] = []
+    total_pkgs = len(packages)
+    checked_done = len(registry_by_idx)
+
+    def _emit_check_progress(done_count: int) -> None:
+        if progress_cb and total_pkgs > 0:
+            pct = 55 + int(min(15, round((done_count / total_pkgs) * 15)))
+            progress_cb(pct, 'analyzing', f'Checking {done_count} of {total_pkgs} packages...')
 
     if miss_indices:
+        _emit_check_progress(checked_done)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             budget_exceeded = True
@@ -742,6 +861,7 @@ def analyze_repo_dependencies(
             worker_count = max(1, min(max_workers, len(miss_indices)))
             pool = ThreadPoolExecutor(max_workers=worker_count)
             future_to_idx: dict = {}
+            last_progress_at = checked_done
             try:
                 per_req_timeout = min(request_timeout_sec, max(0.1, remaining))
                 future_to_idx = {
@@ -754,6 +874,10 @@ def analyze_repo_dependencies(
                     if meta and meta.get('status') == 'ok':
                         registry_by_idx[idx] = meta
                         to_cache.append((packages[idx], meta))
+                    checked_done += 1
+                    if checked_done - last_progress_at >= 5 or checked_done == total_pkgs:
+                        last_progress_at = checked_done
+                        _emit_check_progress(checked_done)
                     if time.monotonic() >= deadline:
                         budget_exceeded = True
                         break
@@ -788,6 +912,12 @@ def analyze_repo_dependencies(
             osv_status = 'unavailable'
             osv_message = 'Dependency scan budget exceeded'
         else:
+            if progress_cb:
+                progress_cb(
+                    72,
+                    'checking_advisories',
+                    f'Checking {len(osv_packages)} packages against OSV.dev advisories...',
+                )
             osv_timeout = min(max(request_timeout_sec, 5.0), max(0.5, remaining_for_osv))
             osv_findings, osv_status, osv_message = query_osv_batch(osv_packages, timeout=osv_timeout)
 
@@ -913,6 +1043,19 @@ def analyze_repo_dependencies(
         dependency_status = 'ok'
         dependency_message = None
 
+    checked_ok_count = counts['totalPackages'] - counts['unavailableCount']
+    is_partial = bool(budget_exceeded or packages_capped or manifests_capped or dependency_status == 'partial')
+    partial_message = None
+    if budget_exceeded:
+        partial_message = (
+            f'Scanned {checked_ok_count} of {counts["totalPackages"]} packages; '
+            'results truncated to stay within the free limit.'
+        )
+    elif cap_notice:
+        partial_message = cap_notice
+    elif dependency_status == 'partial':
+        partial_message = dependency_message
+
     elapsed_ms = round((time.monotonic() - start_time) * 1000, 2)
     markdown_report = _build_markdown_report(
         health_score=health_score,
@@ -938,6 +1081,8 @@ def analyze_repo_dependencies(
         'packagesCapped': packages_capped,
         'capNotice': cap_notice,
         'budgetExceeded': budget_exceeded,
+        'partial': is_partial,
+        'partialMessage': partial_message,
         'scanTimeMs': elapsed_ms,
         'markdownReport': markdown_report,
     }
