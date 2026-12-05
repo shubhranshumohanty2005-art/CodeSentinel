@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 BREAKING_CHANGE_CACHE_TTL = 3600  # 1 hour
 MAX_DIFF_CHARS = 1_000_000
+MAX_CALLER_FILE_CHARS = 250_000
 
 _AI_UNAVAILABLE_MESSAGE = (
     'AI summary is temporarily unavailable (rate limit or quota reached). '
@@ -173,7 +174,8 @@ def analyze_pr(
         target_ref = base_sha if ref == 'base' else (ref or head_sha)
         try:
             data = gh.get_file_content(token, owner, repo, path, ref=target_ref)
-            return (data or {}).get('decoded_content') or ''
+            content = (data or {}).get('decoded_content') or ''
+            return content[:MAX_CALLER_FILE_CHARS] if len(content) > MAX_CALLER_FILE_CHARS else content
         except (gh.GitHubTokenExpiredError, gh.GitHubRateLimitError):
             raise
         except Exception as exc:

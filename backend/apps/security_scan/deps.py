@@ -1009,12 +1009,50 @@ def _attach_package_context(pkg: dict, vulns: list[dict]) -> list[dict]:
     return findings
 
 
+MAX_OSV_BATCH_SIZE = 500
+MAX_OSV_QUERY_PACKAGES = 1000
+MAX_OSV_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def _read_bounded_osv_json(resp, max_bytes: int = MAX_OSV_RESPONSE_BYTES) -> dict:
+    """Parse an OSV HTTP JSON response within a strict byte ceiling."""
+    headers = getattr(resp, 'headers', None)
+    cl = headers.get('content-length') if hasattr(headers, 'get') else None
+    if isinstance(cl, (str, int)):
+        try:
+            if int(cl) > max_bytes:
+                raise ValueError(f'OSV payload too large ({cl} bytes)')
+        except ValueError as exc:
+            if 'OSV payload too large' in str(exc):
+                raise
+
+    iter_fn = getattr(resp, 'iter_content', None)
+    if callable(iter_fn):
+        chunks: list[bytes] = []
+        total = 0
+        used_mock = False
+        for chunk in iter_fn(chunk_size=65536):
+            if not isinstance(chunk, (bytes, bytearray)):
+                used_mock = True
+                break
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError('OSV payload exceeded maximum byte budget')
+            chunks.append(bytes(chunk))
+        if not used_mock and chunks:
+            return json.loads(b''.join(chunks).decode('utf-8', errors='replace'))
+
+    return resp.json()
+
+
 def query_osv_batch(packages: list[dict], timeout: float = 5.0) -> tuple[list[dict], str, str | None]:
     """
     Query OSV.dev for known vulnerabilities across extracted packages.
 
-    Uses Redis pipeline caching (``osv:v1:{ecosystem}:{package}:{version}``, 24h TTL)
-    and fails open on any OSV network, HTTP, or timeout error.
+    Uses Redis pipeline caching (``osv:v1:{ecosystem}:{package}:{version}``, 24h TTL),
+    bounds batch sizes/payloads for 512 MB instances, and fails open cleanly.
     """
     unique_packages = deduplicate_packages(packages)
     if not unique_packages:
@@ -1033,25 +1071,42 @@ def query_osv_batch(packages: list[dict], timeout: float = 5.0) -> tuple[list[di
     if not miss_indices:
         return findings, 'ok', None
 
-    queries = [
-        {
-            'package': {
-                'ecosystem': unique_packages[idx]['ecosystem'],
-                'name': unique_packages[idx]['package'],
-            },
-            'version': unique_packages[idx]['version'],
-        }
-        for idx in miss_indices
-    ]
+    osv_truncated = len(miss_indices) > MAX_OSV_QUERY_PACKAGES
+    target_miss_indices = miss_indices[:MAX_OSV_QUERY_PACKAGES]
+    results: list[dict] = []
 
-    try:
-        resp = requests.post(OSV_BATCH_URL, json={'queries': queries}, timeout=timeout)
-        resp.raise_for_status()
-        payload = resp.json()
-        results = payload.get('results') or []
-    except Exception as exc:
-        logger.warning('OSV batch query failed (fail-open): %s', exc)
-        return findings, 'unavailable', 'Dependency check unavailable'
+    for start in range(0, len(target_miss_indices), MAX_OSV_BATCH_SIZE):
+        batch_indices = target_miss_indices[start:start + MAX_OSV_BATCH_SIZE]
+        queries = [
+            {
+                'package': {
+                    'ecosystem': unique_packages[idx]['ecosystem'],
+                    'name': unique_packages[idx]['package'],
+                },
+                'version': unique_packages[idx]['version'],
+            }
+            for idx in batch_indices
+        ]
+        resp = None
+        try:
+            try:
+                resp = requests.post(OSV_BATCH_URL, json={'queries': queries}, timeout=timeout, stream=True)
+            except TypeError:
+                resp = requests.post(OSV_BATCH_URL, json={'queries': queries}, timeout=timeout)
+            resp.raise_for_status()
+            payload = _read_bounded_osv_json(resp)
+            batch_results = payload.get('results') or []
+            results.extend(batch_results)
+        except Exception as exc:
+            logger.warning('OSV batch query failed (fail-open): %s', exc)
+            return findings, 'unavailable', 'Dependency check unavailable'
+        finally:
+            close_fn = getattr(resp, 'close', None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     # Collect unique minimal vulnerability IDs that need detail enrichment
     detail_ids: list[str] = []
@@ -1075,7 +1130,7 @@ def query_osv_batch(packages: list[dict], timeout: float = 5.0) -> tuple[list[di
                     details_by_id[vid] = detail
 
     cache_entries: list[tuple[dict, list[dict]]] = []
-    for pos, pkg_idx in enumerate(miss_indices):
+    for pos, pkg_idx in enumerate(target_miss_indices):
         pkg = unique_packages[pkg_idx]
         raw_vulns = (results[pos] if pos < len(results) else {}).get('vulns') or []
         normalized_vulns: list[dict] = []
@@ -1089,4 +1144,6 @@ def query_osv_batch(packages: list[dict], timeout: float = 5.0) -> tuple[list[di
         findings.extend(_attach_package_context(pkg, normalized_vulns))
 
     _write_cached_vulns(cache_entries)
+    if osv_truncated:
+        return findings, 'partial', f'Checked {MAX_OSV_QUERY_PACKAGES} of {len(miss_indices)} dependencies via OSV.'
     return findings, 'ok', None

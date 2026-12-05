@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 def error_payload_from_exception(exc, uid=None):
     """Translate known domain exceptions into `(payload_dict, http_status, headers)`."""
     from apps.github_integration.github_client import (
+        GitHubAPIError,
         GitHubTokenExpiredError,
         GitHubRateLimitError,
         GitHubOrgRestrictionError,
@@ -49,6 +50,9 @@ def error_payload_from_exception(exc, uid=None):
             'retry_after': exc.retry_after,
             'reset_at': exc.reset_at,
         }, 429, headers
+
+    if isinstance(exc, GitHubAPIError):
+        return {'error': str(exc), 'code': exc.code}, exc.status_code, {}
 
     if isinstance(exc, AIRateLimitError):
         headers = {'Retry-After': str(exc.retry_after)}

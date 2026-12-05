@@ -118,6 +118,13 @@ def _raise_github_error(response):
             status_code=404,
         )
 
+    if response.status_code == 422:
+        raise GitHubAPIError(
+            body_text or 'GitHub could not process this PR diff or repository reference (too large or invalid).',
+            status_code=422,
+            code='GITHUB_UNPROCESSABLE',
+        )
+
     response.raise_for_status()
 
 _session_lock = threading.Lock()
@@ -275,8 +282,8 @@ def get_pull_request(token, owner, repo, pr_number):
     return _cached_get(url, token)
 
 
-def get_pr_diff(token, owner, repo, pr_number):
-    """Get the diff of a pull request."""
+def get_pr_diff(token, owner, repo, pr_number, max_bytes=2 * 1024 * 1024):
+    """Get the diff of a pull request with a bounded streaming download cap."""
     url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}"
     headers = {
         "Authorization": f"token {token}",
@@ -284,9 +291,33 @@ def get_pr_diff(token, owner, repo, pr_number):
     }
     session = get_session()
     with timed('github_api', desc=f"/repos/{owner}/{repo}/pulls/{pr_number} diff"):
-        response = session.get(url, headers=headers, timeout=30)
-    _raise_github_error(response)
-    return response.text
+        response = session.get(url, headers=headers, timeout=30, stream=True)
+        try:
+            _raise_github_error(response)
+            iter_fn = getattr(response, 'iter_content', None)
+            if callable(iter_fn):
+                chunks = []
+                total = 0
+                for chunk in iter_fn(chunk_size=65536):
+                    if not isinstance(chunk, (bytes, bytearray)):
+                        return response.text
+                    if not chunk:
+                        continue
+                    remaining = max_bytes - total
+                    if remaining <= 0:
+                        break
+                    if len(chunk) > remaining:
+                        chunks.append(bytes(chunk[:remaining]))
+                        break
+                    chunks.append(bytes(chunk))
+                    total += len(chunk)
+                if chunks:
+                    return b"".join(chunks).decode("utf-8", errors="replace")
+            return response.text
+        finally:
+            close_fn = getattr(response, 'close', None)
+            if callable(close_fn):
+                close_fn()
 
 
 def get_pr_files(token, owner, repo, pr_number):

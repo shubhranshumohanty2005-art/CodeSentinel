@@ -97,6 +97,8 @@ _SKIP_CONFIG_PREFIXES = (
 _PY_EXTENSIONS = ('.py',)
 _JSTS_EXTENSIONS = ('.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs')
 _CODE_EXTENSIONS = _PY_EXTENSIONS + _JSTS_EXTENSIONS
+_IDENTIFIER_RE = re.compile(r'[A-Za-z_$][A-Za-z0-9_$]*')
+_MAX_TEST_FILE_CHARS = 500_000
 
 
 @dataclass
@@ -1188,18 +1190,33 @@ def analyze_pr_coverage_gaps(
                 logger.warning('Failed to fetch repo test file %s: %s', tpath, type(exc).__name__)
                 content = None
             if isinstance(content, str):
+                if len(content) > _MAX_TEST_FILE_CHARS:
+                    content = content[:_MAX_TEST_FILE_CHARS]
+                    truncated = True
                 fetched_repo_tests[tpath] = content
 
     all_loaded_tests: dict[str, str] = {}
     all_loaded_tests.update(pr_test_contents)
     all_loaded_tests.update(fetched_repo_tests)
 
+    # Single-pass identifier indexing avoids O(N_funcs * N_files * len(file)) regex backtracking under 0.1 CPU.
+    test_tokens_by_file: dict[str, set[str]] = {}
+    for tpath, content in all_loaded_tests.items():
+        if time.monotonic() - start_time >= time_budget_sec:
+            truncated = True
+            break
+        capped_content = content[:_MAX_TEST_FILE_CHARS] if len(content) > _MAX_TEST_FILE_CHARS else content
+        if len(content) > _MAX_TEST_FILE_CHARS:
+            truncated = True
+        test_tokens_by_file[tpath] = set(_IDENTIFIER_RE.findall(capped_content))
+
     function_results: list[dict] = []
     for func in extracted_funcs:
-        name_pattern = re.compile(rf'\b{re.escape(func.name)}\b')
+        if time.monotonic() - start_time >= time_budget_sec and not test_tokens_by_file:
+            truncated = True
         matched_loaded = [
-            tpath for tpath, content in all_loaded_tests.items()
-            if name_pattern.search(content)
+            tpath for tpath, tokens in test_tokens_by_file.items()
+            if func.name in tokens
         ]
 
         matching_pr_module_tests = [
