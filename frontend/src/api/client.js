@@ -310,6 +310,67 @@ export function getHealthReport(repoId) {
   return apiClient.get(`/agents/repo-health/report/${repoId}/`);
 }
 
+// ── Dependency Health ─────────────────────────────────
+export function runDepHealth(repo, branch, opts) {
+  const normalizedBranch = typeof branch === 'string' ? branch.trim() : branch;
+  const payload = withAiConsent(
+    {
+      repo,
+      branch: normalizedBranch || undefined,
+      include_ai: opts?.includeAi ?? true,
+    },
+    opts
+  );
+  if (opts?.onProgress) {
+    return streamPost('/dep-health/', payload, opts);
+  }
+  return apiClient.post('/dep-health/', payload);
+}
+
+export function getDepHealthReport(repoId) {
+  return apiClient.get(`/dep-health/report/${repoId}/`);
+}
+
+// ── Coverage Gaps ─────────────────────────────────────
+export function runCoverageGaps(repo, prNumber, opts) {
+  const payload = withAiConsent(
+    {
+      repo,
+      pr_number: prNumber,
+      include_ai: opts?.includeAi ?? true,
+    },
+    opts
+  );
+  if (opts?.onProgress) {
+    return streamPost('/coverage-gaps/', payload, opts);
+  }
+  return apiClient.post('/coverage-gaps/', payload);
+}
+
+export function getCoverageGapReport(repoId, prNumber) {
+  return apiClient.get(`/coverage-gaps/report/${repoId}/${prNumber}/`);
+}
+
+// ── Breaking Changes ──────────────────────────────────
+export function runBreakingChanges(repo, prNumber, opts) {
+  const payload = withAiConsent(
+    {
+      repo,
+      pr_number: prNumber,
+      include_ai: opts?.includeAi ?? true,
+    },
+    opts
+  );
+  if (opts?.onProgress) {
+    return streamPost('/breaking-changes/', payload, opts);
+  }
+  return apiClient.post('/breaking-changes/', payload);
+}
+
+export function getBreakingChangeReport(repoId, prNumber) {
+  return apiClient.get(`/breaking-changes/report/${repoId}/${prNumber}/`);
+}
+
 // ── Data Management ───────────────────────────────────
 export function downloadMyData() {
   return apiClient.get('/auth/data/download/');

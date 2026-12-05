@@ -16,9 +16,12 @@ import { preloadRoute } from '../utils/routePreload';
 const tools = [
   { to: '/pr-review', icon: '🔍', title: 'PR Reviewer', description: 'Analyze pull requests for bugs, style, and security issues', color: '#00D4FF' },
   { to: '/security-scan', icon: '🔐', title: 'Security Scanner', description: 'Scan PRs for exposed secrets, risky patterns, and dependency CVEs', color: '#EF4444' },
+  { to: '/dependency-health', icon: '📦', title: 'Dependency Health', description: 'Audit manifests for CVEs, outdated packages, and maintenance risks', color: '#06B6D4' },
+  { to: '/coverage-gaps', icon: '🧪', title: 'PR Coverage Gaps', description: 'Detect changed functions in a PR that lack matching unit tests', color: '#EC4899' },
+  { to: '/breaking-changes', icon: '⚠️', title: 'Breaking Changes', description: 'Catch removed exports, signature breaks, and API contract changes', color: '#F97316' },
   { to: '/docs', icon: '📝', title: 'Docs & Changelog', description: 'Generate README sections and changelog entries', color: '#8B5CF6' },
   { to: '/bug-triage', icon: '🐛', title: 'Bug Triage', description: 'Smart issue labeling, severity, and owner suggestion', color: '#F59E0B' },
-  { to: '/test-scaffold', icon: '🧪', title: 'Test Generator', description: 'Scaffold unit tests in your existing framework', color: '#10B981' },
+  { to: '/test-scaffold', icon: '🧬', title: 'Test Generator', description: 'Scaffold unit tests in your existing framework', color: '#10B981' },
 ];
 
 export default function Dashboard() {

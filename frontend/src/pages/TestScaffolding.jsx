@@ -1,4 +1,5 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { ProgressBar } from '../components/shared/Loader';
@@ -11,15 +12,24 @@ import { generateTests, commitTest } from '../api/client';
 import { useJobStatus } from '../hooks/useJobStatus';
 import { useRepos } from '../hooks/useRepos';
 import { useAiConsent } from '../hooks/useAiConsent';
+import { parseTestScaffoldSearchParams } from '../utils/featureHelpers';
 
 export default function TestScaffolding() {
   const { repos, loading: reposLoading, error: reposError, errorDetails: reposErrorDetails, fetchRepos } = useRepos();
   const { consented, consentRecord, setConsented } = useAiConsent();
   const consentRef = useRef(null);
+  const [searchParams] = useSearchParams();
 
-  const [repo, setRepo] = useState('');
-  const [filePath, setFilePath] = useState('');
-  const [functionName, setFunctionName] = useState('');
+  const [repo, setRepo] = useState(() => parseTestScaffoldSearchParams(searchParams).repo);
+  const [filePath, setFilePath] = useState(() => parseTestScaffoldSearchParams(searchParams).filePath);
+  const [functionName, setFunctionName] = useState(() => parseTestScaffoldSearchParams(searchParams).functionName);
+
+  useEffect(() => {
+    const next = parseTestScaffoldSearchParams(searchParams);
+    if (next.repo) setRepo(next.repo);
+    if (next.filePath) setFilePath(next.filePath);
+    if (next.functionName) setFunctionName(next.functionName);
+  }, [searchParams]);
   const [fieldErrors, setFieldErrors] = useState({});
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);

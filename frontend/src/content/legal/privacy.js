@@ -20,9 +20,11 @@ export const privacyContent = {
 
 **GitHub profile & repository metadata** — Your GitHub username, repository names, descriptions, and branch names (accessed via minimal \`read:user\` + \`public_repo\` OAuth scopes by default, or \`repo\` only if you explicitly choose private repository access).
 
-**Code content sent for analysis** — Pull request diffs, code snippets, file contents, commit messages, and issue descriptions that you submit to our six tools (PR Review, Security Scanner, Docs & Changelog Generator, Bug Triage, Test Generator, and Repo Health Agent).
+**Code content sent for analysis** — Pull request diffs, code snippets, file contents, dependency manifests, commit messages, and issue descriptions that you submit to our nine tools (PR Review, Security Scanner, Dependency Health Report, Test Coverage Gap Finder, Breaking Change Detector, Docs & Changelog Generator, Bug Triage, Test Generator, and Repo Health Agent).
 
 **Security Scanner (\`/security-scan\`) & zero-raw-secret guarantee** — The Security Scanner reads pull request diffs, checks added lines for hardcoded secrets and risky code patterns, and parses changed dependency manifests/lockfiles (\`package.json\`, \`package-lock.json\`, \`requirements.txt\`, \`pyproject.toml\`, \`poetry.lock\`) to query public vulnerability advisories. **CodeSentinel never stores, logs, caches, or transmits raw secrets**: any detected secret is masked immediately in memory to its first 4 and last 2 characters (e.g., \`AKIA******XY\`) before caching, Firestore persistence, server logging, or AI requests. Only masked/redacted snippets are sent to AI providers.
+
+**Dependency Health Report (\`/dependency-health\`), Test Coverage Gap Finder (\`/coverage-gaps\`), and Breaking Change Detector (\`/breaking-changes\`)** — These features read repository files/manifests and pull request diffs, mask/redact secrets so only short redacted code snippets (secrets masked/removed) are sent to AI providers, check public package names and versions against **OSV.dev** and the public **npm** (\`https://registry.npmjs.org\`) and **PyPI** (\`https://pypi.org\`) registries, and store only summaries and counts scoped by your \`uid\` in Firestore.
 
 **Usage logs** — Timestamps of tool invocations, which AI provider served each request, and error logs.
 
@@ -33,7 +35,7 @@ export const privacyContent = {
       title: '3. How We Use Your Data',
       body: `We use the data we collect to:
 
-- **Run the six CodeSentinel tools** — PR Review, Security Scanner, Docs & Changelog Generation, Bug Triage, Test Scaffolding, and Repo Health analysis.
+- **Run the nine CodeSentinel tools** — PR Review, Security Scanner, Dependency Health Report, Test Coverage Gap Finder, Breaking Change Detector, Docs & Changelog Generation, Bug Triage, Test Scaffolding, and Repo Health analysis.
 - **Improve the service** — Aggregate, anonymised usage statistics help us identify performance bottlenecks and prioritise features.
 - **Security and abuse prevention** — We log access patterns to detect and block malicious activity.
 - **Communicate with you** — Service announcements, security alerts, and (only with your opt-in consent) product updates.`,
@@ -61,12 +63,14 @@ export const privacyContent = {
 | Upstash Redis | Short-lived repository lists, encrypted token cache, rate-limit counters | Ephemeral caching & rate limiting (fails open on quota) | [Upstash Privacy](https://upstash.com/trust/privacy.pdf) |
 | GitHub API | OAuth token, repo metadata, PRs, issues | Source code access | [Link](${C.githubPrivacyUrl}) |
 | OSV.dev (Open Source Vulnerabilities) | Public package ecosystem, package name, and version only (no source code, PR diffs, or secrets) | Dependency CVE/GHSA advisory lookup via \`https://api.osv.dev/v1/querybatch\` | [OSV.dev](https://osv.dev) / [Google Privacy](${C.googlePrivacyUrl}) |
+| npm Registry | Public npm package name and version only (no source code, PR diffs, or secrets) | Public package release, deprecation, and license metadata lookup via \`https://registry.npmjs.org\` | [npm Terms](https://docs.npmjs.com/policies/terms) / [GitHub Privacy](${C.githubPrivacyUrl}) |
+| PyPI (Python Package Index) | Public PyPI package name and version only (no source code, PR diffs, or secrets) | Public package release, deprecation/yanked, and license metadata lookup via \`https://pypi.org\` | [PyPI Privacy](https://pypi.org/policy/privacy/) / [PyPI Terms](https://pypi.org/policy/terms-of-use/) |
 | NVIDIA NIM | Code snippets, PR diffs (primary AI provider; secrets masked first) | AI-powered analysis | [Link](${C.nvidiaPrivacyUrl}) |
 | Google Gemini | Code snippets, PR diffs (fallback #1; secrets masked first) | AI-powered analysis | [Link](${C.googlePrivacyUrl}) |
 | Groq | Code snippets, PR diffs (fallback #2; secrets masked first) | AI-powered analysis | [Link](${C.groqPrivacyUrl}) |
 | Sentry (optional) | PII-scrubbed stack traces, hashed user ID | Error diagnostics & stability monitoring | [Sentry Privacy](https://sentry.io/privacy/) |
 
-**Important:** When you use any CodeSentinel tool, the relevant code content (PR diffs, file snippets, issue descriptions) is sent to one of the AI providers listed above for processing. The AI provider chain is NVIDIA NIM → Gemini → Groq; only one provider processes each request. For the Security Scanner, raw secrets are masked immediately to first 4 + last 2 characters before caching, persistence, logging, or AI calls—only masked/redacted snippets are sent to AI providers, and **OSV.dev** receives only public package ecosystem, name, and version queries (never source code, PR diffs, or secrets).`,
+**Important:** When you use any CodeSentinel tool, the relevant code content (PR diffs, file snippets, issue descriptions) is sent to one of the AI providers listed above for processing. The AI provider chain is NVIDIA NIM → Gemini → Groq; only one provider processes each request. For the Security Scanner, Dependency Health Report, Test Coverage Gap Finder, and Breaking Change Detector, raw secrets are masked/removed immediately before caching, persistence, logging, or AI calls—only short redacted code snippets (secrets masked/removed) are sent to AI providers, and **OSV.dev**, **npm Registry** (\`https://registry.npmjs.org\`), and **PyPI** (\`https://pypi.org\`) receive only public package ecosystem, name, and version queries (never source code, PR diffs, or secrets).`,
     },
     {
       id: 'storage-retention',
@@ -75,7 +79,7 @@ export const privacyContent = {
 
 **Retention periods:**
 - Account profile data: retained while your account is active, deleted within ${C.deletionResponseDays} days of an account deletion request.
-- PR reviews, security scan reports (containing only masked secret previews, never raw secrets), docs, triage results, and test scaffolds: retained for ${C.reviewRetentionDays} days, then automatically purged.
+- PR reviews, security scan reports (containing only masked secret previews, never raw secrets), dependency health reports, coverage gap reports, breaking change reports (summaries and counts scoped by \`uid\`), docs, triage results, and test scaffolds: retained for ${C.reviewRetentionDays} days, then automatically purged.
 - Server logs: retained for ${C.logsRetentionDays} days.
 
 **Backups:** Firestore data is backed up via Google Cloud's automatic replication. We do not maintain separate long-term backup archives of user-generated content.`,
@@ -113,7 +117,7 @@ To exercise any right, email ${C.contactEmail} or use the in-app controls on the
 - Firebase ID tokens are verified on every API request via server-side middleware.
 - API keys are stored in server-side environment variables and never exposed in the frontend bundle.
 - Content-Security-Policy headers restrict script execution sources.
-- Security Scanner masks detected secrets immediately to first 4 + last 2 characters and never stores, logs, caches, or sends raw secrets.`,
+- Security Scanner, Dependency Health Report, Test Coverage Gap Finder, and Breaking Change Detector redact/mask detected secrets immediately (e.g., first 4 + last 2 characters), never store, log, cache, or transmit raw secrets, send only short redacted code snippets to AI providers, and store only summaries and counts scoped by \`uid\`.`,
     },
     {
       id: 'changes',

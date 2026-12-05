@@ -8,12 +8,17 @@ const navLinks = [
   { to: '/dashboard', label: 'Dashboard', icon: '📊' },
   { to: '/pr-review', label: 'PR Review', icon: '🔍' },
   { to: '/security-scan', label: 'Security Scan', icon: '🔐' },
+  { to: '/dependency-health', label: 'Dep Health', icon: '📦' },
+  { to: '/coverage-gaps', label: 'Coverage Gaps', icon: '🧪' },
+  { to: '/breaking-changes', label: 'Breaking Changes', icon: '⚠️' },
   { to: '/docs', label: 'Docs & Changelog', icon: '📝' },
   { to: '/bug-triage', label: 'Bug Triage', icon: '🐛' },
-  { to: '/test-scaffold', label: 'Test Generator', icon: '🧪' },
+  { to: '/test-scaffold', label: 'Test Generator', icon: '🧬' },
   { to: '/connect-repo', label: 'Repositories', icon: '📁' },
   { to: '/settings', label: 'Settings', icon: '⚙️' },
 ];
+
+const desktopToolLinks = navLinks.slice(0, 9);
 
 export default function Navbar() {
   const { user, logout } = useAuth();
@@ -35,20 +40,20 @@ export default function Navbar() {
             </Link>
 
             {/* Desktop nav */}
-            <div className="hidden md:flex items-center gap-1">
-              {navLinks.slice(0, 6).map((link) => (
+            <div className="hidden md:flex items-center gap-1 overflow-x-auto mx-3 py-1">
+              {desktopToolLinks.map((link) => (
                 <Link
                   key={link.to}
                   to={link.to}
                   onMouseEnter={() => preloadRoute(link.to)}
                   onFocus={() => preloadRoute(link.to)}
-                  className={`px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
+                  className={`px-2.5 py-1.5 rounded-lg text-xs lg:text-sm font-medium whitespace-nowrap transition-colors shrink-0 ${
                     location.pathname === link.to
                       ? 'bg-accent/10 text-accent'
                       : 'text-white/60 hover:text-white hover:bg-white/5'
                   }`}
                 >
-                  <span className="mr-1.5">{link.icon}</span>
+                  <span className="mr-1">{link.icon}</span>
                   {link.label}
                 </Link>
               ))}
@@ -94,7 +99,7 @@ export default function Navbar() {
             animate={{ x: 0 }}
             exit={{ x: '100%' }}
             transition={{ type: 'spring', damping: 25 }}
-            className="fixed inset-y-0 right-0 w-72 z-50 glass-card rounded-none border-r-0 border-y-0 pt-20 px-4 md:hidden"
+            className="fixed inset-y-0 right-0 w-72 z-50 glass-card rounded-none border-r-0 border-y-0 pt-20 pb-6 px-4 overflow-y-auto md:hidden"
           >
             <div className="flex flex-col gap-1">
               {navLinks.map((link) => (
