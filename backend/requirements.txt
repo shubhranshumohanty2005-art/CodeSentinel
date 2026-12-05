@@ -3,7 +3,7 @@ djangorestframework==3.18.3
 django-cors-headers==4.9.0
 gunicorn==27.0.1
 firebase-admin==6.8.0
-google-genai==1.20.0
+google-genai==3.6.1
 openai==3.63.0
 groq==1.7.0
 cryptography==51.0.1
