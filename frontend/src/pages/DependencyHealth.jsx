@@ -129,7 +129,8 @@ export default function DependencyHealth() {
     return [];
   }, [report]);
 
-  const handleCheck = async () => {
+  const handleCheck = async ({ isRetry = false } = {}) => {
+    setError(null);
     const nextErrors = {};
     if (!repo) {
       nextErrors.repo = 'Please select a repository from the dropdown.';
@@ -149,7 +150,6 @@ export default function DependencyHealth() {
 
     setFieldErrors({});
     setLoading(true);
-    setError(null);
     setCopyMsg(null);
     setCopiedReport(false);
     setReport(null);
@@ -159,7 +159,8 @@ export default function DependencyHealth() {
       const res = await runDepHealth(repo, branch.trim(), {
         includeAi,
         consent: includeAi ? consentRecord : null,
-        onProgress: (p) => setStreamStatus(p),
+        refreshToken: isRetry,
+        onProgress: (p) => setStreamStatus((prev) => ({ ...(prev || {}), ...p })),
       });
       setReport(res.data.report || res.data);
       setCheckedRepo(repo);
@@ -284,7 +285,7 @@ export default function DependencyHealth() {
 
         <button
           type="button"
-          onClick={handleCheck}
+          onClick={() => handleCheck({ isRetry: false })}
           disabled={loading}
           className="btn-accent mt-4 disabled:opacity-50"
         >
@@ -306,21 +307,23 @@ export default function DependencyHealth() {
       {/* Error */}
       {error && (
         <div className="mb-6">
-          <ErrorNotice error={error} onRetry={handleCheck} />
+          <ErrorNotice error={error} onRetry={() => handleCheck({ isRetry: true })} />
         </div>
       )}
 
       {/* Results */}
       {report && (
         <div className="space-y-6">
-          {(report.packagesCapped || report.manifestsCapped) && (
+          {(report.partial || report.packagesCapped || report.manifestsCapped) && (
             <div
               role="status"
               className="p-4 rounded-xl border border-amber-400/30 bg-amber-500/10 text-amber-200 text-sm"
             >
               <strong className="font-semibold">Partial dependency scan</strong> —{' '}
-              {report.manifestsCapped && 'Manifest limit reached. '}
-              {report.packagesCapped && 'Package audit cap reached; showing highest-priority dependencies.'}
+              {report.partialMessage ||
+                (report.manifestsCapped || report.packagesCapped
+                  ? `${report.manifestsCapped ? 'Manifest limit reached. ' : ''}${report.packagesCapped ? 'Package audit cap reached; showing highest-priority dependencies.' : ''}`
+                  : 'Scan results are partial to stay within free-tier limits.')}
             </div>
           )}
 

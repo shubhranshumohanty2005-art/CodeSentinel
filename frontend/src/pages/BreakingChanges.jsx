@@ -74,7 +74,8 @@ export default function BreakingChanges() {
   const migrationSteps = Array.isArray(report?.aiSummary?.migrationSteps) ? report.aiSummary.migrationSteps : [];
   const semverBump = report?.aiSummary?.semverBump || report?.aiSummary?.recommendedBump || report?.semverBump || '';
 
-  const handleDetect = async () => {
+  const handleDetect = async ({ isRetry = false } = {}) => {
+    setError(null);
     const nextErrors = {};
     if (!repo) {
       nextErrors.repo = 'Please select a repository from the dropdown.';
@@ -99,7 +100,6 @@ export default function BreakingChanges() {
     const parsedPr = parseInt(prNumber.trim(), 10);
     setFieldErrors({});
     setLoading(true);
-    setError(null);
     setCopyMsg(null);
     setCopiedReport(false);
     setReport(null);
@@ -109,7 +109,8 @@ export default function BreakingChanges() {
       const res = await runBreakingChanges(repo, parsedPr, {
         includeAi,
         consent: includeAi ? consentRecord : null,
-        onProgress: (p) => setStreamStatus(p),
+        refreshToken: isRetry,
+        onProgress: (p) => setStreamStatus((prev) => ({ ...(prev || {}), ...p })),
       });
       setReport(res.data.report || res.data);
       setScannedTarget({ repo, prNumber: parsedPr });
@@ -235,7 +236,7 @@ export default function BreakingChanges() {
 
         <button
           type="button"
-          onClick={handleDetect}
+          onClick={() => handleDetect({ isRetry: false })}
           disabled={loading}
           className="btn-accent mt-4 disabled:opacity-50"
         >
@@ -257,13 +258,22 @@ export default function BreakingChanges() {
       {/* Error */}
       {error && (
         <div className="mb-6">
-          <ErrorNotice error={error} onRetry={handleDetect} />
+          <ErrorNotice error={error} onRetry={() => handleDetect({ isRetry: true })} />
         </div>
       )}
 
       {/* Results */}
       {report && (
         <div className="space-y-6">
+          {report.partial && (
+            <div
+              role="status"
+              className="p-4 rounded-xl border border-amber-400/30 bg-amber-500/10 text-amber-200 text-sm"
+            >
+              <strong className="font-semibold">Partial breaking-change scan</strong> —{' '}
+              {report.partialMessage || 'Scan results are partial to stay within free-tier limits.'}
+            </div>
+          )}
           {report.aiStatus === 'unavailable' && (
             <div
               role="status"

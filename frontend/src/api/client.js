@@ -4,6 +4,7 @@ import { clearPersistedQueryCache } from '../queryClient';
 import { isFirebaseAuth401, retryWithFreshToken } from '../utils/authRetry';
 import { AI_CONSENT_VERSION, readAiConsent } from '../utils/aiConsent';
 import { withColdStartRetry } from '../utils/coldStart';
+import { executeStreamPost } from '../utils/sseStream';
 
 // Direct backend URL in production (no serverless proxy hop)
 const DEFAULT_PROD_API = 'https://codesentinel-1-w52d.onrender.com/api';
@@ -109,98 +110,16 @@ export function disconnectRepo(repoId) {
 }
 
 // ── SSE Streaming Helper ──────────────────────────────
-async function streamPost(path, body, { onProgress } = {}) {
-  const url = `${API_BASE}${path}${path.includes('?') ? '&' : '?'}stream=true`;
-  const sendFetch = (tok) =>
-    fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream, application/json',
-        ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
-      },
-      body: JSON.stringify(body),
-    });
-
-  let token = await getIdToken().catch(() => null);
-  let response = await sendFetch(token);
-
-  if (response.status === 401) {
-    const firstErr = await response.clone().json().catch(() => ({}));
-    if (isFirebaseAuth401(401, firstErr.code)) {
-      const freshToken = await getIdToken(true).catch(() => null);
-      if (freshToken) {
-        response = await sendFetch(freshToken);
-      }
-    }
-  }
-
-  if (!response.ok) {
-    const errJson = await response.json().catch(() => ({}));
-    const retryAfter = errJson.retry_after || parseInt(response.headers.get('retry-after') || '0', 10) || undefined;
-    const authExpired = isFirebaseAuth401(response.status, errJson.code);
-    if (authExpired) clearPersistedQueryCache();
-    throw {
-      message: (typeof errJson.error === 'string' && errJson.error) || errJson.message || `Request failed (${response.status})`,
-      status: response.status,
-      code: errJson.code,
-      authExpired,
-      reconnect: Boolean(errJson.reconnect),
-      approvalUrl: errJson.approval_url,
-      retryAfter,
-    };
-  }
-
-  const contentType = response.headers.get('content-type') || '';
-  if (!contentType.includes('text/event-stream') || !response.body) {
-    const data = await response.json();
-    return { data };
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let finalResult = null;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const frames = buffer.split('\n\n');
-    buffer = frames.pop() || '';
-
-    for (const frame of frames) {
-      if (!frame.trim() || frame.startsWith(':')) continue;
-      let eventType = 'message';
-      const dataLines = [];
-      for (const line of frame.split('\n')) {
-        if (line.startsWith('event:')) eventType = line.slice(6).trim();
-        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
-      }
-      if (!dataLines.length) continue;
-      const payload = JSON.parse(dataLines.join('\n'));
-      if (eventType === 'progress' && onProgress) {
-        onProgress(payload);
-      } else if (eventType === 'result') {
-        finalResult = payload;
-      } else if (eventType === 'error') {
-        throw {
-          message: payload.error || 'Streaming job failed',
-          status: payload.status_code,
-          code: payload.code,
-          reconnect: Boolean(payload.reconnect),
-          approvalUrl: payload.approval_url,
-          retryAfter: payload.retry_after,
-        };
-      }
-    }
-  }
-
-  if (!finalResult) {
-    throw { message: 'Stream ended without a result' };
-  }
-  return { data: finalResult };
+function streamPost(path, body, opts = {}) {
+  return executeStreamPost({
+    apiBase: API_BASE,
+    path,
+    body,
+    opts,
+    getIdToken,
+    isFirebaseAuth401,
+    onAuthExpired: clearPersistedQueryCache,
+  });
 }
 
 function withAiConsent(body, opts) {

@@ -91,7 +91,8 @@ export default function SecurityScan() {
   const aiRisks = report?.aiSummary?.topRisks || report?.aiSummary?.riskHighlights || [];
   const aiSteps = report?.aiSummary?.remediationSteps || report?.aiSummary?.recommendations || [];
 
-  const handleScan = async () => {
+  const handleScan = async ({ isRetry = false } = {}) => {
+    setError(null);
     const nextErrors = {};
     if (!repo) {
       nextErrors.repo = 'Please select a repository from the dropdown.';
@@ -116,7 +117,6 @@ export default function SecurityScan() {
     const parsedPr = parseInt(prNumber.trim(), 10);
     setFieldErrors({});
     setLoading(true);
-    setError(null);
     setActionMsg(null);
     setCopiedReport(false);
     setCopiedFindingId(null);
@@ -128,7 +128,8 @@ export default function SecurityScan() {
       const res = await scanPRSecurity(repo, parsedPr, {
         includeAi,
         consent: includeAi ? consentRecord : null,
-        onProgress: (p) => setStreamStatus(p),
+        refreshToken: isRetry,
+        onProgress: (p) => setStreamStatus((prev) => ({ ...(prev || {}), ...p })),
       });
       setReport(res.data.report);
       setScannedTarget({ repo, prNumber: parsedPr });
@@ -287,7 +288,7 @@ export default function SecurityScan() {
 
         <button
           type="button"
-          onClick={handleScan}
+          onClick={() => handleScan({ isRetry: false })}
           disabled={loading}
           className="btn-accent mt-4 disabled:opacity-50"
         >
@@ -309,7 +310,7 @@ export default function SecurityScan() {
       {/* Error */}
       {error && (
         <div className="mb-6">
-          <ErrorNotice error={error} onRetry={handleScan} />
+          <ErrorNotice error={error} onRetry={() => handleScan({ isRetry: true })} />
         </div>
       )}
 
@@ -317,6 +318,15 @@ export default function SecurityScan() {
       {report && (
         <div className="space-y-6">
           {/* Status banners */}
+          {report.partial && (
+            <div
+              role="status"
+              className="p-4 rounded-xl border border-amber-400/30 bg-amber-500/10 text-amber-200 text-sm"
+            >
+              <strong className="font-semibold">Partial security scan</strong> —{' '}
+              {report.partialMessage || 'Scan results are partial to stay within free-tier limits.'}
+            </div>
+          )}
           {report.dependencyStatus === 'unavailable' && (
             <div
               role="status"

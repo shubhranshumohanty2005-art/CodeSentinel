@@ -129,7 +129,8 @@ export default function CoverageGaps() {
       ? Math.round((counts.uncovered / counts.totalChanged) * 100)
       : 0;
 
-  const handleAnalyze = async () => {
+  const handleAnalyze = async ({ isRetry = false } = {}) => {
+    setError(null);
     const nextErrors = {};
     if (!repo) {
       nextErrors.repo = 'Please select a repository from the dropdown.';
@@ -154,7 +155,6 @@ export default function CoverageGaps() {
     const parsedPr = parseInt(prNumber.trim(), 10);
     setFieldErrors({});
     setLoading(true);
-    setError(null);
     setCopyMsg(null);
     setCopiedReport(false);
     setReport(null);
@@ -164,7 +164,8 @@ export default function CoverageGaps() {
       const res = await runCoverageGaps(repo, parsedPr, {
         includeAi,
         consent: includeAi ? consentRecord : null,
-        onProgress: (p) => setStreamStatus(p),
+        refreshToken: isRetry,
+        onProgress: (p) => setStreamStatus((prev) => ({ ...(prev || {}), ...p })),
       });
       setReport(res.data.report || res.data);
       setScannedTarget({ repo, prNumber: parsedPr });
@@ -293,7 +294,7 @@ export default function CoverageGaps() {
 
         <button
           type="button"
-          onClick={handleAnalyze}
+          onClick={() => handleAnalyze({ isRetry: false })}
           disabled={loading}
           className="btn-accent mt-4 disabled:opacity-50"
         >
@@ -315,13 +316,22 @@ export default function CoverageGaps() {
       {/* Error */}
       {error && (
         <div className="mb-6">
-          <ErrorNotice error={error} onRetry={handleAnalyze} />
+          <ErrorNotice error={error} onRetry={() => handleAnalyze({ isRetry: true })} />
         </div>
       )}
 
       {/* Results */}
       {report && (
         <div className="space-y-6">
+          {report.partial && (
+            <div
+              role="status"
+              className="p-4 rounded-xl border border-amber-400/30 bg-amber-500/10 text-amber-200 text-sm"
+            >
+              <strong className="font-semibold">Partial coverage analysis</strong> —{' '}
+              {report.partialMessage || 'Scan results are partial to stay within free-tier limits.'}
+            </div>
+          )}
           {report.aiStatus === 'unavailable' && (
             <div
               role="status"
