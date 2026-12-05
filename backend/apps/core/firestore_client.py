@@ -304,6 +304,43 @@ def get_pr_review(repo_id, pr_number, uid=None):
     return doc.to_dict() if doc.exists else None
 
 
+def save_security_scan(repo_id, pr_number, data, uid=None):
+    """Save a PR security scan report to Firestore (scoped under users/{uid}/repo_data)."""
+    db = _get_firestore_client()
+    if not db:
+        return False
+    payload = dict(data)
+    payload['createdAt'] = datetime.utcnow().isoformat()
+    _repo_doc_ref(db, repo_id, uid=uid).collection('security_scans').document(str(pr_number)).set(payload)
+    record_fs_io(writes=1)
+    return True
+
+
+def get_security_scan(repo_id, pr_number, uid=None):
+    """Get a PR security scan report from Firestore (scoped under users/{uid}/repo_data)."""
+    db = _get_firestore_client()
+    if not db:
+        return None
+    doc = _repo_doc_ref(db, repo_id, uid=uid).collection('security_scans').document(str(pr_number)).get()
+    record_fs_io(reads=1)
+    return doc.to_dict() if doc.exists else None
+
+
+def get_user_security_scans(uid):
+    """List all saved security scan reports for a user across connected repo_data docs."""
+    db = _get_firestore_client()
+    if not db or not uid:
+        return []
+    scans = []
+    repo_docs = db.collection('users').document(uid).collection('repo_data').stream()
+    for repo_doc in repo_docs:
+        record_fs_io(reads=1)
+        for scan_doc in repo_doc.reference.collection('security_scans').stream():
+            record_fs_io(reads=1)
+            scans.append({'repoId': repo_doc.id, 'prNumber': scan_doc.id, **scan_doc.to_dict()})
+    return scans
+
+
 def save_docs(repo_id, doc_id, data, uid=None):
     """Save generated docs to Firestore."""
     db = _get_firestore_client()

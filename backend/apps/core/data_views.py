@@ -24,13 +24,15 @@ def download_my_data(request):
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    with ThreadPoolExecutor(max_workers=4) as executor:
         f_user = executor.submit(db.get_user, uid)
         f_repos = executor.submit(db.get_user_repos, uid)
         f_consents = executor.submit(db.get_consent_records, uid)
+        f_scans = executor.submit(db.get_user_security_scans, uid)
         user_profile = f_user.result() or {}
         repos = f_repos.result()
         consent_records = f_consents.result()
+        security_scans = f_scans.result()
     # Remove encrypted token from export
     user_profile.pop('githubTokenEncrypted', None)
 
@@ -40,6 +42,7 @@ def download_my_data(request):
         'profile': user_profile,
         'connectedRepos': repos,
         'consentRecords': consent_records,
+        'securityScans': security_scans,
     })
 
 

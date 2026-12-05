@@ -30,6 +30,7 @@ INSTALLED_APPS = [
     'apps.docs_generator',
     'apps.bug_triage',
     'apps.test_scaffolding',
+    'apps.security_scan',
 ]
 
 MIDDLEWARE = [

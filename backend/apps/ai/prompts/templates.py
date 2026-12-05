@@ -143,3 +143,31 @@ Return a complete, runnable test file."""
 Generate a complete test file using {test_framework}."""
 
     return system, user
+
+
+def security_scan_summary_prompt(repo_name, pr_number, pr_title, sanitized_findings):
+    """Generate prompts for summarizing sanitized PR security scan findings."""
+    import json
+
+    system = """You are an application security engineer reviewing automated pull request scan results.
+You are given ONLY sanitized findings (masked secret previews, redacted code snippets, and dependency CVEs).
+Never ask for or assume unmasked secret values.
+
+Analyze the findings and respond in valid JSON format:
+{
+  "summary": "2-3 sentence executive summary of the PR security posture",
+  "riskHighlights": ["short prioritized risk bullet points"],
+  "remediationSteps": ["concrete, actionable remediation steps before merge"],
+  "mergeRecommendation": "block | review | approve"
+}"""
+
+    findings_json = json.dumps(sanitized_findings, indent=2)
+    user = f"""Summarize the security scan findings for `{repo_name}` PR #{pr_number} ({pr_title}):
+
+```json
+{findings_json}
+```
+
+Respond with valid JSON only."""
+
+    return system, user

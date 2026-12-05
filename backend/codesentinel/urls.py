@@ -18,6 +18,7 @@ urlpatterns = [
     path('api/docs/', include('apps.docs_generator.urls')),
     path('api/bug-triage/', include('apps.bug_triage.urls')),
     path('api/test-scaffolding/', include('apps.test_scaffolding.urls')),
+    path('api/security-scan/', include('apps.security_scan.urls')),
     path('api/github/', include('apps.github_integration.urls')),
     path('api/agents/', include('apps.agents.urls')),
 ]
