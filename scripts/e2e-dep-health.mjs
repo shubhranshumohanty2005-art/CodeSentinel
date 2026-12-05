@@ -306,10 +306,28 @@ try {
         }),
       });
     });
+    await page.route('**/securetoken.googleapis.com/**', async (route) => {
+      const token = makeFakeJwt(UID);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          access_token: token,
+          expires_in: '3600',
+          token_type: 'Bearer',
+          refresh_token: 'e2e-refresh-token',
+          id_token: token,
+          user_id: UID,
+          project_id: 'e2e-project',
+        }),
+      });
+    });
   }
 
   let mockMode = 'findings';
   const requests = [];
+  const pollRequests = [];
+  let dropPollCount = 0;
 
   await page.route('**/api/**', async (route) => {
     const req = route.request();
@@ -321,6 +339,27 @@ try {
         contentType: 'application/json',
         body: JSON.stringify({
           repos: [{ id: 101, full_name: 'octo/demo-repo', private: false, default_branch: 'main', connected: true }],
+        }),
+      });
+    }
+
+    if (url.includes('/api/jobs/')) {
+      pollRequests.push(url);
+      dropPollCount += 1;
+      if (dropPollCount === 1) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            job: { status: 'running', percent: 75, message: 'Checking 40 of 150 packages...' },
+          }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          job: { status: 'done', report: buildMockReport(false) },
         }),
       });
     }
@@ -349,13 +388,30 @@ try {
 
       const wantsSse =
         url.includes('stream=true') || (req.headers()['accept'] || '').includes('text/event-stream');
+      const jobId = `dep-health-${requests.length}`;
+
+      if (wantsSse && mockMode === 'sse_drop') {
+        const sse =
+          `event: progress\ndata: ${JSON.stringify({ job_id: jobId, status: 'running', percent: 35, message: 'Finding manifests...' })}\n\n`;
+        return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+      }
+
+      if (wantsSse && mockMode === 'sse_error') {
+        const sse =
+          [
+            `event: progress\ndata: ${JSON.stringify({ job_id: jobId, status: 'running', percent: 25, message: 'Finding manifests...' })}`,
+            `event: error\ndata: ${JSON.stringify({ error: 'Upstream registry timed out', status_code: 502, code: 'UPSTREAM_ERROR' })}`,
+          ].join('\n\n') + '\n\n';
+        return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+      }
+
       const report = buildMockReport(mockMode === 'ai_unavailable');
-      const payload = { job_id: `dep-health-${requests.length}`, report, cached: false };
+      const payload = { job_id: jobId, report, cached: false };
 
       if (wantsSse) {
         const sse =
           [
-            `event: progress\ndata: ${JSON.stringify({ status: 'running', percent: 55, message: 'Checking OSV.dev, npm, and PyPI...' })}`,
+            `event: progress\ndata: ${JSON.stringify({ job_id: jobId, status: 'running', percent: 55, message: 'Checking OSV.dev, npm, and PyPI...' })}`,
             `event: result\ndata: ${JSON.stringify(payload)}`,
           ].join('\n\n') + '\n\n';
         return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
@@ -439,8 +495,50 @@ try {
   );
 
   assert.equal(pageErrors.length, 0, `Unexpected uncaught pageErrors: ${pageErrors.join('; ')}`);
-  console.log(`[3/3] PASS 429 rate-limit ("2 minutes") + AI-unavailable fallback (pageErrors=0, consoleErrors=${consoleErrors.length})`);
-  console.log(`PASS scripts/e2e-dep-health.mjs (${BASE_URL}): all 3 E2E checks green, pageErrors=0.`);
+  console.log(`[3/5] PASS 429 rate-limit ("2 minutes") + AI-unavailable fallback`);
+
+  // ── Test 4: Dropped SSE stream -> intermediate progress + polling recovery ──
+  mockMode = 'sse_drop';
+  dropPollCount = 0;
+  const pollsBeforeDrop = pollRequests.length;
+  await page.getByRole('button', { name: /Check Dependencies/i }).click();
+
+  await page.waitForFunction(
+    () => document.body.innerText.includes('Connection interrupted, checking job status...'),
+    { timeout: 5000 }
+  );
+  await page.waitForFunction(
+    () => document.body.innerText.includes('Checking 40 of 150 packages...'),
+    { timeout: 8000 }
+  );
+  await page.waitForFunction(() => document.body.innerText.includes('lodash'), { timeout: 10000 });
+  assert.ok(pollRequests.length - pollsBeforeDrop >= 2, 'Expected polling recovery to call /api/jobs/');
+  console.log('[4/5] PASS Dropped SSE stream recovered via polling with intermediate progress visible');
+
+  // ── Test 5: SSE error event + "Try again" refreshes & recovers ──────────────
+  mockMode = 'sse_error';
+  const pollsBeforeErr = pollRequests.length;
+  const reqsBeforeErr = requests.length;
+  await page.getByRole('button', { name: /Check Dependencies/i }).click();
+
+  await page.waitForFunction(
+    () => document.body.innerText.includes('Upstream registry timed out'),
+    { timeout: 10000 }
+  );
+  assert.equal(pollRequests.length, pollsBeforeErr, 'Must NOT poll /api/jobs/ when SSE emits event: error');
+
+  mockMode = 'findings';
+  const cookieAccept = page.locator('[aria-label="Cookie consent"] button', { hasText: /Accept all/i });
+  if (await cookieAccept.isVisible().catch(() => false)) {
+    await cookieAccept.click();
+  }
+  await page.getByRole('button', { name: /Try again/i }).click();
+  await page.waitForFunction(() => document.body.innerText.includes('lodash'), { timeout: 10000 });
+  assert.equal(requests.length, reqsBeforeErr + 2, 'Clicking "Try again" must trigger a fresh scan request');
+
+  assert.equal(pageErrors.length, 0, `Unexpected uncaught pageErrors: ${pageErrors.join('; ')}`);
+  console.log(`[5/5] PASS SSE error + "Try again" recovery (pageErrors=0, consoleErrors=${consoleErrors.length})`);
+  console.log(`PASS scripts/e2e-dep-health.mjs (${BASE_URL}): all 5 E2E checks green, pageErrors=0.`);
 } finally {
   await browser.close();
 }

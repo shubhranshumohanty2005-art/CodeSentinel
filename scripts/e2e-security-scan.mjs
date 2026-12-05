@@ -132,11 +132,30 @@ try {
         }),
       });
     });
+    await page.route('**/securetoken.googleapis.com/**', async (route) => {
+      const token = makeFakeJwt(UID);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          access_token: token,
+          expires_in: '3600',
+          token_type: 'Bearer',
+          refresh_token: 'e2e-refresh-token',
+          id_token: token,
+          user_id: UID,
+          project_id: 'e2e-project',
+        }),
+      });
+    });
   }
 
   let mockMode = 'findings';
   const scanRequests = [];
   const postToGithubRequests = [];
+  const pollRequests = [];
+  let dropPollCount = 0;
+  let findingsReportSnapshot = null;
 
   await page.route('**/api/**', async (route) => {
     const req = route.request();
@@ -148,6 +167,27 @@ try {
         contentType: 'application/json',
         body: JSON.stringify({
           repos: [{ id: 101, full_name: 'octo/demo-repo', private: false, default_branch: 'main', connected: true }],
+        }),
+      });
+    }
+
+    if (url.includes('/api/jobs/')) {
+      pollRequests.push(url);
+      dropPollCount += 1;
+      if (dropPollCount === 1) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            job: { status: 'running', percent: 75, message: 'Scanning 18 of 24 changed files...' },
+          }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          job: { status: 'done', report: findingsReportSnapshot },
         }),
       });
     }
@@ -269,10 +309,26 @@ try {
               ],
             };
 
-      const payload = { job_id: `sec-scan-${scanRequests.length}`, report, cached: false };
+      const jobId = `sec-scan-${scanRequests.length}`;
+      if (mockMode === 'findings') {
+        findingsReportSnapshot = report;
+      }
+      const payload = { job_id: jobId, report, cached: false };
+      if (wantsSse && mockMode === 'sse_drop') {
+        const sse =
+          `event: progress\ndata: ${JSON.stringify({ job_id: jobId, status: 'running', percent: 35, message: 'Fetching PR diff...' })}\n\n`;
+        return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+      }
+      if (wantsSse && mockMode === 'sse_error') {
+        const sse = [
+          `event: progress\ndata: ${JSON.stringify({ job_id: jobId, status: 'running', percent: 25, message: 'Fetching PR diff...' })}`,
+          `event: error\ndata: ${JSON.stringify({ error: 'Security scanner upstream error', status_code: 502, code: 'UPSTREAM_ERROR' })}`,
+        ].join('\n\n') + '\n\n';
+        return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+      }
       if (wantsSse) {
         const sse = [
-          'event: progress\ndata: ' + JSON.stringify({ status: 'running', percent: 55, message: 'Scanning PR diff...' }),
+          'event: progress\ndata: ' + JSON.stringify({ job_id: jobId, status: 'running', percent: 55, message: 'Scanning PR diff...' }),
           'event: result\ndata: ' + JSON.stringify(payload),
         ].join('\n\n') + '\n\n';
         return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
@@ -375,9 +431,50 @@ try {
     'Deterministic rule-based finding file and line must render during AI/OSV outage'
   );
   assert.equal(pageErrors.length, 0, `Unexpected uncaught pageErrors: ${pageErrors.join('; ')}`);
-  console.log(`[4/4] PASS AI-unavailable & OSV-unavailable fallback (pageErrors=0, consoleErrors=${consoleErrors.length})`);
+  console.log(`[4/6] PASS AI-unavailable & OSV-unavailable fallback`);
 
-  console.log(`PASS scripts/e2e-security-scan.mjs (${BASE_URL}): all 4 E2E tests green, pageErrors=0.`);
+  // ── Test 5: Dropped SSE stream -> intermediate progress + polling recovery ──
+  mockMode = 'sse_drop';
+  dropPollCount = 0;
+  const pollsBeforeDrop = pollRequests.length;
+  await page.getByRole('button', { name: /Scan PR/i }).click();
+
+  await page.waitForFunction(
+    () => document.body.innerText.includes('Connection interrupted, checking job status...'),
+    { timeout: 5000 }
+  );
+  await page.waitForFunction(
+    () => document.body.innerText.includes('Scanning 18 of 24 changed files...'),
+    { timeout: 8000 }
+  );
+  await page.waitForFunction(() => document.body.innerText.includes('AKIA******XY'), { timeout: 10000 });
+  assert.ok(pollRequests.length - pollsBeforeDrop >= 2, 'Expected polling recovery to call /api/jobs/');
+  console.log('[5/6] PASS Dropped SSE stream recovered via polling with intermediate progress visible');
+
+  // ── Test 6: SSE error event + "Try again" refreshes & recovers ──────────────
+  mockMode = 'sse_error';
+  const pollsBeforeErr = pollRequests.length;
+  const reqsBeforeErr = scanRequests.length;
+  await page.getByRole('button', { name: /Scan PR/i }).click();
+
+  await page.waitForFunction(
+    () => document.body.innerText.includes('Security scanner upstream error'),
+    { timeout: 10000 }
+  );
+  assert.equal(pollRequests.length, pollsBeforeErr, 'Must NOT poll /api/jobs/ when SSE emits event: error');
+
+  mockMode = 'findings';
+  const cookieAccept = page.locator('[aria-label="Cookie consent"] button', { hasText: /Accept all/i });
+  if (await cookieAccept.isVisible().catch(() => false)) {
+    await cookieAccept.click();
+  }
+  await page.getByRole('button', { name: /Try again/i }).click();
+  await page.waitForFunction(() => document.body.innerText.includes('AKIA******XY'), { timeout: 10000 });
+  assert.equal(scanRequests.length, reqsBeforeErr + 2, 'Clicking "Try again" must trigger a fresh scan request');
+
+  assert.equal(pageErrors.length, 0, `Unexpected uncaught pageErrors: ${pageErrors.join('; ')}`);
+  console.log(`[6/6] PASS SSE error + "Try again" recovery (pageErrors=0, consoleErrors=${consoleErrors.length})`);
+  console.log(`PASS scripts/e2e-security-scan.mjs (${BASE_URL}): all 6 E2E tests green, pageErrors=0.`);
 } finally {
   await browser.close();
 }
