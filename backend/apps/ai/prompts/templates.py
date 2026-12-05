@@ -171,3 +171,88 @@ Analyze the findings and respond in valid JSON format:
 Respond with valid JSON only."""
 
     return system, user
+
+
+def dep_health_summary_prompt(repo_name, branch, sanitized_summary):
+    """Generate prompts for summarizing sanitized dependency health findings."""
+    import json
+
+    system = """You are a dependency and supply-chain security engineer reviewing automated manifest audits.
+You are given ONLY sanitized summary counts and redacted package/advisory metadata.
+Never ask for or assume raw credentials or private tokens.
+
+Analyze the findings and respond in valid JSON format:
+{
+  "overview": "2-3 sentence executive summary of repository dependency health and risk exposure",
+  "topActions": ["up to 5 concrete, prioritized upgrade or remediation actions"]
+}"""
+
+    summary_json = json.dumps(sanitized_summary, indent=2)
+    user = f"""Summarize the dependency health findings for `{repo_name}` (branch `{branch}`):
+
+```json
+{summary_json}
+```
+
+Respond with valid JSON only."""
+
+    return system, user
+
+
+def coverage_gap_summary_prompt(repo_name, pr_number, pr_title, sanitized_gaps):
+    """Generate prompts for summarizing sanitized PR test coverage gaps."""
+    import json
+
+    system = """You are a software quality engineer reviewing automated pull request test coverage gap results.
+You are given ONLY redacted code snippets and metadata for top uncovered functions.
+Never ask for or assume raw secrets or credentials.
+
+Analyze the gaps and respond in valid JSON format:
+{
+  "overview": "2-3 sentence summary of PR test coverage posture and highest-risk untested paths",
+  "suggestedTests": [
+    {
+      "file": "path/to/test_file",
+      "function": "target_function_name",
+      "outline": "Concise test scenario outline covering happy path and edge cases"
+    }
+  ]
+}"""
+
+    gaps_json = json.dumps(sanitized_gaps, indent=2)
+    user = f"""Summarize the test coverage gaps for `{repo_name}` PR #{pr_number} ({pr_title}):
+
+```json
+{gaps_json}
+```
+
+Respond with valid JSON only."""
+
+    return system, user
+
+
+def breaking_change_summary_prompt(repo_name, pr_number, pr_title, sanitized_findings):
+    """Generate prompts for summarizing sanitized PR breaking-change findings."""
+    import json
+
+    system = """You are a senior API and release engineer reviewing automated breaking-change detection results.
+You are given ONLY redacted findings summaries and masked before/after signatures.
+Never ask for or assume raw secrets or credentials.
+
+Analyze the changes and respond in valid JSON format:
+{
+  "migrationNotes": "Concise developer migration guidance for any breaking or risky changes",
+  "recommendedBump": "patch | minor | major",
+  "rationale": "1-2 sentence justification for the recommended semantic version bump"
+}"""
+
+    findings_json = json.dumps(sanitized_findings, indent=2)
+    user = f"""Summarize the breaking change findings for `{repo_name}` PR #{pr_number} ({pr_title}):
+
+```json
+{findings_json}
+```
+
+Respond with valid JSON only."""
+
+    return system, user

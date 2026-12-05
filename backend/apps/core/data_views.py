@@ -24,15 +24,21 @@ def download_my_data(request):
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=7) as executor:
         f_user = executor.submit(db.get_user, uid)
         f_repos = executor.submit(db.get_user_repos, uid)
         f_consents = executor.submit(db.get_consent_records, uid)
         f_scans = executor.submit(db.get_user_security_scans, uid)
+        f_dep_health = executor.submit(db.get_user_dep_health_reports, uid)
+        f_coverage_gaps = executor.submit(db.get_user_coverage_gap_reports, uid)
+        f_breaking_changes = executor.submit(db.get_user_breaking_change_reports, uid)
         user_profile = f_user.result() or {}
         repos = f_repos.result()
         consent_records = f_consents.result()
         security_scans = f_scans.result()
+        dep_health_reports = f_dep_health.result()
+        coverage_gap_reports = f_coverage_gaps.result()
+        breaking_change_reports = f_breaking_changes.result()
     # Remove encrypted token from export
     user_profile.pop('githubTokenEncrypted', None)
 
@@ -43,6 +49,9 @@ def download_my_data(request):
         'connectedRepos': repos,
         'consentRecords': consent_records,
         'securityScans': security_scans,
+        'depHealthReports': dep_health_reports,
+        'coverageGapReports': coverage_gap_reports,
+        'breakingChangeReports': breaking_change_reports,
     })
 
 

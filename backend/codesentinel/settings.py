@@ -31,6 +31,9 @@ INSTALLED_APPS = [
     'apps.bug_triage',
     'apps.test_scaffolding',
     'apps.security_scan',
+    'apps.dep_health',
+    'apps.coverage_gap',
+    'apps.breaking_change',
 ]
 
 MIDDLEWARE = [

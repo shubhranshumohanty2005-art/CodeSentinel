@@ -19,6 +19,9 @@ urlpatterns = [
     path('api/bug-triage/', include('apps.bug_triage.urls')),
     path('api/test-scaffolding/', include('apps.test_scaffolding.urls')),
     path('api/security-scan/', include('apps.security_scan.urls')),
+    path('api/dep-health/', include('apps.dep_health.urls')),
+    path('api/coverage-gaps/', include('apps.coverage_gap.urls')),
+    path('api/breaking-changes/', include('apps.breaking_change.urls')),
     path('api/github/', include('apps.github_integration.urls')),
     path('api/agents/', include('apps.agents.urls')),
 ]

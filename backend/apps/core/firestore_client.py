@@ -341,6 +341,88 @@ def get_user_security_scans(uid):
     return scans
 
 
+def _save_repo_subdoc(repo_id, subcollection, doc_id, data, uid=None):
+    """Persist a report document under `users/{uid}/repo_data/{repo_id}/{subcollection}/{doc_id}`."""
+    db = _get_firestore_client()
+    if not db:
+        return False
+    payload = dict(data)
+    payload['createdAt'] = datetime.utcnow().isoformat()
+    _repo_doc_ref(db, repo_id, uid=uid).collection(subcollection).document(str(doc_id)).set(payload)
+    record_fs_io(writes=1)
+    return True
+
+
+def _get_repo_subdoc(repo_id, subcollection, doc_id, uid=None):
+    """Fetch a report document from `users/{uid}/repo_data/{repo_id}/{subcollection}/{doc_id}`."""
+    db = _get_firestore_client()
+    if not db:
+        return None
+    doc = _repo_doc_ref(db, repo_id, uid=uid).collection(subcollection).document(str(doc_id)).get()
+    record_fs_io(reads=1)
+    return doc.to_dict() if doc.exists else None
+
+
+def _get_user_subcollection_docs(uid, subcollection, id_field='docId'):
+    """List all documents in a repo_data subcollection across a user's repositories."""
+    db = _get_firestore_client()
+    if not db or not uid:
+        return []
+    items = []
+    repo_docs = db.collection('users').document(uid).collection('repo_data').stream()
+    for repo_doc in repo_docs:
+        record_fs_io(reads=1)
+        for item_doc in repo_doc.reference.collection(subcollection).stream():
+            record_fs_io(reads=1)
+            items.append({'repoId': repo_doc.id, id_field: item_doc.id, **item_doc.to_dict()})
+    return items
+
+
+def save_dep_health_report(repo_id, data, uid=None):
+    """Save a dependency health report to Firestore (scoped under users/{uid}/repo_data)."""
+    return _save_repo_subdoc(repo_id, 'dep_health', 'latest', data, uid=uid)
+
+
+def get_dep_health_report(repo_id, uid=None):
+    """Get the latest dependency health report for a repo (scoped under users/{uid}/repo_data)."""
+    return _get_repo_subdoc(repo_id, 'dep_health', 'latest', uid=uid)
+
+
+def get_user_dep_health_reports(uid):
+    """List all saved dependency health reports for a user across connected repo_data docs."""
+    return _get_user_subcollection_docs(uid, 'dep_health', id_field='reportId')
+
+
+def save_coverage_gap_report(repo_id, pr_number, data, uid=None):
+    """Save a PR test coverage gap report to Firestore (scoped under users/{uid}/repo_data)."""
+    return _save_repo_subdoc(repo_id, 'coverage_gaps', str(pr_number), data, uid=uid)
+
+
+def get_coverage_gap_report(repo_id, pr_number, uid=None):
+    """Get a PR test coverage gap report from Firestore (scoped under users/{uid}/repo_data)."""
+    return _get_repo_subdoc(repo_id, 'coverage_gaps', str(pr_number), uid=uid)
+
+
+def get_user_coverage_gap_reports(uid):
+    """List all saved test coverage gap reports for a user across connected repo_data docs."""
+    return _get_user_subcollection_docs(uid, 'coverage_gaps', id_field='prNumber')
+
+
+def save_breaking_change_report(repo_id, pr_number, data, uid=None):
+    """Save a PR breaking change report to Firestore (scoped under users/{uid}/repo_data)."""
+    return _save_repo_subdoc(repo_id, 'breaking_changes', str(pr_number), data, uid=uid)
+
+
+def get_breaking_change_report(repo_id, pr_number, uid=None):
+    """Get a PR breaking change report from Firestore (scoped under users/{uid}/repo_data)."""
+    return _get_repo_subdoc(repo_id, 'breaking_changes', str(pr_number), uid=uid)
+
+
+def get_user_breaking_change_reports(uid):
+    """List all saved breaking change reports for a user across connected repo_data docs."""
+    return _get_user_subcollection_docs(uid, 'breaking_changes', id_field='prNumber')
+
+
 def save_docs(repo_id, doc_id, data, uid=None):
     """Save generated docs to Firestore."""
     db = _get_firestore_client()
