@@ -230,6 +230,30 @@ export function getPRReport(repoId, prNumber) {
   return apiClient.get(`/pr-review/report/${repoId}/${prNumber}/`);
 }
 
+// ── Security Scanner ──────────────────────────────────
+export function scanPRSecurity(repo, prNumber, opts) {
+  const payload = withAiConsent(
+    {
+      repo,
+      pr_number: prNumber,
+      include_ai: opts?.includeAi ?? true,
+    },
+    opts
+  );
+  if (opts?.onProgress) {
+    return streamPost('/security-scan/', payload, opts);
+  }
+  return apiClient.post('/security-scan/', payload);
+}
+
+export function postSecurityScanToGithub(repo, prNumber) {
+  return apiClient.post('/security-scan/post-to-github/', { repo, pr_number: prNumber });
+}
+
+export function getSecurityScanReport(repoId, prNumber) {
+  return apiClient.get(`/security-scan/report/${repoId}/${prNumber}/`);
+}
+
 // ── Docs Generator ────────────────────────────────────
 export function generateDocs(repo, mode, baseRef, headRef, opts) {
   const payload = withAiConsent({ repo, mode, base_ref: baseRef, head_ref: headRef }, opts);

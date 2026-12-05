@@ -17,6 +17,7 @@ const Login = lazy(routeImporters['/login']);
 const Dashboard = lazy(routeImporters['/dashboard']);
 const ConnectRepo = lazy(routeImporters['/connect-repo']);
 const PRReview = lazy(routeImporters['/pr-review']);
+const SecurityScan = lazy(routeImporters['/security-scan']);
 const DocsGenerator = lazy(routeImporters['/docs']);
 const BugTriage = lazy(routeImporters['/bug-triage']);
 const TestScaffolding = lazy(routeImporters['/test-scaffold']);
@@ -139,6 +140,7 @@ function AppRoutes() {
               <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
               <Route path="/connect-repo" element={<ProtectedRoute><ConnectRepo /></ProtectedRoute>} />
               <Route path="/pr-review" element={<ProtectedRoute><PRReview /></ProtectedRoute>} />
+              <Route path="/security-scan" element={<ProtectedRoute><SecurityScan /></ProtectedRoute>} />
               <Route path="/docs" element={<ProtectedRoute><DocsGenerator /></ProtectedRoute>} />
               <Route path="/bug-triage" element={<ProtectedRoute><BugTriage /></ProtectedRoute>} />
               <Route path="/test-scaffold" element={<ProtectedRoute><TestScaffolding /></ProtectedRoute>} />

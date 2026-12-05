@@ -7,6 +7,7 @@ import { preloadRoute } from '../../utils/routePreload';
 const navLinks = [
   { to: '/dashboard', label: 'Dashboard', icon: '📊' },
   { to: '/pr-review', label: 'PR Review', icon: '🔍' },
+  { to: '/security-scan', label: 'Security Scan', icon: '🔐' },
   { to: '/docs', label: 'Docs & Changelog', icon: '📝' },
   { to: '/bug-triage', label: 'Bug Triage', icon: '🐛' },
   { to: '/test-scaffold', label: 'Test Generator', icon: '🧪' },
@@ -35,7 +36,7 @@ export default function Navbar() {
 
             {/* Desktop nav */}
             <div className="hidden md:flex items-center gap-1">
-              {navLinks.slice(0, 5).map((link) => (
+              {navLinks.slice(0, 6).map((link) => (
                 <Link
                   key={link.to}
                   to={link.to}

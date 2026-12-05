@@ -4,6 +4,7 @@ export const routeImporters = {
   '/dashboard': () => import('../pages/Dashboard'),
   '/connect-repo': () => import('../pages/ConnectRepo'),
   '/pr-review': () => import('../pages/PRReview'),
+  '/security-scan': () => import('../pages/SecurityScan'),
   '/docs': () => import('../pages/DocsGenerator'),
   '/bug-triage': () => import('../pages/BugTriage'),
   '/test-scaffold': () => import('../pages/TestScaffolding'),

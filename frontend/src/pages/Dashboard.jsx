@@ -15,6 +15,7 @@ import { preloadRoute } from '../utils/routePreload';
 
 const tools = [
   { to: '/pr-review', icon: '🔍', title: 'PR Reviewer', description: 'Analyze pull requests for bugs, style, and security issues', color: '#00D4FF' },
+  { to: '/security-scan', icon: '🔐', title: 'Security Scanner', description: 'Scan PRs for exposed secrets, risky patterns, and dependency CVEs', color: '#EF4444' },
   { to: '/docs', icon: '📝', title: 'Docs & Changelog', description: 'Generate README sections and changelog entries', color: '#8B5CF6' },
   { to: '/bug-triage', icon: '🐛', title: 'Bug Triage', description: 'Smart issue labeling, severity, and owner suggestion', color: '#F59E0B' },
   { to: '/test-scaffold', icon: '🧪', title: 'Test Generator', description: 'Scaffold unit tests in your existing framework', color: '#10B981' },
