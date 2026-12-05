@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Dependencies
 - Merged safe Dependabot updates on `main`: `/frontend` `npm-minor-and-patch` group (`three` `0.159.0` → `0.187.0`, `autoprefixer` `10.5.4` → `10.7.1`, `postcss` `8.5.25` → `8.5.34`) and GitHub Actions (`actions/checkout` `5` → `7`, `actions/setup-node` `4` → `7`, `actions/setup-java` `4` → `6`, `google-github-actions/auth` `2` → `3`, `google-github-actions/setup-gcloud` `2` → `3`); closed major/breaking PRs and configured `.github/dependabot.yml` to ignore semver-major updates for `/frontend`, `/infra`, `/backend`, and Docker base images.
+- Resolved all 26 dev-scope Dependabot alerts (`npm audit` = `0` in `/frontend` and `/infra`, `npm audit --omit=dev` = `0`): upgraded `/frontend` `vite` (`^5.0.0` → `^6.4.4`, `vite@6.4.6` + `esbuild@0.25.12`) and added npm `overrides` in `/infra` for `undici` (`^6.29.1`) and `@grpc/grpc-js` (`^1.13.6`) with `2/2` Firebase Emulator rules tests passing; closed conflicting pip PR #19 (`firebase-admin==6.9.0` / `google-genai==1.75.0` vs pinned `httpx==0.29.0` / `tenacity==9.2.1`).
 
 ---
 
