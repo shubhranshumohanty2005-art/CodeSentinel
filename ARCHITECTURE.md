@@ -53,6 +53,7 @@ authentication, and a triple-provider AI fallback chain for reliability.
 | AI (Primary) | NVIDIA NIM API | Code analysis and generation (10s timeout + circuit breaker) |
 | AI (Fallback 1) | Google Gemini API | Planning and summarization (10s timeout + circuit breaker) |
 | AI (Fallback 2) | Groq API | Fast last-resort fallback (10s timeout + circuit breaker) |
+| Vulnerability DB | OSV.dev (`api.osv.dev/v1/querybatch`) | Free dependency CVE/GHSA advisory lookup (24h Redis cache, fail-open) |
 | Container | Docker + Docker Compose | Development and deployment |
 
 ## Data Model (Firestore)
@@ -71,13 +72,14 @@ users/{uid}
 │   └── essential, functional, analytics, policyVersion
 └── repo_data/{repoId}
     ├── pr_reviews/{prNumber}
+    ├── security_scans/{prNumber}
     ├── docs/{docId}
     ├── triage/{issueNumber}
     ├── tests/{testId}
     └── health_reports/{reportId}
 ```
 
-> **Multi-User Isolation Guarantee:** All analysis reports (`pr_reviews`, `docs`, `triage`, `tests`, `health_reports`), Firestore rules (`users/{uid}/**` only; `/repos/**` denied to clients), RTDB `job_status/{uid}/{repoId}/{jobId}`, Redis keys (`fb_tok:{hash}`, `gh_enc_tok:{uid}`, `repos_swr:{uid}`, `ai_cache:*:{uid}:*`, `gh_cache:{sha256(token)[:16]}:*`), and GitHub REST calls are strictly isolated per authenticated caller `uid`. Account deletion deletes Firestore subtrees, RTDB nodes, Redis caches, browser `localStorage`, and Firebase Auth user records.
+> **Multi-User Isolation Guarantee:** All analysis reports (`pr_reviews`, `security_scans`, `docs`, `triage`, `tests`, `health_reports`), Firestore rules (`users/{uid}/**` only; `/repos/**` denied to clients), RTDB `job_status/{uid}/{repoId}/{jobId}`, Redis keys (`fb_tok:{hash}`, `gh_enc_tok:{uid}`, `repos_swr:{uid}`, `ai_cache:*:{uid}:*`, `gh_cache:{sha256(token)[:16]}:*`), and GitHub REST calls are strictly isolated per authenticated caller `uid`. Account deletion deletes Firestore subtrees, RTDB nodes, Redis caches, browser `localStorage`, and Firebase Auth user records.
 
 ## Realtime Database (Ephemeral)
 
@@ -118,6 +120,33 @@ User → Frontend (PRReview.jsx)
     → POST /api/pr-review/post-to-github/
     → Backend posts review via GitHub Reviews API
 ```
+
+### Security Scanner Flow (`/security-scan`)
+
+```
+User → Frontend (SecurityScan.jsx)
+  → POST /api/security-scan/ {repo, pr_number, ai_consent, ...} (supports SSE ?stream=true)
+    → Backend verifies Firebase ID token & checks SECURITY_SCAN_DAILY_LIMIT (default 20/day)
+    → Fetches PR diff & changed dependency manifests via GitHub REST API
+    → Pure-Python deterministic scan (2.0s time budget, capped findings for 512 MB / 0.1 CPU):
+      ├── Secret scanner checks added lines → masks matches IMMEDIATELY to first 4 + last 2 chars
+      ├── Pattern scanner checks added lines for risky constructs (e.g., eval(), shell=True)
+      └── Dependency parser extracts (ecosystem, name, version) from package.json, package-lock.json,
+          requirements.txt, pyproject.toml, poetry.lock
+    → OSV.dev batch check (POST https://api.osv.dev/v1/querybatch):
+      ├── Reads/writes 24h Redis cache (TTL 86400s) keyed by package ecosystem/name/version
+      └── Fails open on OSV/network timeout (dependencyStatus: "unavailable", findings still returned)
+    → Optional AI risk summary via ai_client.generate_json() (NVIDIA → Gemini → Groq):
+      ├── Receives ONLY masked/redacted snippets & structured finding summaries (never raw secrets)
+      └── Fails open on AI unavailability (aiStatus: "unavailable", deterministic findings still returned)
+    → Saves masked-only report to Firestore: users/{uid}/repo_data/{repoId}/security_scans/{prNumber}
+    → Returns riskScore, verdict, masked secrets, patterns, dependency CVEs, and status banners
+  → User can Copy report or explicitly toggle opt-in to "Post to GitHub" (default OFF)
+    → POST /api/security-scan/post-to-github/ {repo, pr_number} (posts masked summary comment)
+  → GET /api/security-scan/report/<repo_id>/<pr_number>/ retrieves the stored masked report
+```
+
+> **Zero-Raw-Secret Privacy Guarantee:** Raw secret values are masked in memory immediately upon detection (first 4 + last 2 characters, e.g., `AKIA******XY`) and are **never** written to logs, Redis caches, Firestore documents, SSE streams, API responses, GitHub PR comments, or third-party AI prompts.
 
 ### Docs & Changelog Flow
 
@@ -212,6 +241,10 @@ via the `aiProvider` field.
   - Sensitive mutating routes (`/api/auth/data/delete/`, `/api/auth/data/disconnect-github/`, `/api/pr-review/post-to-github/`, `/api/docs/commit/`, `/api/test-scaffolding/commit/`) enforce `verify_id_token(token, check_revoked=True)` bypassing cache.
   - Firebase Admin credentials load from `FIREBASE_ADMIN_SDK_JSON_PATH` (if present on disk) with fallback to `FIREBASE_ADMIN_SDK_JSON` (with escaped `\n` normalization), logging `project_id` and `credential_source` without secrets. Error classification returns distinct codes (`AUTH_TOKEN_EXPIRED`, `AUTH_TOKEN_REVOKED`, `AUTH_WRONG_PROJECT`, `AUTH_CLOCK_SKEW`, `AUTH_TOKEN_MALFORMED`) and `verify_id_token` allows 10s clock skew.
   - Decrypted GitHub tokens are cached in L1 process LRU (`_gh_token_cache`) and encrypted payloads in L2 Redis (`gh_enc_tok:{uid}`, 5m TTL, `rediss://` TLS verified via `certifi`) with explicit invalidation on login/disconnect/delete and comma-separated `MultiFernet` key rotation support in `FIELD_ENCRYPTION_KEY`.
+- **Security Scanner Caching, Quotas & Free-Tier Guardrails**:
+  - `SECURITY_SCAN_DAILY_LIMIT` (default `20` scans/user/day) enforces a Redis-backed daily cap returning HTTP `429` with `Retry-After`.
+  - OSV.dev dependency queries (`https://api.osv.dev/v1/querybatch`) use a `24h` (`TTL 86400s`) Redis cache per `(ecosystem, package, version)` and fail open when OSV.dev or Redis is unreachable.
+  - Pure-Python deterministic secret and pattern rules run within a strict `2.0s` execution time budget and findings cap to keep Render Free (`512 MB` RAM / `0.1 CPU`) responsive with zero paid external APIs.
 - **AI Analysis Result Caching, Diff Filtering & Zero-RTDB SSE**:
   - Lockfiles, binaries, sourcemaps, and minified bundles are stripped and large files truncated before calling AI (`apps/ai/diff_utils.py`).
   - PR Review results are cached in Redis by `(uid, repo, pr_number, head_sha)`; Docs by `(uid, repo, mode, tree_sha|refs)`; Bug Triage by `(uid, repo, issue_number, updated_at)`; Test Scaffolding by `(uid, repo, file_path, file_sha, function_name)`.
@@ -222,6 +255,6 @@ via the `aiProvider` field.
   - Security headers (`Content-Security-Policy`, `Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`) enforced on both Vercel (`frontend/vercel.json`) and Django (`SecurityMiddleware`, `ApiSecurityHeadersMiddleware`, `XFrameOptionsMiddleware`), with `HttpOnly`/`SameSite=Lax`/`Secure` cookie flags.
   - Cold starts (~`30–60s` after `15m` Render idle): UptimeRobot Free (`5m` primary monitor) + GitHub Actions secondary cron ping lightweight `GET /api/health` (zero DB/Redis I/O), Landing and Login issue non-blocking `GET /health` prefetches, and `withColdStartRetry` surfaces a wake notice on `502`/`503`/`504`/network timeouts.
   - GitHub REST client (`github_client.py`) maps `401` -> clears stored token (`GITHUB_TOKEN_EXPIRED` reconnect prompt), `403` org OAuth block -> `GITHUB_ORG_APPROVAL_REQUIRED` with org approval link, and `403`/`429` rate limit -> `429` with `Retry-After` and halts background pagination.
-  - **Frontend Delivery & Offline Resilience**: Entry bundle `19.87 kB` (`6.65 kB` gz) with Latin-subset `@fontsource` CSS (`29.12 kB` / `5.99 kB` gz), `/robots.txt`, Render `preconnect`, immediate `CookieBanner` LCP rendering, and offline `localStorage` repository snapshot rendering with stale/offline banner (`useRepos.js` + `RepoSelect.jsx`).
+  - **Frontend Delivery & Offline Resilience**: Entry bundle `20.21 kB` (`6.74 kB` gz) with lazy `SecurityScan` chunk (`22.35 kB` / `6.78 kB` gz), Latin-subset `@fontsource` CSS (`30.47 kB` / `6.20 kB` gz), `/robots.txt`, Render `preconnect`, immediate `CookieBanner` LCP rendering, and offline `localStorage` repository snapshot rendering with stale/offline banner (`useRepos.js` + `RepoSelect.jsx`).
   - **Backend Compression & Conditional GET**: `SSEAwareGZipMiddleware` (bypasses streaming SSE responses) + `ConditionalGetMiddleware` (`ETag` + `304 Not Modified`) + shallow `/api/health` timing fast-path (`JsonResponse`) + lazy AI/SDK imports (`12.31s` cold boot under `0.1 CPU`).
   - Structured JSON logging (`request_id`, `uid_hash`, `fs_reads`, `fs_writes`, latency, breakdown), PII-scrubbed Sentry error tracking (`SENTRY_DSN` / `VITE_SENTRY_DSN`, `SENTRY_TRACES_SAMPLE_RATE=0.05`), non-secret `credential_source` + 8-char `private_key_id` prefix in `/api/health?deep=true`, and anonymous daily counters exposed at `GET /api/status/` (`Cache-Control: public, max-age=30`; dynamic `timestamp` generates a fresh `ETag` per response).

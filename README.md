@@ -10,6 +10,7 @@
 | Feature | Description |
 |---------|-------------|
 | 🔍 **PR Reviewer** | AI-powered line-level code review with risk scoring |
+| 🛡️ **Security Scanner** | Secret detection (masked immediately), risky code patterns, OSV.dev dependency CVEs, and redacted AI risk summary |
 | 📝 **Docs & Changelog** | Auto-generate README and changelog from repo content |
 | 🐛 **Bug Triage** | Smart label, severity, and owner suggestions for issues |
 | 🧪 **Test Generator** | Generate unit tests in your project's existing framework |
@@ -86,6 +87,7 @@
 | `FIELD_ENCRYPTION_KEY` | Fernet key for token encryption | `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` |
 | `REDIS_URL` | Redis URL (`redis://redis:6379/0` local; `rediss://...` Upstash prod) | Local Docker / Upstash Console |
 | `CORS_ALLOWED_ORIGINS` | Allowed frontend origins for CORS | Your Vercel URL + `http://localhost:5173` |
+| `SECURITY_SCAN_DAILY_LIMIT` | Per-user daily Security Scanner quota (default `20`, optional) | Optional env override |
 | `VITE_API_BASE_URL` | Backend API base URL for Vite frontend | Render service URL + `/api` |
 | `VITE_FIREBASE_*` & `VITE_GITHUB_CLIENT_ID` | Public frontend Firebase & GitHub client config | Firebase Console / GitHub OAuth App |
 
@@ -138,6 +140,13 @@
 2. Enter a repo → Agent autonomously reviews PRs and triages issues
 3. See the health summary with PR reviews and issue counts
 
+### 6. Security Scanner (`/security-scan`)
+1. Go to **Security Scanner** (`/security-scan`), select a repository and PR number, and tick AI consent
+2. Click **"Scan PR"** (`POST /api/security-scan/`)
+3. Review risk score, verdict (`Pass`/`Warn`/`Block`), masked secret findings (first 4 + last 2 chars only, e.g. `AKIA******XY`—raw secrets are never stored, logged, cached, or sent to AI), risky code patterns, and **OSV.dev** (`https://api.osv.dev/v1/querybatch`, 24h Redis cache `TTL 86400s`, fail-open) dependency CVEs
+4. Copy the Markdown report or explicitly opt in to **"Post to GitHub"** (`POST /api/security-scan/post-to-github/`, disabled by default); previously saved reports can be fetched via `GET /api/security-scan/report/<repo_id>/<pr_number>/`
+   - **Quotas & Free-Tier Guardrails:** Per-user `SECURITY_SCAN_DAILY_LIMIT` (default `20`/day), pure-Python deterministic rule engine with a `2.0s` time budget and findings cap tailored for Render Free (`512 MB` / `0.1 CPU`), and `0` paid APIs.
+
 ## Project Structure
 
 ```
@@ -150,7 +159,7 @@ codesentinel/
 ├── AGENTS_AND_SKILLS.md        # Custom agent & skill docs
 ├── DECISIONS.md                # Design decisions log
 ├── frontend/                   # React + Vite + Three.js
-│   ├── src/pages/              # Route pages (Dashboard, PRReview, Docs, Triage, Tests, Legal, Status)
+│   ├── src/pages/              # Route pages (Dashboard, PRReview, SecurityScan, Docs, Triage, Tests, Legal, Status)
 │   ├── src/components/         # Layout + landing + shared
 │   ├── src/hooks/              # Auth, repos, job status, presence
 │   └── src/api/client.js       # Axios API client
@@ -160,6 +169,7 @@ codesentinel/
 │   ├── apps/agents/            # Repo Health Agent
 │   ├── apps/github_integration/# GitHub REST API wrapper
 │   ├── apps/pr_review/         # PR analysis feature
+│   ├── apps/security_scanner/  # PR secret/pattern/OSV.dev security scanner
 │   ├── apps/docs_generator/    # Docs/changelog feature
 │   ├── apps/bug_triage/        # Issue triage feature
 │   └── apps/test_scaffolding/  # Test generation feature
