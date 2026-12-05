@@ -164,3 +164,31 @@ class RepoListServiceTests(TestCase):
         self.assertEqual(rl_resp.status_code, 429)
         self.assertEqual(rl_resp['Retry-After'], '120')
         self.assertEqual(rl_resp.json()['code'], 'GITHUB_RATE_LIMIT')
+
+    def test_pr_diff_streaming_cap_and_422_error(self):
+        from unittest.mock import MagicMock
+        from apps.github_integration import github_client
+        from apps.github_integration.github_client import GitHubAPIError
+
+        resp_422 = MagicMock()
+        resp_422.status_code = 422
+        resp_422.headers = {}
+        resp_422.json.return_value = {'message': 'Sorry, the diff exceeded the maximum number of files.'}
+        mock_session = MagicMock()
+        mock_session.get.return_value = resp_422
+        with patch('apps.github_integration.github_client.get_session', return_value=mock_session):
+            with self.assertRaises(GitHubAPIError) as ctx:
+                github_client.get_pr_diff('gho_tok', 'octo', 'app', 1)
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertEqual(ctx.exception.code, 'GITHUB_UNPROCESSABLE')
+
+        # Bounded streaming read stops at max_bytes instead of reading unlimited body
+        big_resp = MagicMock()
+        big_resp.status_code = 200
+        big_resp.headers = {}
+        big_resp.iter_content.return_value = [b'a' * 65536 for _ in range(40)]
+        mock_session.get.return_value = big_resp
+        with patch('apps.github_integration.github_client.get_session', return_value=mock_session):
+            diff_text = github_client.get_pr_diff('gho_tok', 'octo', 'app', 1, max_bytes=128 * 1024)
+        self.assertEqual(len(diff_text), 128 * 1024)
+        big_resp.close.assert_called_once()

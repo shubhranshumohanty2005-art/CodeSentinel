@@ -156,6 +156,8 @@ function buildMockReport(aiUnavailable = false) {
     gapScore: 50,
     score: 50,
     filesAnalyzed: 3,
+    partial: false,
+    partialMessage: '',
     counts: {
       total: 3,
       covered: 1,
@@ -187,6 +189,18 @@ try {
   const apiKey = readApiKey();
   const contextOptions = STORAGE_STATE ? { storageState: STORAGE_STATE } : {};
   const context = await browser.newContext(contextOptions);
+  await context.addInitScript(() => {
+    window.__copiedTexts = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (txt) => {
+          window.__copiedTexts.push(String(txt));
+        },
+        readText: async () => window.__copiedTexts.at(-1) || '',
+      },
+    });
+  });
   const page = await context.newPage();
 
   const consoleErrors = [];
@@ -307,6 +321,10 @@ try {
       }
 
       const report = buildMockReport(mockMode === 'ai_unavailable');
+      if (mockMode === 'partial') {
+        report.partial = true;
+        report.partialMessage = 'PR truncated at 50 changed files / 100 functions.';
+      }
       const payload = { job_id: jobId, report, cached: false };
 
       if (wantsSse) {
@@ -338,6 +356,17 @@ try {
 
   await page.locator('select').first().selectOption('octo/demo-repo');
   const prInput = page.locator('input[inputmode="numeric"], input[type="number"], input[placeholder*="PR"]').first();
+
+  assert.equal(consoleErrors.length, 0, `Expected 0 console errors on initial load, got: ${consoleErrors.join('; ')}`);
+  await prInput.fill('0');
+  await page.getByRole('button', { name: /Find Coverage Gaps/i }).click();
+  const invalidAlerts = await page.locator('[role="alert"]').allInnerTexts();
+  assert.ok(
+    invalidAlerts.some((t) => /valid|positive|pr number/i.test(t)),
+    `Expected inline PR validation role="alert" for PR 0, got: ${JSON.stringify(invalidAlerts)}`
+  );
+  assert.equal(requests.length, 0, 'Must send ZERO requests for invalid PR number 0');
+
   await prInput.fill('18');
   await page.getByRole('button', { name: /Find Coverage Gaps/i }).click();
 
@@ -373,6 +402,16 @@ try {
 
   const copyBtn = page.getByRole('button', { name: /Copy report/i });
   await copyBtn.waitFor({ state: 'visible', timeout: 5000 });
+  await copyBtn.click();
+  await page.getByRole('button', { name: /Copied report/i }).waitFor({ state: 'visible', timeout: 5000 });
+  const copiedTexts = await page.evaluate(() => window.__copiedTexts);
+  assert.equal(copiedTexts.length, 1, 'Copy report must write markdown to clipboard');
+  assert.ok(copiedTexts[0].includes('calculateDiscount'), 'Copied report must include finding symbol');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  assert.equal(mobileOverflow, false, 'CoverageGaps results must not overflow horizontally at 390px viewport');
+  await page.setViewportSize({ width: 1280, height: 720 });
 
   // Test 3 preview check before navigation, or check 429 & AI fallback first then navigate:
   // Running 429 + AI fallback on /coverage-gaps first, then clicking "Generate tests" from findings
@@ -427,15 +466,24 @@ try {
   );
   assert.equal(pollRequests.length, pollsBeforeErr, 'Must NOT poll /api/jobs/ when SSE emits event: error');
 
-  mockMode = 'findings';
   const cookieAccept = page.locator('[aria-label="Cookie consent"] button', { hasText: /Accept all/i });
   if (await cookieAccept.isVisible().catch(() => false)) {
     await cookieAccept.click();
   }
+  mockMode = 'partial';
   await page.getByRole('button', { name: /Try again/i }).click();
+  await page.waitForFunction(
+    () =>
+      document.body.innerText.includes('Partial coverage analysis') &&
+      document.body.innerText.includes('50 changed files / 100 functions'),
+    { timeout: 10000 }
+  );
+
+  mockMode = 'findings';
+  await page.getByRole('button', { name: /Find Coverage Gaps/i }).click();
   await page.waitForFunction(() => document.body.innerText.includes('calculateDiscount'), { timeout: 10000 });
-  assert.equal(requests.length, reqsBeforeErr + 2, 'Clicking "Try again" must trigger a fresh scan request');
-  console.log('[4/5] PASS SSE error + "Try again" recovery');
+  assert.equal(requests.length, reqsBeforeErr + 3, 'Expected Try again + partial + fresh scan requests');
+  console.log('[4/5] PASS SSE error + "Try again" + partial banner recovery');
 
   // Test "Generate tests" deep link to /test-scaffold from rendered findings
 

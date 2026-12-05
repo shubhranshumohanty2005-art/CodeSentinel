@@ -498,6 +498,52 @@ class PerformanceAndCapTests(unittest.TestCase):
         self.assertEqual(shannon_entropy('aaaaaaaaaaaa'), 0.0)
         self.assertGreater(shannon_entropy('K9#mP2$vL8@qR5!zW3&nB7*xY4^cT6'), 4.2)
 
+    def test_long_100kb_line_masks_secret_and_never_leaks(self):
+        raw_aws = 'AKIAZ7X9Q2M4K8P1W3L5'
+        long_line = f'const cfg = "{raw_aws}"; // ' + ('x' * 100_000)
+        diff = _make_diff('src/bundle.js', [long_line])
+        t0 = time.perf_counter()
+        result = scan_pr_diff(diff, skip_dependency_check=True)
+        self.assertLess(time.perf_counter() - t0, 2.0)
+        self.assertGreaterEqual(result['secretsCount'], 1)
+        serialized = json.dumps(result)
+        self.assertNotIn(raw_aws, serialized)
+
+    @patch('apps.security_scan.deps.get_redis', return_value=None)
+    @patch('apps.security_scan.deps.requests.post')
+    def test_osv_batch_chunks_500_caps_1000_and_caps_oversized_response(self, mock_post, _mock_redis):
+        from apps.security_scan.deps import query_osv_batch
+
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.headers = {}
+        ok_resp.iter_content.return_value = [b'{"results": [{"vulns": []}]}']
+        mock_post.return_value = ok_resp
+
+        pkgs = [
+            {'ecosystem': 'npm', 'package': f'pkg-{i}', 'version': '1.0.0', 'file': 'package-lock.json'}
+            for i in range(1200)
+        ]
+        vulns, status, msg = query_osv_batch(pkgs)
+        self.assertEqual(vulns, [])
+        self.assertEqual(status, 'partial')
+        self.assertIn('1000', msg)
+        # 1000 capped packages split into two batches of 500
+        self.assertEqual(mock_post.call_count, 2)
+        for call in mock_post.call_args_list:
+            self.assertLessEqual(len(call.kwargs['json']['queries']), 500)
+
+        # Oversized OSV response (> 4 MB) fails open cleanly
+        mock_post.reset_mock()
+        huge_resp = MagicMock()
+        huge_resp.status_code = 200
+        huge_resp.headers = {'content-length': str(10 * 1024 * 1024)}
+        huge_resp.iter_content.return_value = [b'x' * (4 * 1024 * 1024 + 10)]
+        mock_post.return_value = huge_resp
+        vulns2, status2, _ = query_osv_batch([pkgs[0]])
+        self.assertEqual(vulns2, [])
+        self.assertEqual(status2, 'unavailable')
+
 
 class _NullContext:
     def __enter__(self):

@@ -151,6 +151,8 @@ function buildMockReport(aiUnavailable = false) {
     verdict: 'Likely breaking',
     riskScore: 82,
     filesAnalyzed: 4,
+    partial: false,
+    partialMessage: '',
     counts: {
       total: 2,
       totalBreaking: 2,
@@ -185,6 +187,18 @@ try {
   const apiKey = readApiKey();
   const contextOptions = STORAGE_STATE ? { storageState: STORAGE_STATE } : {};
   const context = await browser.newContext(contextOptions);
+  await context.addInitScript(() => {
+    window.__copiedTexts = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (txt) => {
+          window.__copiedTexts.push(String(txt));
+        },
+        readText: async () => window.__copiedTexts.at(-1) || '',
+      },
+    });
+  });
   const page = await context.newPage();
 
   const consoleErrors = [];
@@ -305,6 +319,10 @@ try {
       }
 
       const report = buildMockReport(mockMode === 'ai_unavailable');
+      if (mockMode === 'partial') {
+        report.partial = true;
+        report.partialMessage = 'Skipped 20 oversized caller files (>250 KB); partial caller scan.';
+      }
       const payload = { job_id: jobId, report, cached: false };
 
       if (wantsSse) {
@@ -336,6 +354,17 @@ try {
 
   await page.locator('select').first().selectOption('octo/demo-repo');
   const prInput = page.locator('input[inputmode="numeric"], input[type="number"], input[placeholder*="PR"]').first();
+
+  assert.equal(consoleErrors.length, 0, `Expected 0 console errors on initial load, got: ${consoleErrors.join('; ')}`);
+  await prInput.fill('0');
+  await page.getByRole('button', { name: /Detect Breaking Changes/i }).click();
+  const invalidAlerts = await page.locator('[role="alert"]').allInnerTexts();
+  assert.ok(
+    invalidAlerts.some((t) => /valid|positive|pr number/i.test(t)),
+    `Expected inline PR validation role="alert" for PR 0, got: ${JSON.stringify(invalidAlerts)}`
+  );
+  assert.equal(requests.length, 0, 'Must send ZERO requests for invalid PR number 0');
+
   await prInput.fill('22');
   await page.getByRole('button', { name: /Detect Breaking Changes/i }).click();
 
@@ -373,7 +402,18 @@ try {
 
   const copyBtn = page.getByRole('button', { name: /Copy report/i });
   await copyBtn.waitFor({ state: 'visible', timeout: 5000 });
-  console.log('[2/3] PASS Breaking changes report (Likely breaking, redacted snippets, affected callers, major bump, Copy report)');
+  await copyBtn.click();
+  await page.getByRole('button', { name: /Copied report/i }).waitFor({ state: 'visible', timeout: 5000 });
+  const copiedTexts = await page.evaluate(() => window.__copiedTexts);
+  assert.equal(copiedTexts.length, 1, 'Copy report must write markdown to clipboard');
+  assert.ok(copiedTexts[0].includes('chargeCustomer'), 'Copied report must include breaking symbol');
+  assert.ok(!copiedTexts[0].includes(FAKE_RAW_SECRET), 'Copied report must NEVER contain raw fake secret');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  assert.equal(mobileOverflow, false, 'BreakingChanges results must not overflow horizontally at 390px viewport');
+  await page.setViewportSize({ width: 1280, height: 720 });
+  console.log('[2/3] PASS Breaking changes report (Likely breaking, redacted snippets, Copy report, mobile 390px)');
 
   // ── Test 3: 429 rate-limit UI & AI-unavailable fallback ─────────────────────
   mockMode = 'rate_limit';
@@ -426,17 +466,23 @@ try {
   );
   assert.equal(pollRequests.length, pollsBeforeErr, 'Must NOT poll /api/jobs/ when SSE emits event: error');
 
-  mockMode = 'findings';
   const cookieAccept = page.locator('[aria-label="Cookie consent"] button', { hasText: /Accept all/i });
   if (await cookieAccept.isVisible().catch(() => false)) {
     await cookieAccept.click();
   }
+  mockMode = 'partial';
   await page.getByRole('button', { name: /Try again/i }).click();
-  await page.waitForFunction(() => document.body.innerText.includes('chargeCustomer'), { timeout: 10000 });
+  await page.waitForFunction(
+    () =>
+      document.body.innerText.includes('Partial breaking-change scan') &&
+      document.body.innerText.includes('partial caller scan'),
+    { timeout: 10000 }
+  );
+
   assert.equal(requests.length, reqsBeforeErr + 2, 'Clicking "Try again" must trigger a fresh scan request');
 
   assert.equal(pageErrors.length, 0, `Unexpected uncaught pageErrors: ${pageErrors.join('; ')}`);
-  console.log(`[5/5] PASS SSE error + "Try again" recovery (pageErrors=0, consoleErrors=${consoleErrors.length})`);
+  console.log(`[5/5] PASS SSE error + "Try again" + partial banner recovery (pageErrors=0, consoleErrors=${consoleErrors.length})`);
   console.log(`PASS scripts/e2e-breaking-change.mjs (${BASE_URL}): all 5 E2E checks green, pageErrors=0.`);
 } finally {
   await browser.close();

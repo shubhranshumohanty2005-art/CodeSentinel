@@ -112,6 +112,18 @@ try {
   const apiKey = readApiKey();
   const contextOptions = STORAGE_STATE ? { storageState: STORAGE_STATE } : {};
   const context = await browser.newContext(contextOptions);
+  await context.addInitScript(() => {
+    window.__copiedTexts = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (txt) => {
+          window.__copiedTexts.push(String(txt));
+        },
+        readText: async () => window.__copiedTexts.at(-1) || '',
+      },
+    });
+  });
   const page = await context.newPage();
 
   const consoleErrors = [];
@@ -264,6 +276,11 @@ try {
               aiProvider: 'nvidia',
               aiStatus: 'ok',
               dependencyStatus: 'ok',
+              partial: mockMode === 'partial',
+              partialMessage:
+                mockMode === 'partial'
+                  ? 'Diff exceeded 50 changed files; scanned the first 50 files only.'
+                  : '',
               secrets: [
                 {
                   id: 'sec-1',
@@ -354,6 +371,18 @@ try {
 
   await page.locator('select').first().selectOption('octo/demo-repo');
   const prInput = page.locator('#pr-number-input, input[inputmode="numeric"], input[type="number"]').first();
+
+  // Check zero console/page errors on clean initial load + invalid PR number inline alert
+  assert.equal(consoleErrors.length, 0, `Expected 0 console errors on initial load, got: ${consoleErrors.join('; ')}`);
+  await prInput.fill('0');
+  await page.getByRole('button', { name: /Scan PR/i }).click();
+  const invalidAlerts = await page.locator('[role="alert"]').allInnerTexts();
+  assert.ok(
+    invalidAlerts.some((t) => /valid|positive|pr number/i.test(t)),
+    `Expected inline PR validation role="alert" for PR 0, got: ${JSON.stringify(invalidAlerts)}`
+  );
+  assert.equal(scanRequests.length, 0, 'Must send ZERO requests for invalid PR number 0');
+
   await prInput.fill('12');
 
   await page.getByRole('button', { name: /Scan PR/i }).click();
@@ -396,6 +425,18 @@ try {
 
   const copyBtn = page.getByRole('button', { name: /Copy report/i });
   await copyBtn.waitFor({ state: 'visible', timeout: 5000 });
+  await copyBtn.click();
+  await page.getByRole('button', { name: /Copied report/i }).waitFor({ state: 'visible', timeout: 5000 });
+  const copiedTexts = await page.evaluate(() => window.__copiedTexts);
+  assert.equal(copiedTexts.length, 1, 'Copy report must write markdown to clipboard');
+  assert.ok(copiedTexts[0].includes('AKIA******XY'), 'Copied report must contain masked secret preview');
+  assert.ok(!copiedTexts[0].includes(FAKE_RAW_SECRET), 'Copied report must NEVER contain raw secret');
+
+  // Check responsive 390px mobile layout (no horizontal overflow)
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  assert.equal(mobileOverflow, false, 'SecurityScan results must not overflow horizontally at 390px viewport');
+  await page.setViewportSize({ width: 1280, height: 720 });
 
   const postBtn = page.getByRole('button', { name: /Post to GitHub/i });
   await postBtn.waitFor({ state: 'visible', timeout: 5000 });
@@ -472,9 +513,19 @@ try {
   await page.waitForFunction(() => document.body.innerText.includes('AKIA******XY'), { timeout: 10000 });
   assert.equal(scanRequests.length, reqsBeforeErr + 2, 'Clicking "Try again" must trigger a fresh scan request');
 
+  // ── Test 7: Partial scan banner when backend truncates large PR ──────────────
+  mockMode = 'partial';
+  await page.getByRole('button', { name: /Scan PR/i }).click();
+  await page.waitForFunction(
+    () =>
+      document.body.innerText.includes('Partial security scan') &&
+      document.body.innerText.includes('scanned the first 50 files only'),
+    { timeout: 10000 }
+  );
+
   assert.equal(pageErrors.length, 0, `Unexpected uncaught pageErrors: ${pageErrors.join('; ')}`);
-  console.log(`[6/6] PASS SSE error + "Try again" recovery (pageErrors=0, consoleErrors=${consoleErrors.length})`);
-  console.log(`PASS scripts/e2e-security-scan.mjs (${BASE_URL}): all 6 E2E tests green, pageErrors=0.`);
+  console.log(`[7/7] PASS Partial banner, SSE error + "Try again" recovery (pageErrors=0, consoleErrors=${consoleErrors.length})`);
+  console.log(`PASS scripts/e2e-security-scan.mjs (${BASE_URL}): all 7 E2E tests green, pageErrors=0.`);
 } finally {
   await browser.close();
 }

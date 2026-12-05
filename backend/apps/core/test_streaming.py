@@ -262,3 +262,114 @@ class StreamingAndJobRecoveryTests(TestCase):
                 report = frames[-1][1]['report']
                 self.assertEqual(report['aiStatus'], 'unavailable', url)
                 self.assertIn('unavailable', (report.get('aiMessage') or '').lower(), url)
+
+    def test_github_http_errors_emit_structured_sse_error_and_store_job_error(self):
+        from apps.github_integration.github_client import (
+            GitHubAPIError,
+            GitHubPermissionError,
+            GitHubRateLimitError,
+            GitHubTokenExpiredError,
+        )
+
+        scanners = (
+            ('/api/security-scan/?stream=true', {'repo': 'octo/app', 'pr_number': 5, 'include_ai': False}),
+            ('/api/coverage-gaps/?stream=true', {'repo': 'octo/app', 'pr_number': 5, 'include_ai': False}),
+            ('/api/breaking-changes/?stream=true', {'repo': 'octo/app', 'pr_number': 5, 'include_ai': False}),
+        )
+        errors = (
+            (GitHubTokenExpiredError(), 401, 'GITHUB_TOKEN_EXPIRED'),
+            (GitHubRateLimitError(retry_after=90, reset_at=1800000000), 429, 'GITHUB_RATE_LIMIT'),
+            (
+                GitHubPermissionError('Repository or resource not found', status_code=404),
+                404,
+                'GITHUB_PERMISSION_ERROR',
+            ),
+            (
+                GitHubAPIError(
+                    'Pull request diff is too large on GitHub.',
+                    status_code=422,
+                    code='GITHUB_UNPROCESSABLE',
+                ),
+                422,
+                'GITHUB_UNPROCESSABLE',
+            ),
+        )
+        for url, body in scanners:
+            for exc, expected_status, expected_code in errors:
+                with self.settings(DEBUG=False), \
+                     patch('apps.core.firebase_auth.verify_firebase_token', side_effect=self._fake_verify), \
+                     patch('apps.core.throttling.AIGenerationHourlyThrottle.allow_request', return_value=True), \
+                     patch('apps.core.throttling.AIGenerationDailyThrottle.allow_request', return_value=True), \
+                     patch('apps.core.firestore_client.get_github_token', return_value='gho_tok'), \
+                     patch('apps.github_integration.github_client.get_pull_request', side_effect=exc):
+                    resp = self.client.post(
+                        url,
+                        data=json.dumps(body),
+                        content_type='application/json',
+                        HTTP_ACCEPT='text/event-stream, application/json',
+                        **self._auth('user-gh-err'),
+                    )
+                    self.assertEqual(resp.status_code, 200, f'{url} / {expected_code}')
+                    frames, _ = _parse_sse_stream(resp)
+                self.assertEqual(frames[-1][0], 'error', f'{url} / {expected_code}')
+                err_payload = frames[-1][1]
+                self.assertEqual(err_payload['status_code'], expected_status, url)
+                self.assertEqual(err_payload['code'], expected_code, url)
+                stored = get_job_record('user-gh-err', 'octo_app', err_payload['job_id'])
+                self.assertIsNotNone(stored)
+                self.assertEqual(stored['status'], 'error')
+
+    def test_empty_closed_noncode_garbage_ai_and_redis_fail_open_across_scanners(self):
+        broken_redis = type(
+            'BrokenRedis',
+            (),
+            {'pipeline': lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('Redis down'))},
+        )()
+        diff_cases = (
+            ('empty', ''),
+            ('noncode_only', 'diff --git a/README.md b/README.md\n+++ b/README.md\n@@ -1 +1 @@\n+hello\n'),
+        )
+        endpoints = (
+            ('/api/security-scan/?stream=true', 'apps.security_scan.services.generate_json'),
+            ('/api/coverage-gaps/?stream=true', 'apps.coverage_gap.services.generate_json'),
+            ('/api/breaking-changes/?stream=true', 'apps.breaking_change.services.generate_json'),
+        )
+        for case_name, diff_text in diff_cases:
+            for url, ai_target in endpoints:
+                with self.settings(DEBUG=False), \
+                     patch('apps.core.firebase_auth.verify_firebase_token', side_effect=self._fake_verify), \
+                     patch('apps.core.throttling.AIGenerationHourlyThrottle.allow_request', return_value=True), \
+                     patch('apps.core.throttling.AIGenerationDailyThrottle.allow_request', return_value=True), \
+                     patch('apps.core.firestore_client.get_github_token', return_value='gho_tok'), \
+                     patch('apps.core.firestore_client.update_job_status'), \
+                     patch('apps.core.firestore_client.clear_job_status'), \
+                     patch('apps.core.firestore_client.save_security_scan', return_value=True), \
+                     patch('apps.core.firestore_client.save_coverage_gap_report', return_value=True), \
+                     patch('apps.core.firestore_client.save_breaking_change_report', return_value=True), \
+                     patch('apps.core.redis_client.get_redis', return_value=broken_redis), \
+                     patch(
+                         'apps.github_integration.github_client.get_pull_request',
+                         return_value={
+                             'title': f'Closed PR ({case_name})',
+                             'state': 'closed',
+                             'merged': True,
+                             'html_url': 'https://github.com/octo/app/pull/5',
+                             'head': {'sha': f's-{case_name}'},
+                             'base': {'sha': 'b1'},
+                         },
+                     ), \
+                     patch('apps.github_integration.github_client.get_pr_diff', return_value=diff_text), \
+                     patch('apps.github_integration.github_client.get_repo_tree', return_value={'tree': []}), \
+                     patch(ai_target, return_value=None):
+                    resp = self.client.post(
+                        url,
+                        data=json.dumps({'repo': 'octo/app', 'pr_number': 5, 'include_ai': True, 'ai_consent': True}),
+                        content_type='application/json',
+                        HTTP_ACCEPT='text/event-stream, application/json',
+                        **self._auth('user-edge'),
+                    )
+                    self.assertEqual(resp.status_code, 200, f'{url} / {case_name}')
+                    frames, _ = _parse_sse_stream(resp)
+                self.assertEqual(frames[-1][0], 'result', f'{url} / {case_name}')
+                report = frames[-1][1]['report']
+                self.assertIn('aiStatus', report, url)

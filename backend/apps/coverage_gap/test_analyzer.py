@@ -536,3 +536,25 @@ class PerformanceAndBudgetTests(unittest.TestCase):
         self.assertEqual(result['filesScanned'], 50)
         self.assertEqual(result['totalFunctions'], 50)
         self.assertEqual(result['filesSkipped'], 10)
+
+    def test_fast_token_matching_with_500_functions_and_huge_repo_test_files(self):
+        lines = []
+        for idx in range(500):
+            lines.extend([f'def compute_item_{idx}(val):', '    return val + 1'])
+        diff = _make_diff('backend/apps/bulk/math_ops.py', lines)
+
+        repo_tree = [{'path': f'backend/apps/bulk/tests/test_math_ops_{i:02d}.py', 'type': 'blob'} for i in range(10)]
+        huge_test_content = 'def test_existing():\n    compute_item_0(1)\n' + ('# pad line\n' * 60000)
+
+        t0 = time.monotonic()
+        result = analyze_pr_coverage_gaps(
+            diff,
+            repo_tree_entries=repo_tree,
+            fetch_file_fn=lambda _path: huge_test_content,
+        )
+        elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 2.0, f'Fast token matching took {elapsed:.3f}s')
+        self.assertEqual(result['totalFunctions'], 100)
+        covered_names = {f['name'] for f in result['functions'] if f['coverageStatus'] == 'Covered'}
+        self.assertIn('compute_item_0', covered_names)
