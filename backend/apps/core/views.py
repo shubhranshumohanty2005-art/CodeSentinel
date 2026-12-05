@@ -4,6 +4,7 @@ Core views — session creation, user profile, and health check.
 from datetime import datetime, timezone
 import logging
 import time
+from django.conf import settings
 from django.http import JsonResponse
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
@@ -171,6 +172,7 @@ def public_status(request):
     resp = JsonResponse({
         'status': 'operational',
         'service': 'codesentinel-backend',
+        'version': getattr(settings, 'APP_VERSION', '1.4.1'),
         'timestamp': datetime.now(timezone.utc).isoformat(),
         'ai': get_ai_guard_status(),
         'metrics': {

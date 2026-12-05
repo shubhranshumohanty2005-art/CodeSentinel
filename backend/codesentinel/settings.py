@@ -7,6 +7,7 @@ from django.middleware.gzip import GZipMiddleware
 from django.middleware.http import ConditionalGetMiddleware
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+APP_VERSION = '1.4.1'
 
 # Load environment variables from root project directory (local dev only; skipped in Docker/Render)
 env_path = BASE_DIR.parent / '.env'

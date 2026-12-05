@@ -1086,9 +1086,11 @@ class CompressionCachingAndStartupTests(TestCase):
                 self.assertNotEqual(updated.get('ETag'), etag)
 
     def test_public_status_cache_control_and_etag(self):
+        from django.conf import settings
         client = Client()
         resp = client.get('/api/status')
         self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['version'], settings.APP_VERSION)
         self.assertEqual(resp['Cache-Control'], 'public, max-age=30')
         self.assertTrue(resp.get('ETag'))
 

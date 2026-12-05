@@ -118,7 +118,12 @@ export default function Status() {
             first request after idle takes ~30–60s to wake).
           </p>
           <div className="mt-6 pt-4 border-t border-white/10 text-xs text-white/40 flex items-center justify-between">
-            <span>Feedback or bug report?</span>
+            <span>
+              Feedback or bug report?
+              {statusData.version && (
+                <span className="ml-2 font-mono text-white/50">v{statusData.version}</span>
+              )}
+            </span>
             <a
               href="https://github.com/shubhranshumohanty2005-art/CodeSentinel/issues/new"
               target="_blank"

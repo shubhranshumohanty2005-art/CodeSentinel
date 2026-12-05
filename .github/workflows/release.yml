@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  DJANGO_SECRET_KEY: ci-release-secret-key
+  DJANGO_DEBUG: "False"
+  DJANGO_ALLOWED_HOSTS: "*"
+  FIREBASE_PROJECT_ID: ci-test-project
+  FIREBASE_RTDB_URL: https://ci-test-default-rtdb.firebaseio.com/
+  FIREBASE_ADMIN_SDK_JSON_PATH: ""
+  NVIDIA_API_KEY: ci-dummy-key
+  GEMINI_API_KEY: ci-dummy-key
+  GROQ_API_KEY: ci-dummy-key
+  FIELD_ENCRYPTION_KEY: ""
+  REDIS_URL: redis://localhost:6379/0
+  GITHUB_CLIENT_ID: ci-dummy
+  GITHUB_CLIENT_SECRET: ci-dummy
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: |
+          cd backend
+          pip install -r requirements.txt ruff
+      - name: Lint (Ruff)
+        run: |
+          cd backend
+          ruff check .
+      - name: Django system check
+        run: |
+          cd backend
+          python manage.py check
+      - name: Run tests
+        run: |
+          cd backend
+          python manage.py test apps --verbosity=2
+
+  frontend:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+      - name: Install frontend dependencies
+        run: |
+          cd frontend
+          npm ci
+      - name: Lint (ESLint)
+        run: |
+          cd frontend
+          npm run lint
+      - name: Frontend unit tests
+        run: node --test frontend/src/utils/*.test.mjs
+      - name: Build
+        run: |
+          cd frontend
+          npm run build
+
+  release:
+    runs-on: ubuntu-24.04
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: python
+        run: |
+          import os, re
+          tag = os.environ["GITHUB_REF_NAME"]
+          ver = tag.lstrip("v")
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          pattern = re.compile(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          m = pattern.search(text)
+          body = m.group(1).strip() if m else ""
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write(body)
+          has_notes = "true" if body else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"has_notes={has_notes}\n")
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+            gh release create "$TAG" --title "CodeSentinel $TAG" --notes-file release_notes.md --latest
+          else
+            gh release create "$TAG" --title "CodeSentinel $TAG" --generate-notes --latest
+          fi
