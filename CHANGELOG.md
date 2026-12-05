@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - GitHub community health and security governance files (`LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/ISSUE_TEMPLATE/*`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/dependabot.yml`, `CHANGELOG.md`, `.github/workflows/release.yml`).
 
+### Dependencies
+- Merged safe Dependabot updates on `main`: `/frontend` `npm-minor-and-patch` group (`three` `0.159.0` → `0.187.0`, `autoprefixer` `10.5.4` → `10.7.1`, `postcss` `8.5.25` → `8.5.34`) and GitHub Actions (`actions/checkout` `5` → `7`, `actions/setup-node` `4` → `7`, `actions/setup-java` `4` → `6`, `google-github-actions/auth` `2` → `3`, `google-github-actions/setup-gcloud` `2` → `3`); closed major/breaking PRs and configured `.github/dependabot.yml` to ignore semver-major updates for `/frontend`, `/infra`, `/backend`, and Docker base images.
+
 ---
 
 ## [1.4.1] - 2026-12-05
