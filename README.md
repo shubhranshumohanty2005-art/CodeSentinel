@@ -11,6 +11,9 @@
 |---------|-------------|
 | 🔍 **PR Reviewer** | AI-powered line-level code review with risk scoring |
 | 🛡️ **Security Scanner** | Secret detection (masked immediately), risky code patterns, OSV.dev dependency CVEs, and redacted AI risk summary |
+| 📦 **Dependency Health Report** | Repo-wide manifest audit (OSV.dev CVEs, npm/PyPI versions, deprecation, staleness, license risks) with AI upgrade plan |
+| 🎯 **Test Coverage Gap Finder** | Cross-checks PR-changed functions/classes against test files and links uncovered gaps directly to Test Generator |
+| ⚠️ **Breaking Change Detector** | Detects removed symbols, signature changes, and route/schema breaks with caller cross-checks and semver bump guidance |
 | 📝 **Docs & Changelog** | Auto-generate README and changelog from repo content |
 | 🐛 **Bug Triage** | Smart label, severity, and owner suggestions for issues |
 | 🧪 **Test Generator** | Generate unit tests in your project's existing framework |
@@ -88,6 +91,9 @@
 | `REDIS_URL` | Redis URL (`redis://redis:6379/0` local; `rediss://...` Upstash prod) | Local Docker / Upstash Console |
 | `CORS_ALLOWED_ORIGINS` | Allowed frontend origins for CORS | Your Vercel URL + `http://localhost:5173` |
 | `SECURITY_SCAN_DAILY_LIMIT` | Per-user daily Security Scanner quota (default `20`, optional) | Optional env override |
+| `DEP_HEALTH_DAILY_LIMIT` | Per-user daily Dependency Health Report quota (default `10`, optional) | Optional env override |
+| `COVERAGE_GAP_DAILY_LIMIT` | Per-user daily Test Coverage Gap Finder quota (default `20`, optional) | Optional env override |
+| `BREAKING_CHANGE_DAILY_LIMIT` | Per-user daily Breaking Change Detector quota (default `20`, optional) | Optional env override |
 | `VITE_API_BASE_URL` | Backend API base URL for Vite frontend | Render service URL + `/api` |
 | `VITE_FIREBASE_*` & `VITE_GITHUB_CLIENT_ID` | Public frontend Firebase & GitHub client config | Firebase Console / GitHub OAuth App |
 
@@ -147,6 +153,24 @@
 4. Copy the Markdown report or explicitly opt in to **"Post to GitHub"** (`POST /api/security-scan/post-to-github/`, disabled by default); previously saved reports can be fetched via `GET /api/security-scan/report/<repo_id>/<pr_number>/`
    - **Quotas & Free-Tier Guardrails:** Per-user `SECURITY_SCAN_DAILY_LIMIT` (default `20`/day), pure-Python deterministic rule engine with a `2.0s` time budget and findings cap tailored for Render Free (`512 MB` / `0.1 CPU`), and `0` paid APIs.
 
+### 7. Dependency Health Report (`/dependency-health`)
+1. Go to **Dependency Health Report** (`/dependency-health`), select a repository, and tick AI consent
+2. Click **"Check Dependencies"** (`POST /api/dep-health/`)
+3. Review health score (`0–100`), letter grade (`A–F`), vulnerability/outdated/deprecated/unmaintained/license counts, per-package table, and AI upgrade priorities; saved reports can be retrieved via `GET /api/dep-health/report/<repo_id>/`
+   - **Quotas & Guardrails:** `DEP_HEALTH_DAILY_LIMIT=10`/day, capped at `30` manifests, `150` packages, `25s` global budget, `4s` per external request, and `8` concurrent workers. Queries **OSV.dev** batch API, **npm Registry** (`https://registry.npmjs.org`), and **PyPI** (`https://pypi.org/pypi/<name>/json`) using public package names/versions only, with a `24h` Redis cache per `(ecosystem, package, version)`.
+
+### 8. Test Coverage Gap Finder (`/coverage-gaps`)
+1. Go to **Test Coverage Gap Finder** (`/coverage-gaps`), select a repository and PR number, and tick AI consent
+2. Click **"Find Coverage Gaps"** (`POST /api/coverage-gaps/`)
+3. Review `gapScore`, `Covered` / `Possibly covered` / `Uncovered` symbol statuses, risk hints, and AI-suggested test outlines; click **"Generate tests"** on any gap to jump to `/test-scaffold?repo=...&file=...&function=...` pre-filled. Saved reports can be fetched via `GET /api/coverage-gaps/report/<repo_id>/<pr_number>/`
+   - **Quotas & Guardrails:** `COVERAGE_GAP_DAILY_LIMIT=20`/day, `2.0s` deterministic diff parsing budget, and max `10` repository test files scanned for symbol cross-checks. Only short redacted snippets (secrets masked/removed) are sent to AI providers.
+
+### 9. Breaking Change Detector (`/breaking-changes`)
+1. Go to **Breaking Change Detector** (`/breaking-changes`), select a repository and PR number, and tick AI consent
+2. Click **"Detect Breaking Changes"** (`POST /api/breaking-changes/`)
+3. Review the verdict (`Safe` / `Caution` / `Likely breaking`), counts, redacted before/after snippets, `stillReferenced` caller cross-checks, migration notes, and AI `recommendedBump` (`patch`/`minor`/`major`); saved reports can be fetched via `GET /api/breaking-changes/report/<repo_id>/<pr_number>/`
+   - **Quotas & Guardrails:** `BREAKING_CHANGE_DAILY_LIMIT=20`/day, `2.0s` deterministic diff budget, and max `10` repository files fetched for reference cross-checks. Raw secrets are redacted before AI requests, and only summaries/counts are stored in Firestore scoped by `uid`.
+
 ## Project Structure
 
 ```
@@ -159,7 +183,7 @@ codesentinel/
 ├── AGENTS_AND_SKILLS.md        # Custom agent & skill docs
 ├── DECISIONS.md                # Design decisions log
 ├── frontend/                   # React + Vite + Three.js
-│   ├── src/pages/              # Route pages (Dashboard, PRReview, SecurityScan, Docs, Triage, Tests, Legal, Status)
+│   ├── src/pages/              # Route pages (Dashboard, PRReview, SecurityScan, DependencyHealth, CoverageGaps, BreakingChanges, Docs, Triage, Tests, Legal, Status)
 │   ├── src/components/         # Layout + landing + shared
 │   ├── src/hooks/              # Auth, repos, job status, presence
 │   └── src/api/client.js       # Axios API client
@@ -170,6 +194,9 @@ codesentinel/
 │   ├── apps/github_integration/# GitHub REST API wrapper
 │   ├── apps/pr_review/         # PR analysis feature
 │   ├── apps/security_scanner/  # PR secret/pattern/OSV.dev security scanner
+│   ├── apps/dep_health/        # Repo-wide dependency health report (OSV.dev, npm, PyPI)
+│   ├── apps/coverage_gaps/     # PR test coverage gap finder
+│   ├── apps/breaking_changes/  # PR breaking change detector
 │   ├── apps/docs_generator/    # Docs/changelog feature
 │   ├── apps/bug_triage/        # Issue triage feature
 │   └── apps/test_scaffolding/  # Test generation feature
