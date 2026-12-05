@@ -201,7 +201,8 @@ def get_job_status_view(request, repo_id, job_id):
     except InputValidationError as exc:
         return Response({'error': str(exc)}, status=400)
 
-    job = db.get_job_status(uid, clean_repo_id, clean_job_id)
+    from apps.core.scan_utils import get_job_record
+    job = get_job_record(uid, clean_repo_id, clean_job_id) or db.get_job_status(uid, clean_repo_id, clean_job_id)
     if not job:
         return Response({'error': 'Job not found'}, status=404)
 

@@ -12,6 +12,7 @@ from apps.ai.ai_client import generate_json
 from apps.ai.prompts.templates import security_scan_summary_prompt
 from apps.core import firestore_client as db
 from apps.core.redis_client import cache_get_json, cache_set_json, get_redis
+from apps.core.scan_utils import DailyScanRateLimitError
 from apps.core.validation import InputValidationError
 from apps.github_integration import github_client as gh
 
@@ -47,18 +48,16 @@ _daily_lock = threading.Lock()
 _local_daily_counts: dict[str, int] = {}
 
 
-class SecurityScanRateLimitError(RuntimeError):
+class SecurityScanRateLimitError(DailyScanRateLimitError):
     """Raised when a user exceeds their daily security scan quota."""
 
     def __init__(self, limit: int, retry_after: int):
-        message = (
-            f'Daily security scan limit ({limit}/day) reached. '
-            f'Please try again in {retry_after} seconds (after UTC midnight).'
+        super().__init__(
+            limit,
+            retry_after,
+            code='SECURITY_SCAN_DAILY_LIMIT_EXCEEDED',
+            label='security scan',
         )
-        super().__init__(message)
-        self.limit = int(limit)
-        self.retry_after = int(retry_after)
-        self.code = 'SECURITY_SCAN_DAILY_LIMIT_EXCEEDED'
 
 
 def scan_pr_diff(diff_text: str, **kwargs) -> dict:
@@ -227,6 +226,7 @@ def scan_pr(
     include_ai: bool = True,
     consent_meta: dict | None = None,
     skip_dependency_check: bool = False,
+    **_ignored,
 ) -> dict:
     """
     Run PR security scan with per-user Redis caching by (uid, repo, pr_number, head_sha, ai),
@@ -292,6 +292,7 @@ def scan_pr(
         }
 
     consent = consent_meta or {}
+    truncated = bool(scan_result.get('truncated', False) or diff_capped)
     report = {
         'repo': f'{owner}/{repo}',
         'repoId': repo_id,
@@ -307,7 +308,13 @@ def scan_pr(
         'filesScanned': scan_result.get('filesScanned', 0),
         'filesSkipped': scan_result.get('filesSkipped', 0),
         'scanTimeMs': scan_result.get('scanTimeMs', 0),
-        'truncated': bool(scan_result.get('truncated', False) or diff_capped),
+        'truncated': truncated,
+        'partial': truncated,
+        'partialMessage': (
+            'Scan output truncated to stay within free-tier time and finding limits.'
+            if truncated
+            else None
+        ),
         'dependencyStatus': scan_result.get('dependencyStatus', 'skipped'),
         'dependencyMessage': scan_result.get('dependencyMessage', ''),
         'secrets': safe_secrets,

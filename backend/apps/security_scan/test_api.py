@@ -583,10 +583,9 @@ class SecurityScanApiTests(TestCase):
                 content_type='application/json',
                 **self._auth('user-sse'),
             )
-
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp['Content-Type'].startswith('text/event-stream'))
-        stream_text = b''.join(resp.streaming_content).decode('utf-8')
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(resp['Content-Type'].startswith('text/event-stream'))
+            stream_text = b''.join(resp.streaming_content).decode('utf-8')
         self.assertIn('event: progress', stream_text)
         self.assertIn('event: result', stream_text)
         self.assertIn('"aiProvider": "gemini"', stream_text)

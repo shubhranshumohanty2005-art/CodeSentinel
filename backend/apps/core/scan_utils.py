@@ -5,19 +5,21 @@ Centralizes conditional AI throttling, per-user daily quota enforcement (Redis p
 in-memory fallback + fail-open), secret redaction/key stripping, optional AI summarization,
 and SSE/JSON view orchestration.
 """
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import inspect
 import logging
 import os
 import re
 import threading
+import uuid
 from django.conf import settings
 from rest_framework.response import Response
 from apps.ai.ai_client import generate_json
 from apps.core import firestore_client as db
 from apps.core import metrics
-from apps.core.redis_client import get_redis
-from apps.core.streaming import sse_job_response, wants_stream
+from apps.core.redis_client import cache_get_json, cache_set_json, get_redis
+from apps.core.streaming import make_json_safe, sse_job_response, wants_stream
 from apps.core.throttling import (
     AIGenerationDailyThrottle,
     AIGenerationHourlyThrottle,
@@ -35,7 +37,12 @@ from apps.security_scan.masking import redact_line_secrets
 logger = logging.getLogger(__name__)
 
 _DAILY_CAP_TTL_SECONDS = 48 * 3600
+_JOB_RECORD_TTL_SECONDS = 900  # 15 minutes
+_JOB_RECORD_LOCAL_MAX = 200
 _BRANCH_RE = re.compile(r'^[A-Za-z0-9._/-]{1,120}$')
+
+_job_record_lock = threading.Lock()
+_local_job_records: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
 
 _STRIP_SECRET_KEYS = frozenset({
     'rawSecret',
@@ -196,21 +203,74 @@ def report_job_progress(repo_id, job_id, progress_cb, status, percent, message, 
 
 def sanitize_report_secrets(value):
     """
-    Recursively strip unsafe raw-secret dict keys and redact secret patterns in strings.
+    Recursively strip unsafe raw-secret dict keys, convert non-JSON types,
+    and redact secret patterns in strings.
     Guarantees raw secrets never reach responses, caches, Firestore, logs, or AI prompts.
     """
-    if isinstance(value, str):
-        return redact_line_secrets(value)
-    if isinstance(value, list):
-        return [sanitize_report_secrets(item) for item in value]
-    if isinstance(value, dict):
+    safe = make_json_safe(value)
+    if isinstance(safe, str):
+        return redact_line_secrets(safe)
+    if isinstance(safe, list):
+        return [sanitize_report_secrets(item) for item in safe]
+    if isinstance(safe, dict):
         cleaned = {}
-        for k, v in value.items():
+        for k, v in safe.items():
             if k in _STRIP_SECRET_KEYS:
                 continue
             cleaned[k] = sanitize_report_secrets(v)
         return cleaned
-    return value
+    return safe
+
+
+def _job_record_cache_key(uid: str, repo_id: str, job_id: str) -> str:
+    return f'job_rec:{uid}:{repo_id}:{job_id}'
+
+
+def reset_local_job_records() -> None:
+    """Clear in-memory fallback job records (intended for tests)."""
+    with _job_record_lock:
+        _local_job_records.clear()
+
+
+def save_job_record(uid: str, repo_id: str, job_id: str, payload: dict) -> dict:
+    """
+    Persist sanitized, JSON-safe uid-scoped job status/result for recovery polling.
+
+    Writes to an in-memory LRU and Redis (15-min TTL, fail-open).
+    """
+    safe_payload = sanitize_report_secrets(make_json_safe(payload))
+    if not isinstance(safe_payload, dict):
+        safe_payload = {'status': 'error', 'error': 'Invalid job payload'}
+    safe_payload.setdefault('job_id', job_id)
+    safe_payload.setdefault('repo_id', repo_id)
+    safe_payload['uid'] = uid
+    safe_payload['updatedAt'] = datetime.now(timezone.utc).isoformat()
+
+    local_key = (str(uid), str(repo_id), str(job_id))
+    with _job_record_lock:
+        _local_job_records[local_key] = safe_payload
+        _local_job_records.move_to_end(local_key)
+        while len(_local_job_records) > _JOB_RECORD_LOCAL_MAX:
+            _local_job_records.popitem(last=False)
+
+    cache_set_json(_job_record_cache_key(uid, repo_id, job_id), safe_payload, _JOB_RECORD_TTL_SECONDS)
+    return safe_payload
+
+
+def get_job_record(uid: str, repo_id: str, job_id: str) -> dict | None:
+    """Read a sanitized uid-scoped job status/result from Redis or in-memory fallback."""
+    if not uid or not repo_id or not job_id:
+        return None
+    cached = cache_get_json(_job_record_cache_key(uid, repo_id, job_id))
+    if isinstance(cached, dict) and cached.get('uid') == uid:
+        return cached
+    local_key = (str(uid), str(repo_id), str(job_id))
+    with _job_record_lock:
+        record = _local_job_records.get(local_key)
+        if isinstance(record, dict) and record.get('uid') == uid:
+            _local_job_records.move_to_end(local_key)
+            return dict(record)
+    return None
 
 
 def run_optional_ai_summary(
@@ -329,10 +389,12 @@ def execute_analysis_request(
     context_name: str,
     require_pr_number: bool,
     runner_fn,
+    extra_runner_kwargs: dict | None = None,
 ):
     """
     Shared view pipeline for POST analysis endpoints:
     authenticates uid, validates AI consent & inputs, checks GitHub token,
+    writes uid-scoped job state/results before emitting terminal events,
     and executes `runner_fn` either over SSE stream or JSON response.
     """
     uid = getattr(request, 'user_id', None)
@@ -367,8 +429,8 @@ def execute_analysis_request(
         )
 
     suffix = f'{pr_number}_' if pr_number is not None else ''
-    import uuid
     job_id = f'{job_prefix}_{suffix}{uuid.uuid4().hex[:8]}'
+    extra_kwargs = dict(extra_runner_kwargs or {})
 
     def _invoke(target_job_id, progress_cb):
         return runner_fn(
@@ -383,10 +445,40 @@ def execute_analysis_request(
             uid=uid,
             include_ai=include_ai,
             consent_meta=consent_meta,
+            **extra_kwargs,
         )
+
+    save_job_record(uid, repo_id, job_id, {
+        'status': 'queued',
+        'percent': 0,
+        'message': start_message,
+    })
 
     if wants_stream(request):
         def _worker(emit):
+            last_saved = {'status': 'queued', 'percent': 0}
+
+            def _emit_progress(pct, st, msg):
+                payload = {
+                    'job_id': job_id,
+                    'status': st,
+                    'percent': pct,
+                    'message': msg,
+                }
+                emit('progress', payload)
+                try:
+                    pct_num = int(pct or 0)
+                except (TypeError, ValueError):
+                    pct_num = 0
+                if st != last_saved['status'] or abs(pct_num - last_saved['percent']) >= 10:
+                    last_saved['status'] = st
+                    last_saved['percent'] = pct_num
+                    save_job_record(uid, repo_id, job_id, {
+                        'status': st,
+                        'percent': pct_num,
+                        'message': msg,
+                    })
+
             emit('progress', {
                 'job_id': job_id,
                 'status': 'queued',
@@ -394,29 +486,46 @@ def execute_analysis_request(
                 'message': start_message,
             })
             try:
-                report = _invoke(
-                    None,
-                    lambda pct, st, msg: emit('progress', {
-                        'job_id': job_id,
-                        'status': st,
-                        'percent': pct,
-                        'message': msg,
-                    }),
-                )
+                report = _invoke(None, _emit_progress)
+                safe_report = sanitize_report_secrets(make_json_safe(report))
+                save_job_record(uid, repo_id, job_id, {
+                    'status': 'done',
+                    'percent': 100,
+                    'message': 'Analysis complete!',
+                    'report': safe_report,
+                })
                 metrics.increment('analyses')
-                emit('result', {'report': report, 'job_id': job_id})
+                emit('result', {'report': safe_report, 'job_id': job_id})
             except DailyScanRateLimitError as exc:
-                emit('error', {
+                err_payload = {
                     'error': str(exc),
                     'code': exc.code,
                     'retry_after': exc.retry_after,
                     'status_code': 429,
                     'job_id': job_id,
+                }
+                save_job_record(uid, repo_id, job_id, {
+                    'status': 'error',
+                    'percent': 0,
+                    **err_payload,
                 })
+                emit('error', err_payload)
             except Exception as exc:
                 payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
-                logger.error(f"{context_name} failed (status={status_code}): {redact_line_secrets(str(exc))}")
-                emit('error', {**payload, 'status_code': status_code, 'job_id': job_id})
+                logger.error(
+                    "%s failed (status=%s, type=%s): %s",
+                    context_name,
+                    status_code,
+                    type(exc).__name__,
+                    redact_line_secrets(str(exc)),
+                )
+                err_payload = {**payload, 'status_code': status_code, 'job_id': job_id}
+                save_job_record(uid, repo_id, job_id, {
+                    'status': 'error',
+                    'percent': 0,
+                    **err_payload,
+                })
+                emit('error', err_payload)
 
         return sse_job_response(_worker)
 
@@ -424,9 +533,24 @@ def execute_analysis_request(
 
     try:
         report = _invoke(job_id, None)
+        safe_report = sanitize_report_secrets(make_json_safe(report))
+        save_job_record(uid, repo_id, job_id, {
+            'status': 'done',
+            'percent': 100,
+            'message': 'Analysis complete!',
+            'report': safe_report,
+        })
         metrics.increment('analyses')
-        return Response({'report': report, 'job_id': job_id})
+        return Response({'report': safe_report, 'job_id': job_id})
     except DailyScanRateLimitError as exc:
+        save_job_record(uid, repo_id, job_id, {
+            'status': 'error',
+            'percent': 0,
+            'error': str(exc),
+            'code': exc.code,
+            'retry_after': exc.retry_after,
+            'status_code': 429,
+        })
         db.update_job_status(repo_id, job_id, 'error', 0, str(exc), uid=uid)
         return Response(
             {'error': str(exc), 'code': exc.code, 'retry_after': exc.retry_after},
@@ -434,5 +558,12 @@ def execute_analysis_request(
             headers={'Retry-After': str(exc.retry_after)},
         )
     except Exception as exc:
+        payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
+        save_job_record(uid, repo_id, job_id, {
+            'status': 'error',
+            'percent': 0,
+            **payload,
+            'status_code': status_code,
+        })
         db.update_job_status(repo_id, job_id, 'error', 0, redact_line_secrets(str(exc)), uid=uid)
         return handle_domain_exception(exc, uid=uid, context=context_name)

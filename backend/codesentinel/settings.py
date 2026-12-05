@@ -4,6 +4,7 @@ Django settings for CodeSentinel project.
 import os
 from pathlib import Path
 from django.middleware.gzip import GZipMiddleware
+from django.middleware.http import ConditionalGetMiddleware
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -44,13 +45,24 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',
-    'django.middleware.http.ConditionalGetMiddleware',
+    'codesentinel.settings.SSEAwareConditionalGetMiddleware',
     'apps.core.firebase_auth.FirebaseAuthMiddleware',
 ]
 
 
 class SSEAwareGZipMiddleware(GZipMiddleware):
     """Compress non-streaming responses >= 200 bytes while preserving SSE streaming."""
+
+    def process_response(self, request, response):
+        if getattr(response, 'streaming', False) or (
+            response.get('Content-Type', '').startswith('text/event-stream')
+        ):
+            return response
+        return super().process_response(request, response)
+
+
+class SSEAwareConditionalGetMiddleware(ConditionalGetMiddleware):
+    """Bypass conditional GET/ETag handling on streaming SSE responses."""
 
     def process_response(self, request, response):
         if getattr(response, 'streaming', False) or (
