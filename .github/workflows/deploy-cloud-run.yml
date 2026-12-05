@@ -1,11 +1,7 @@
 name: Deploy Backend to Cloud Run
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'backend/**'
-      - '.github/workflows/deploy-cloud-run.yml'
+  # Keep manual-only while Cloud Run GCP repo vars are unconfigured so pushes do not clutter Actions with skipped runs.
   workflow_dispatch:
 
 permissions:
