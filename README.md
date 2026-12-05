@@ -1,7 +1,13 @@
 # 🛡️ CodeSentinel
 
-> AI co-pilot for software teams — PR reviews, docs generation, bug triage,
-> and test scaffolding powered by a triple-AI fallback chain.
+[![CI](https://github.com/shubhranshumohanty2005-art/CodeSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/shubhranshumohanty2005-art/CodeSentinel/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/shubhranshumohanty2005-art/CodeSentinel)](https://github.com/shubhranshumohanty2005-art/CodeSentinel/releases/latest)
+[![Live App (Vercel)](https://img.shields.io/badge/Vercel-Live%20Demo-000000?logo=vercel)](https://code-sentinel-seven.vercel.app)
+
+> AI co-pilot for software teams — PR reviews, secret & CVE scans, dependency health, coverage gaps, breaking-change detection, docs generation, bug triage, and test scaffolding powered by a triple-AI fallback chain.
+
+> **100% Free-Tier Hosting & Cold Starts:** Deployed on **Vercel Hobby** + **Render Free** (`512 MB` RAM / `0.1 CPU`, sleeps after `15 min` idle with ~`30–60s` first-request wake time) + **Upstash Redis Free** + **Firebase Spark** + free AI quotas (`NVIDIA NIM -> Google Gemini -> Groq`). Zero paid APIs or billing accounts required.
 
 ---
 
@@ -193,10 +199,10 @@ codesentinel/
 │   ├── apps/agents/            # Repo Health Agent
 │   ├── apps/github_integration/# GitHub REST API wrapper
 │   ├── apps/pr_review/         # PR analysis feature
-│   ├── apps/security_scanner/  # PR secret/pattern/OSV.dev security scanner
+│   ├── apps/security_scan/     # PR secret/pattern/OSV.dev security scanner
 │   ├── apps/dep_health/        # Repo-wide dependency health report (OSV.dev, npm, PyPI)
-│   ├── apps/coverage_gaps/     # PR test coverage gap finder
-│   ├── apps/breaking_changes/  # PR breaking change detector
+│   ├── apps/coverage_gap/      # PR test coverage gap finder
+│   ├── apps/breaking_change/   # PR breaking change detector
 │   ├── apps/docs_generator/    # Docs/changelog feature
 │   ├── apps/bug_triage/        # Issue triage feature
 │   └── apps/test_scaffolding/  # Test generation feature
@@ -204,6 +210,14 @@ codesentinel/
 └── .github/workflows/ci.yml    # CI/CD pipeline
 ```
 
+## Community, Security & Documentation
+
+- [Contributing Guide](CONTRIBUTING.md) — Local Docker setup, checks, adding scanners, and cutting releases
+- [Security Policy](SECURITY.md) — Supported versions, private vulnerability reporting, and secret masking guarantees
+- [Code of Conduct](CODE_OF_CONDUCT.md) — Contributor Covenant v2.1
+- [Changelog](CHANGELOG.md) — Release history and measured benchmarks
+- [Architecture](ARCHITECTURE.md) & [Design Decisions](DECISIONS.md)
+
 ## License
 
-MIT
+Licensed under the [MIT License](LICENSE).
