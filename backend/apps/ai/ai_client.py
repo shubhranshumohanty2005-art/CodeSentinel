@@ -9,6 +9,7 @@ breaker for failing providers, and fails fast to the next healthy provider.
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import functools
+import inspect
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ import time
 from django.conf import settings
 from apps.core.redis_client import get_redis
 from apps.core.timing import timed
+from apps.core.usage import get_protective_max_tokens, is_protective_mode, record_ai_call
 
 logger = logging.getLogger(__name__)
 
@@ -315,7 +317,16 @@ def _get_groq_client(api_key):
         return _sdk_clients[cache_key]
 
 
-def _call_nvidia(prompt, system=None, json_mode=False):
+def _effective_max_tokens(default_limit, max_tokens=None):
+    """Apply protective-mode output token cap when free-tier usage is >= 95%."""
+    if max_tokens is not None:
+        return int(max_tokens)
+    if is_protective_mode():
+        return min(default_limit, get_protective_max_tokens())
+    return default_limit
+
+
+def _call_nvidia(prompt, system=None, json_mode=False, max_tokens=None):
     """Call NVIDIA NIM API (OpenAI-compatible endpoint)."""
     api_key = settings.NVIDIA_API_KEY
     if not api_key:
@@ -331,7 +342,7 @@ def _call_nvidia(prompt, system=None, json_mode=False):
         "model": get_nvidia_model(),
         "messages": messages,
         "temperature": 0.3,
-        "max_tokens": 4096,
+        "max_tokens": _effective_max_tokens(4096, max_tokens),
     }
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
@@ -343,7 +354,7 @@ def _call_nvidia(prompt, system=None, json_mode=False):
     return content
 
 
-def _call_gemini(prompt, system=None, json_mode=False):
+def _call_gemini(prompt, system=None, json_mode=False, max_tokens=None):
     """Call Google Gemini API."""
     api_key = settings.GEMINI_API_KEY
     if not api_key:
@@ -354,7 +365,7 @@ def _call_gemini(prompt, system=None, json_mode=False):
 
     config_kwargs = {
         "temperature": 0.3,
-        "max_output_tokens": 4096,
+        "max_output_tokens": _effective_max_tokens(4096, max_tokens),
     }
     if system:
         config_kwargs["system_instruction"] = system
@@ -371,7 +382,7 @@ def _call_gemini(prompt, system=None, json_mode=False):
     return response.text
 
 
-def _call_groq(prompt, system=None, json_mode=False):
+def _call_groq(prompt, system=None, json_mode=False, max_tokens=None):
     """Call Groq API."""
     api_key = settings.GROQ_API_KEY
     if not api_key:
@@ -387,7 +398,7 @@ def _call_groq(prompt, system=None, json_mode=False):
         "model": get_groq_model(),
         "messages": messages,
         "temperature": 0.3,
-        "max_tokens": 2048,
+        "max_tokens": _effective_max_tokens(2048, max_tokens),
     }
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
@@ -425,16 +436,31 @@ def _should_trip_circuit(exc):
     )
 
 
-def generate(prompt, system=None, json_mode=False):  # NOSONAR
+def _supports_max_tokens(fn):
+    try:
+        params = inspect.signature(fn).parameters
+        return 'max_tokens' in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def generate(prompt, system=None, json_mode=False, uid=None):  # NOSONAR
     """
     Generate AI response with kill-switch, global daily budget, bounded concurrency,
-    automatic fallback chain, short timeout, and circuit breaker.
+    automatic fallback chain, short timeout, circuit breaker, and protective token caps.
 
     Tries NVIDIA NIM -> Gemini -> Groq in order.
     Returns a dict: { "content": str, "provider": str }
     """
     _check_kill_switch()
     _consume_daily_budget()
+    record_ai_call(uid=uid)
+    protective = is_protective_mode()
+    protective_cap = get_protective_max_tokens() if protective else None
+    if protective:
+        logger.info("AI protective mode active (>=95% daily quota); capping max_tokens=%d", protective_cap)
 
     errors = []
     rate_limited_count = 0
@@ -451,7 +477,15 @@ def generate(prompt, system=None, json_mode=False):  # NOSONAR
                 logger.info(f"Trying AI provider: {provider_name}")
                 start = time.time()
                 with timed(f'ai_{provider_name}'):
-                    content = provider_fn(prompt, system=system, json_mode=json_mode)
+                    if protective and _supports_max_tokens(provider_fn):
+                        content = provider_fn(
+                            prompt,
+                            system=system,
+                            json_mode=json_mode,
+                            max_tokens=protective_cap,
+                        )
+                    else:
+                        content = provider_fn(prompt, system=system, json_mode=json_mode)
                 elapsed = time.time() - start
                 logger.info(f"AI provider {provider_name} responded in {elapsed:.2f}s")
                 _reset_circuit(provider_name)
@@ -486,13 +520,16 @@ def generate(prompt, system=None, json_mode=False):  # NOSONAR
     raise RuntimeError(f"All AI providers failed: {error_summary}")
 
 
-def generate_json(prompt, system=None):
+def generate_json(prompt, system=None, uid=None):
     """
     Convenience wrapper that requests JSON output and parses it.
 
     Returns: dict with 'data' (parsed JSON), 'provider' (str)
     """
-    result = generate(prompt, system=system, json_mode=True)
+    gen_kwargs = {"system": system, "json_mode": True}
+    if uid is not None:
+        gen_kwargs["uid"] = uid
+    result = generate(prompt, **gen_kwargs)
     try:
         data = json.loads(result["content"])
     except json.JSONDecodeError:

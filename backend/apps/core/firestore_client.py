@@ -14,6 +14,19 @@ from apps.core.timing import timed, record_fs_io
 
 logger = logging.getLogger(__name__)
 
+
+def _record_fs_io(reads=0, writes=0, uid=None):
+    """Record per-request timing I/O and daily Firestore usage counters (fail-open)."""
+    record_fs_io(reads=reads, writes=writes)
+    try:
+        from apps.core.usage import record_firestore_reads, record_firestore_writes
+        if reads:
+            record_firestore_reads(reads, uid=uid)
+        if writes:
+            record_firestore_writes(writes, uid=uid)
+    except Exception:
+        pass
+
 _client_lock = threading.Lock()
 _firestore_client = None
 _rtdb_ref = None
@@ -111,7 +124,7 @@ def get_user(uid):
         return None
     with timed('firestore_get_user'):
         doc = db.collection('users').document(uid).get()
-    record_fs_io(reads=1)
+    _record_fs_io(reads=1, uid=uid)
     if not doc.exists:
         return None
     data = doc.to_dict()
@@ -131,7 +144,7 @@ def create_or_update_user(uid, data):
     data['updatedAt'] = datetime.utcnow().isoformat()
     with timed('firestore_write_user'):
         db.collection('users').document(uid).set(data, merge=True)
-    record_fs_io(writes=1)
+    _record_fs_io(writes=1, uid=uid)
     with _user_doc_cache_lock:
         _user_doc_cache.pop(uid, None)
     if 'githubTokenEncrypted' in data:
@@ -150,7 +163,8 @@ def get_documents_batch(doc_refs):
             for snap in db.get_all(doc_refs)
             if snap.exists
         ]
-    record_fs_io(reads=len(doc_refs))
+    record_count = len(doc_refs)
+    _record_fs_io(reads=record_count)
     return snaps
 
 
@@ -172,7 +186,7 @@ def get_user_repos(uid):
     with timed('firestore_get_repos'):
         docs = db.collection('users').document(uid).collection('repos').stream()
         repos = [{'id': doc.id, **doc.to_dict()} for doc in docs]
-    record_fs_io(reads=max(1, len(repos)))
+    _record_fs_io(reads=max(1, len(repos)), uid=uid)
     with _user_repos_cache_lock:
         _user_repos_cache[uid] = (now + _USER_REPOS_TTL, list(repos))
         _user_repos_cache.move_to_end(uid)
@@ -188,7 +202,7 @@ def connect_repo(uid, repo_id, repo_data):
         return False
     repo_data['connectedAt'] = datetime.utcnow().isoformat()
     db.collection('users').document(uid).collection('repos').document(repo_id).set(repo_data)
-    record_fs_io(writes=1)
+    _record_fs_io(writes=1, uid=uid)
     with _user_repos_cache_lock:
         _user_repos_cache.pop(uid, None)
     return True
@@ -200,7 +214,7 @@ def disconnect_repo(uid, repo_id):
     if not db:
         return False
     db.collection('users').document(uid).collection('repos').document(repo_id).delete()
-    record_fs_io(writes=1)
+    _record_fs_io(writes=1, uid=uid)
     with _user_repos_cache_lock:
         _user_repos_cache.pop(uid, None)
     return True
@@ -219,31 +233,37 @@ def delete_user_data(uid):
 
     batch = db.batch()
     ops_in_batch = 0
+    total_reads = 0
+    total_writes = 0
 
     def _queue_delete(ref):
-        nonlocal batch, ops_in_batch
+        nonlocal batch, ops_in_batch, total_writes
         batch.delete(ref)
         ops_in_batch += 1
-        record_fs_io(writes=1)
+        total_writes += 1
         if ops_in_batch >= 400:
             batch.commit()
             batch = db.batch()
             ops_in_batch = 0
 
     def delete_collection(coll_ref):
+        nonlocal total_reads
         for doc in coll_ref.stream():
-            record_fs_io(reads=1)
+            total_reads += 1
             for sub_coll in doc.reference.collections():
                 delete_collection(sub_coll)
             _queue_delete(doc.reference)
 
-    user_ref = db.collection('users').document(uid)
-    for sub_coll in user_ref.collections():
-        delete_collection(sub_coll)
+    try:
+        user_ref = db.collection('users').document(uid)
+        for sub_coll in user_ref.collections():
+            delete_collection(sub_coll)
 
-    _queue_delete(user_ref)
-    if ops_in_batch > 0:
-        batch.commit()
+        _queue_delete(user_ref)
+        if ops_in_batch > 0:
+            batch.commit()
+    finally:
+        _record_fs_io(reads=total_reads, writes=total_writes, uid=uid)
 
     # Clear ephemeral RTDB nodes for this user (job_status/{uid} and presence/*/{uid})
     clear_user_rtdb_data(uid)
@@ -258,6 +278,7 @@ def save_consent_record(uid, data):
     # Use timestamp as document ID to keep a history
     doc_id = data.get('timestamp', datetime.utcnow().isoformat())
     db.collection('users').document(uid).collection('consent_records').document(doc_id).set(data)
+    _record_fs_io(writes=1, uid=uid)
     return True
 
 
@@ -273,7 +294,9 @@ def get_consent_records(uid):
         .order_by('timestamp', direction='DESCENDING')
         .stream()
     )
-    return [{'id': doc.id, **doc.to_dict()} for doc in docs]
+    records = [{'id': doc.id, **doc.to_dict()} for doc in docs]
+    _record_fs_io(reads=max(1, len(records)), uid=uid)
+    return records
 
 
 def _repo_doc_ref(db, repo_id, uid=None):
@@ -290,7 +313,7 @@ def save_pr_review(repo_id, pr_number, data, uid=None):
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('pr_reviews').document(str(pr_number)).set(data)
-    record_fs_io(writes=1)
+    _record_fs_io(writes=1, uid=uid)
     return True
 
 
@@ -300,7 +323,7 @@ def get_pr_review(repo_id, pr_number, uid=None):
     if not db:
         return None
     doc = _repo_doc_ref(db, repo_id, uid=uid).collection('pr_reviews').document(str(pr_number)).get()
-    record_fs_io(reads=1)
+    _record_fs_io(reads=1, uid=uid)
     return doc.to_dict() if doc.exists else None
 
 
@@ -312,7 +335,7 @@ def save_security_scan(repo_id, pr_number, data, uid=None):
     payload = dict(data)
     payload['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('security_scans').document(str(pr_number)).set(payload)
-    record_fs_io(writes=1)
+    _record_fs_io(writes=1, uid=uid)
     return True
 
 
@@ -322,7 +345,7 @@ def get_security_scan(repo_id, pr_number, uid=None):
     if not db:
         return None
     doc = _repo_doc_ref(db, repo_id, uid=uid).collection('security_scans').document(str(pr_number)).get()
-    record_fs_io(reads=1)
+    _record_fs_io(reads=1, uid=uid)
     return doc.to_dict() if doc.exists else None
 
 
@@ -332,12 +355,17 @@ def get_user_security_scans(uid):
     if not db or not uid:
         return []
     scans = []
-    repo_docs = db.collection('users').document(uid).collection('repo_data').stream()
-    for repo_doc in repo_docs:
-        record_fs_io(reads=1)
-        for scan_doc in repo_doc.reference.collection('security_scans').stream():
-            record_fs_io(reads=1)
-            scans.append({'repoId': repo_doc.id, 'prNumber': scan_doc.id, **scan_doc.to_dict()})
+    total_reads = 0
+    try:
+        repo_docs = db.collection('users').document(uid).collection('repo_data').stream()
+        for repo_doc in repo_docs:
+            total_reads += 1
+            for scan_doc in repo_doc.reference.collection('security_scans').stream():
+                total_reads += 1
+                scans.append({'repoId': repo_doc.id, 'prNumber': scan_doc.id, **scan_doc.to_dict()})
+    finally:
+        if total_reads:
+            _record_fs_io(reads=total_reads, uid=uid)
     return scans
 
 
@@ -349,7 +377,7 @@ def _save_repo_subdoc(repo_id, subcollection, doc_id, data, uid=None):
     payload = dict(data)
     payload['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection(subcollection).document(str(doc_id)).set(payload)
-    record_fs_io(writes=1)
+    _record_fs_io(writes=1, uid=uid)
     return True
 
 
@@ -359,7 +387,7 @@ def _get_repo_subdoc(repo_id, subcollection, doc_id, uid=None):
     if not db:
         return None
     doc = _repo_doc_ref(db, repo_id, uid=uid).collection(subcollection).document(str(doc_id)).get()
-    record_fs_io(reads=1)
+    _record_fs_io(reads=1, uid=uid)
     return doc.to_dict() if doc.exists else None
 
 
@@ -369,12 +397,17 @@ def _get_user_subcollection_docs(uid, subcollection, id_field='docId'):
     if not db or not uid:
         return []
     items = []
-    repo_docs = db.collection('users').document(uid).collection('repo_data').stream()
-    for repo_doc in repo_docs:
-        record_fs_io(reads=1)
-        for item_doc in repo_doc.reference.collection(subcollection).stream():
-            record_fs_io(reads=1)
-            items.append({'repoId': repo_doc.id, id_field: item_doc.id, **item_doc.to_dict()})
+    total_reads = 0
+    try:
+        repo_docs = db.collection('users').document(uid).collection('repo_data').stream()
+        for repo_doc in repo_docs:
+            total_reads += 1
+            for item_doc in repo_doc.reference.collection(subcollection).stream():
+                total_reads += 1
+                items.append({'repoId': repo_doc.id, id_field: item_doc.id, **item_doc.to_dict()})
+    finally:
+        if total_reads:
+            _record_fs_io(reads=total_reads, uid=uid)
     return items
 
 
@@ -430,7 +463,7 @@ def save_docs(repo_id, doc_id, data, uid=None):
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('docs').document(doc_id).set(data)
-    record_fs_io(writes=1)
+    _record_fs_io(writes=1, uid=uid)
     return True
 
 
@@ -441,7 +474,7 @@ def save_triage(repo_id, issue_number, data, uid=None):
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('triage').document(str(issue_number)).set(data)
-    record_fs_io(writes=1)
+    _record_fs_io(writes=1, uid=uid)
     return True
 
 
@@ -452,7 +485,7 @@ def save_test(repo_id, test_id, data, uid=None):
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('tests').document(test_id).set(data)
-    record_fs_io(writes=1)
+    _record_fs_io(writes=1, uid=uid)
     return True
 
 
@@ -463,7 +496,7 @@ def save_health_report(repo_id, report_id, data, uid=None):
         return False
     data['createdAt'] = datetime.utcnow().isoformat()
     _repo_doc_ref(db, repo_id, uid=uid).collection('health_reports').document(report_id).set(data)
-    record_fs_io(writes=1)
+    _record_fs_io(writes=1, uid=uid)
     return True
 
 
@@ -477,7 +510,9 @@ def get_latest_health_report(repo_id, uid=None):
             .order_by('createdAt', direction='DESCENDING')
             .limit(1)
             .stream())
-    for doc in docs:
+    items = list(docs)
+    _record_fs_io(reads=max(1, len(items)), uid=uid)
+    for doc in items:
         return {'id': doc.id, **doc.to_dict()}
     return None
 

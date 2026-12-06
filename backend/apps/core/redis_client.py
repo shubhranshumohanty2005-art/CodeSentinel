@@ -16,6 +16,15 @@ from apps.core.timing import timed
 
 logger = logging.getLogger(__name__)
 
+
+def _record_commands(count=1):
+    """Best-effort daily Redis command counter (fail-open, non-recursive)."""
+    try:
+        from apps.core.usage import record_redis_commands
+        record_redis_commands(count)
+    except Exception:
+        pass
+
 _lock = threading.Lock()
 _redis_pool = None
 _redis_client = None
@@ -93,6 +102,7 @@ def cache_get_json(key):
     try:
         with timed('redis_get'):
             raw = client.get(key)
+        _record_commands(1)
         return json.loads(raw) if raw is not None else None
     except Exception as e:
         _trip_fail_open(e)
@@ -109,6 +119,7 @@ def cache_mget_json(keys):
     try:
         with timed('redis_mget'):
             raw_values = client.mget(keys)
+        _record_commands(1)
         return {
             k: json.loads(v)
             for k, v in zip(keys, raw_values, strict=False)
@@ -128,6 +139,7 @@ def cache_set_json(key, value, ttl_seconds):
         payload = json.dumps(value)
         with timed('redis_set'):
             client.setex(key, int(ttl_seconds), payload)
+        _record_commands(1)
         return True
     except Exception as e:
         _trip_fail_open(e)
@@ -141,6 +153,7 @@ def cache_delete(key):
         return False
     try:
         client.delete(key)
+        _record_commands(1)
         return True
     except Exception as e:
         _trip_fail_open(e)
@@ -159,6 +172,7 @@ def cache_delete_many(keys):
         for k in keys:
             pipe.delete(k)
         pipe.execute()
+        _record_commands(len(keys))
         return True
     except Exception as e:
         _trip_fail_open(e)
@@ -173,6 +187,7 @@ def acquire_lock(lock_key, ttl_seconds=30):
     token = uuid.uuid4().hex
     try:
         acquired = client.set(lock_key, token, nx=True, ex=int(ttl_seconds))
+        _record_commands(1)
         return token if acquired else None
     except Exception as e:
         _trip_fail_open(e)
@@ -190,5 +205,8 @@ def release_lock(lock_key, token):
         current = client.get(lock_key)
         if current == token:
             client.delete(lock_key)
+            _record_commands(2)
+        else:
+            _record_commands(1)
     except Exception as e:
         _trip_fail_open(e)
