@@ -75,14 +75,39 @@ export const privacyContent = {
     {
       id: 'storage-retention',
       title: '6. Storage & Retention',
-      body: `**Where data is stored:** All durable data is stored in Google Cloud Firestore. Real-time job progress is temporarily held in Firebase Realtime Database and cleared once the Firestore write succeeds.
+      body: `**Where data is stored:** All durable data is stored in Google Cloud Firestore. Ephemeral real-time job progress is temporarily held in Firebase Realtime Database and cleared once the Firestore write succeeds (SSE streams skip RTDB writes altogether). Short-lived caches and rate-limit counters live in Upstash Redis, and browser preferences/snapshots are stored in \`localStorage\` and IndexedDB.
 
-**Retention periods:**
-- Account profile data: retained while your account is active, deleted within ${C.deletionResponseDays} days of an account deletion request.
-- PR reviews, security scan reports (containing only masked secret previews, never raw secrets), dependency health reports, coverage gap reports, breaking change reports (summaries and counts scoped by \`uid\`), docs, triage results, and test scaffolds: retained for ${C.reviewRetentionDays} days, then automatically purged.
-- Server logs: retained for ${C.logsRetentionDays} days.
+**Retention periods by storage layer:**
 
-**Backups:** Firestore data is backed up via Google Cloud's automatic replication. We do not maintain separate long-term backup archives of user-generated content.`,
+- **Google Cloud Firestore (durable store):**
+  - **Account profile & encrypted GitHub token** (\`users/{uid}\`): retained while your account is active; deleted immediately upon in-app account deletion (or within ${C.deletionResponseDays} days for emailed deletion requests). Your GitHub token is removed immediately when you disconnect GitHub.
+  - **Connected repository metadata** (\`users/{uid}/repos\`): retained until disconnected or account deletion (up to ${C.reviewRetentionDays} days after disconnection if orphaned).
+  - **Analysis reports** (\`pr_reviews\`, \`security_scans\` containing only masked secret previews, \`dep_health\`, \`coverage_gaps\`, \`breaking_changes\`, \`docs\`, \`triage\`, \`tests\`, and \`health_reports\` under \`users/{uid}/repo_data\`): retained for ${C.reviewRetentionDays} days or until account deletion.
+  - **Consent audit records** (\`users/{uid}/consent_records\`): retained while your account is active for compliance, then deleted upon account deletion.
+- **Firebase Realtime Database (ephemeral live state):**
+  - **Job progress** (\`job_status/{uid}/{repoId}/{jobId}\`): cleared once the Firestore write completes (or skipped during SSE streaming), and deleted immediately on account deletion.
+  - **Presence indicators** (\`presence/{repoId}/{uid}\`): ephemeral session state, deleted immediately on account deletion.
+- **Upstash Redis (ephemeral cache & rate-limit counters):**
+  - **Verified Firebase ID token cache** (\`fb_tok:{hash}\`): up to 60 seconds (capped at token expiry).
+  - **Encrypted GitHub token cache** (\`gh_enc_tok:{uid}\`): 5 minutes (300 seconds), evicted immediately on GitHub disconnect or account deletion.
+  - **GitHub API response cache** (\`gh_cache:*\`): 60 seconds.
+  - **Repository list SWR cache** (\`repos_swr:{uid}\`): 5-minute fresh window / 30-minute (1,800 seconds) maximum retention, evicted immediately on disconnect or account deletion.
+  - **SSE job recovery records** (\`job_rec:{uid}:{repoId}:{jobId}\`): 15 minutes (900 seconds), deleted on account deletion.
+  - **Tool & AI result caches** (\`ai_cache:*:{uid}:*\`): 1 hour (3,600 seconds; changelog cache 30 minutes / 1,800 seconds), deleted on account deletion.
+  - **Public dependency caches** (\`osv:v1:*\`, \`dep_health:*\`): 24 hours (86,400 seconds; non-PII public package metadata only).
+  - **Daily rate-limit/budget counters** (\`*:daily:{uid}:*\`, \`ai_usage:daily:*\`): 48 hours; **anonymous daily aggregate counters** (\`metrics:*\`): 7 days; **AI circuit breaker flags** (\`ai_cb:*\`): 60 seconds.
+- **Server logs & Sentry error tracking:**
+  - **Application server logs** (structured JSON with hashed \`uid_hash\`, zero raw secrets or tokens): retained up to ${C.logsRetentionDays} days.
+  - **Sentry error reports** (optional, PII-scrubbed with hashed user ID): retained up to ${C.logsRetentionDays} days.
+- **Browser cookies, \`localStorage\`, & IndexedDB:**
+  - **Firebase Auth session** (\`firebaseLocalStorageDb\` IndexedDB): until sign-out or account deletion.
+  - **Cookie consent preferences & local audit log** (\`${C.consentStorageKey}\`, \`${C.consentRecordsKey}\` in \`localStorage\`): up to 365 days (cleared on account deletion or browser site-data clear).
+  - **AI code-sharing consent** (\`cs_ai_consent:{uid}\` in \`localStorage\`): until withdrawn, sign-out, or account deletion.
+  - **OAuth scope preference** (\`cs_oauth_scope\` in \`localStorage\`): until changed or account deletion.
+  - **Repository list snapshot** (\`codesentinel_rq_cache_v1\` in \`localStorage\`): 5-minute stale window / 30-minute maximum retention (cleared on sign-out, auth expiry, or account deletion).
+  - **Firebase RTDB connection metadata** (\`firebase:host:*\`): browser session only.
+
+**Backups:** Firestore data is replicated across Google Cloud zones within its region; on our free-tier Firebase Spark deployment we do not maintain separate scheduled cloud backup archives of user-generated content, so deleted data cannot be restored once purged.`,
     },
     {
       id: 'user-rights',
