@@ -214,7 +214,7 @@ wait_for_url() {
   local max_wait="${2:-45}"
   local elapsed=0
   while [ "$elapsed" -lt "$max_wait" ]; do
-    if "$PYTHON" -c "import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2)" "$url" >/dev/null 2>&1; then
+    if "$PYTHON" -c "import sys, urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); opener.open(sys.argv[1], timeout=2)" "$url" >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
@@ -245,7 +245,8 @@ cmd_frontend_build() {
 }
 
 cmd_firebase_rules() {
-  npx --yes firebase-tools emulators:exec --only firestore,database --project demo-codesentinel \
+  env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy NO_PROXY="127.0.0.1,localhost" \
+    npx --yes firebase-tools emulators:exec --only firestore,database --project demo-codesentinel \
     "node --test --test-force-exit --test-timeout=20000 infra/rules.test.mjs"
 }
 
