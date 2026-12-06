@@ -168,6 +168,7 @@ def public_status(request):
 
     from apps.ai.ai_client import get_ai_guard_status
     from apps.core import metrics
+    from apps.core.usage import get_usage_status_summary
 
     resp = JsonResponse({
         'status': 'operational',
@@ -179,6 +180,7 @@ def public_status(request):
             'signups_today': metrics.get_daily_count('signups'),
             'analyses_today': metrics.get_daily_count('analyses'),
         },
+        'usage': get_usage_status_summary(),
     })
     resp['Cache-Control'] = 'public, max-age=30'
     return resp
