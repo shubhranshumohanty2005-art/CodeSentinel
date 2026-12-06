@@ -162,8 +162,9 @@ class JsonErrorHardeningMiddleware:
                     pass
 
         response = self.get_response(request)
+        from django.conf import settings as django_settings
         if (
-            not DEBUG
+            not django_settings.DEBUG
             and request.path.startswith('/api/')
             and response.status_code == 404
             and 'text/html' in response.get('Content-Type', '')
@@ -185,7 +186,8 @@ class JsonErrorHardeningMiddleware:
                 },
                 status=413,
             )
-        if not DEBUG:
+        from django.conf import settings as django_settings
+        if not django_settings.DEBUG:
             logging.getLogger('apps.core').exception(
                 'Unhandled server exception on %s %s', request.method, request.path
             )

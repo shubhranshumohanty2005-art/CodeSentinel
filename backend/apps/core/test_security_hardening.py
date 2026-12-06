@@ -43,7 +43,8 @@ class ProductionSettingsHardeningTests(TestCase):
 
     def test_django_debug_defaults_to_false_when_unset(self):
         env_clean = {k: v for k, v in os.environ.items() if k != 'DJANGO_DEBUG'}
-        with patch.dict(os.environ, env_clean, clear=True):
+        with patch.dict(os.environ, env_clean, clear=True), \
+             patch('dotenv.load_dotenv', return_value=False):
             cfg = runpy.run_path(str(SETTINGS_PATH))
         self.assertFalse(cfg['DEBUG'])
 
