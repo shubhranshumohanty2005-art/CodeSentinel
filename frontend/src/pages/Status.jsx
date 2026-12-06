@@ -8,6 +8,7 @@ export default function Status() {
   const [statusData, setStatusData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [lastCheckedAt, setLastCheckedAt] = useState(null);
 
   const loadStatus = async () => {
     setLoading(true);
@@ -22,6 +23,7 @@ export default function Status() {
     } catch (e) {
       setError(e.message || 'Could not reach backend status endpoint.');
     } finally {
+      setLastCheckedAt(new Date());
       setLoading(false);
     }
   };
@@ -31,9 +33,37 @@ export default function Status() {
     loadStatus();
   }, []);
 
+  const aiStatus = statusData?.ai;
+  const openCircuits = Array.isArray(aiStatus?.open_circuits) ? aiStatus.open_circuits : [];
+  const isQuotaExhausted = Boolean(
+    aiStatus?.quota_exhausted ||
+      (aiStatus?.daily_budget > 0 && (aiStatus?.daily_used ?? 0) >= aiStatus?.daily_budget)
+  );
+  const usage = statusData?.usage;
+  const protectiveMode = Boolean(usage?.protective_mode);
+  const usageWarning =
+    typeof usage?.warning === 'string'
+      ? usage.warning.trim()
+      : usage?.warning
+        ? 'Usage is approaching free-tier service limits; protective throttling may be active.'
+        : '';
+
   return (
     <PageShell title="🟢 System Status" subtitle="Live backend health, dependency checks, and aggregate usage">
-      <div className="mb-4 flex justify-end">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 text-xs text-white/50">
+          <span>
+            Last health check:{' '}
+            <span className="font-mono text-white/75">
+              {lastCheckedAt ? lastCheckedAt.toLocaleString() : loading ? 'Checking...' : '—'}
+            </span>
+          </span>
+          {statusData?.version && (
+            <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-white/70">
+              {`v${statusData.version}`}
+            </span>
+          )}
+        </div>
         <button onClick={loadStatus} disabled={loading} className="btn-ghost text-xs py-1.5 px-3">
           {loading ? 'Checking...' : 'Refresh'}
         </button>
@@ -42,6 +72,20 @@ export default function Status() {
       {error && (
         <GlassCard className="mb-6 border-red-500/30">
           <p className="text-red-400 text-sm">{error}</p>
+        </GlassCard>
+      )}
+
+      {(protectiveMode || usageWarning) && (
+        <GlassCard className="mb-6 border-amber-400/30 bg-amber-500/5">
+          <div role="status" className="flex flex-col gap-1 text-sm">
+            <p className="font-semibold text-amber-300">
+              {protectiveMode ? 'Protective Mode Active' : 'Service Usage Warning'}
+            </p>
+            <p className="text-xs text-amber-200/90">
+              {usageWarning ||
+                'Protective mode is active to stay within free-tier infrastructure limits. Cached reports remain available while new heavy jobs may be throttled.'}
+            </p>
+          </div>
         </GlassCard>
       )}
 
@@ -81,10 +125,28 @@ export default function Status() {
       {statusData && (
         <GlassCard>
           <h3 className="text-base font-semibold text-white mb-4">AI Guardrails &amp; Daily Usage (Anonymous)</h3>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-sm">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 text-sm">
             <div>
               <p className="text-xs text-white/40">AI Pipeline</p>
-              <p className="font-semibold text-white">{statusData.ai?.enabled ? 'Active' : 'Paused'}</p>
+              <p className="font-semibold text-white">{aiStatus?.enabled ? 'Active' : 'Paused'}</p>
+            </div>
+            <div>
+              <p className="text-xs text-white/40">AI Quota</p>
+              <p className={`font-semibold ${isQuotaExhausted ? 'text-amber-300' : 'text-emerald-300'}`}>
+                {isQuotaExhausted ? 'Exhausted' : 'Available'}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-white/40">Open Circuits</p>
+              <p className={`font-semibold ${openCircuits.length > 0 ? 'text-amber-300' : 'text-emerald-300'}`}>
+                {openCircuits.length > 0 ? openCircuits.join(', ') : 'None'}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-white/40">Daily Budget Used</p>
+              <p className="font-semibold text-white">
+                {aiStatus?.daily_used ?? 0} / {aiStatus?.daily_budget ?? 0}
+              </p>
             </div>
             <div>
               <p className="text-xs text-white/40">Signups Today</p>
@@ -94,16 +156,16 @@ export default function Status() {
               <p className="text-xs text-white/40">Analyses Today</p>
               <p className="font-semibold text-white">{statusData.metrics?.analyses_today ?? 0}</p>
             </div>
-            <div>
-              <p className="text-xs text-white/40">Daily Budget Used</p>
-              <p className="font-semibold text-white">
-                {statusData.ai?.daily_used ?? 0} / {statusData.ai?.daily_budget ?? 0}
-              </p>
-            </div>
           </div>
-          {(statusData.ai?.quota_exhausted ||
-            (statusData.ai?.daily_budget > 0 &&
-              (statusData.ai?.daily_used ?? 0) >= statusData.ai?.daily_budget)) && (
+          {openCircuits.length > 0 && (
+            <div
+              role="status"
+              className="mt-4 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-xs text-amber-200"
+            >
+              {`Circuit breaker temporarily open for: ${openCircuits.join(', ')}. AI requests automatically fail over to healthy providers in the fallback chain.`}
+            </div>
+          )}
+          {isQuotaExhausted && (
             <div
               role="status"
               className="mt-4 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-xs text-amber-200"
@@ -121,7 +183,7 @@ export default function Status() {
             <span>
               Feedback or bug report?
               {statusData.version && (
-                <span className="ml-2 font-mono text-white/50">v{statusData.version}</span>
+                <span className="ml-2 font-mono text-white/50">{`v${statusData.version}`}</span>
               )}
             </span>
             <a
