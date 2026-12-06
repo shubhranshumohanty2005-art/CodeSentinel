@@ -1,0 +1,299 @@
+name: Production Health & Incident Monitor
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: prod-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Run production health checks with cold-start retries
+        id: check
+        env:
+          FRONTEND_URL: ${{ vars.FRONTEND_URL || 'https://code-sentinel-seven.vercel.app' }}
+          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://codesentinel-1-w52d.onrender.com' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+
+          FRONTEND_URL = os.environ["FRONTEND_URL"].rstrip("/")
+          BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
+          RUN_URL = os.environ["RUN_URL"]
+          MAX_ATTEMPTS = 4
+          RETRY_SLEEP_SECONDS = 20
+          REQUEST_TIMEOUT_SECONDS = 45
+          USER_AGENT = "CodeSentinel-ProdMonitor/1.0"
+
+          def http_get(url, timeout=REQUEST_TIMEOUT_SECONDS):
+              req = urllib.request.Request(
+                  url,
+                  method="GET",
+                  headers={
+                      "User-Agent": USER_AGENT,
+                      "Accept": "application/json, text/html, application/javascript, */*",
+                      "Cache-Control": "no-cache",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  status = resp.getcode()
+                  body = resp.read().decode("utf-8", errors="replace")
+                  return status, body
+
+          def with_retries(name, fn):
+              last_error = None
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  try:
+                      detail = fn()
+                      print(f"[PASS] {name} (attempt {attempt}/{MAX_ATTEMPTS}): {detail}")
+                      return True, detail
+                  except Exception as exc:
+                      last_error = str(exc)
+                      print(f"[WARN] {name} attempt {attempt}/{MAX_ATTEMPTS} failed: {last_error}")
+                      if attempt < MAX_ATTEMPTS:
+                          time.sleep(RETRY_SLEEP_SECONDS)
+              print(f"[FAIL] {name} failed after {MAX_ATTEMPTS} attempts: {last_error}")
+              return False, last_error or "Unknown error"
+
+          def check_frontend():
+              status, html = http_get(f"{FRONTEND_URL}/")
+              if status != 200:
+                  raise RuntimeError(f"GET / returned HTTP {status}")
+
+              entry_match = re.search(
+                  r'<script[^>]+type=["\']module["\'][^>]+src=["\']([^"\']+\.js)["\']',
+                  html,
+                  re.IGNORECASE,
+              ) or re.search(
+                  r'<script[^>]+src=["\'](/assets/[^"\']+\.js)["\']',
+                  html,
+                  re.IGNORECASE,
+              )
+              if not entry_match:
+                  raise RuntimeError("Could not find entry module script in index.html")
+
+              entry_src = entry_match.group(1)
+              entry_url = urllib.parse.urljoin(f"{FRONTEND_URL}/", entry_src)
+              entry_status, entry_js = http_get(entry_url)
+              if entry_status != 200 or len(entry_js) < 100:
+                  raise RuntimeError(f"Entry JS {entry_src} returned HTTP {entry_status} (len={len(entry_js)})")
+
+              entry_basename = os.path.basename(urllib.parse.urlparse(entry_url).path)
+              chunk_candidates = re.findall(r'assets/[A-Za-z0-9._-]+\.js', entry_js)
+              lazy_chunk = None
+              for candidate in chunk_candidates:
+                  if os.path.basename(candidate) != entry_basename:
+                      if os.path.basename(candidate).startswith("Status-"):
+                          lazy_chunk = f"/{candidate}"
+                          break
+                      if lazy_chunk is None:
+                          lazy_chunk = f"/{candidate}"
+
+              if lazy_chunk is None:
+                  preload_matches = re.findall(
+                      r'<link[^>]+rel=["\']modulepreload["\'][^>]+href=["\']([^"\']+\.js)["\']',
+                      html,
+                      re.IGNORECASE,
+                  )
+                  for href in preload_matches:
+                      if os.path.basename(href) != entry_basename:
+                          lazy_chunk = href
+                          break
+
+              if not lazy_chunk:
+                  raise RuntimeError("Could not locate any lazy route chunk /assets/*.js")
+
+              chunk_url = urllib.parse.urljoin(f"{FRONTEND_URL}/", lazy_chunk)
+              chunk_status, chunk_js = http_get(chunk_url)
+              if chunk_status != 200 or not chunk_js:
+                  raise RuntimeError(f"Lazy chunk {lazy_chunk} returned HTTP {chunk_status}")
+
+              route_status, _ = http_get(f"{FRONTEND_URL}/status")
+              if route_status != 200:
+                  raise RuntimeError(f"GET /status returned HTTP {route_status}")
+
+              return f"HTTP 200; entry={entry_src}; chunk={lazy_chunk}; /status=200"
+
+          def check_backend_health():
+              status, body = http_get(f"{BACKEND_URL}/api/health")
+              if status != 200:
+                  raise RuntimeError(f"GET /api/health returned HTTP {status}")
+              data = json.loads(body)
+              if data.get("status") != "healthy":
+                  raise RuntimeError(f"Expected status=='healthy', got {data.get('status')!r}")
+              return f"HTTP 200; status={data.get('status')}"
+
+          def check_backend_deep_health():
+              status, body = http_get(f"{BACKEND_URL}/api/health?deep=true")
+              if status != 200:
+                  raise RuntimeError(f"GET /api/health?deep=true returned HTTP {status}")
+              data = json.loads(body)
+              checks = data.get("checks") or {}
+              redis_status = (checks.get("redis") or {}).get("status")
+              firebase_status = (checks.get("firebase") or {}).get("status")
+              if redis_status != "ok" or firebase_status != "ok":
+                  raise RuntimeError(
+                      f"Deep check unhealthy: redis={redis_status!r}, firebase={firebase_status!r}"
+                  )
+              return f"HTTP 200; redis={redis_status}; firebase={firebase_status}"
+
+          warnings = []
+
+          def check_backend_status():
+              status, body = http_get(f"{BACKEND_URL}/api/status")
+              if status != 200:
+                  raise RuntimeError(f"GET /api/status returned HTTP {status}")
+              data = json.loads(body)
+              version = data.get("version")
+              if not version:
+                  raise RuntimeError("Missing version in /api/status")
+              ai = data.get("ai")
+              if not isinstance(ai, dict):
+                  raise RuntimeError("Missing ai object in /api/status")
+              if "quota_exhausted" not in ai or not isinstance(ai["quota_exhausted"], bool):
+                  raise RuntimeError("Missing or invalid ai.quota_exhausted in /api/status")
+              if "open_circuits" not in ai or not isinstance(ai["open_circuits"], list):
+                  raise RuntimeError("Missing or invalid ai.open_circuits in /api/status")
+              open_circuits = ai["open_circuits"]
+              if len(open_circuits) >= 3:
+                  raise RuntimeError(f"All AI provider circuits open: {open_circuits}")
+              if open_circuits:
+                  warnings.append(f"Open AI circuits detected (non-fatal fallback active): {open_circuits}")
+              if ai["quota_exhausted"]:
+                  warnings.append("AI daily quota is currently marked exhausted (ai.quota_exhausted=true).")
+              return (
+                  f"HTTP 200; version={version}; quota_exhausted={ai['quota_exhausted']}; "
+                  f"open_circuits={open_circuits}"
+              )
+
+          results = []
+          for label, check_fn in [
+              ("Frontend (Vercel + assets + /status)", check_frontend),
+              ("Backend /api/health", check_backend_health),
+              ("Backend /api/health?deep=true", check_backend_deep_health),
+              ("Backend /api/status", check_backend_status),
+          ]:
+              ok, info = with_retries(label, check_fn)
+              results.append((label, ok, info))
+
+          all_passed = all(ok for _, ok, _ in results)
+          checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+          lines = [
+              f"### Production Monitor ({'PASSED' if all_passed else 'FAILED'})",
+              "",
+              f"- **Checked at:** {checked_at}",
+              f"- **Workflow run:** {RUN_URL}",
+              "",
+              "| Check | Result | Details |",
+              "|---|---|---|",
+          ]
+          for label, ok, info in results:
+              safe_info = info.replace("|", "\\|").replace("\n", " ")
+              lines.append(f"| {label} | {'PASS' if ok else 'FAIL'} | `{safe_info}` |")
+
+          if warnings:
+              lines.append("")
+              lines.append("**Warnings:**")
+              for w in warnings:
+                  lines.append(f"- {w}")
+
+          report = "\n".join(lines) + "\n"
+
+          with open("/tmp/monitor-report.md", "w", encoding="utf-8") as f:
+              if all_passed:
+                  f.write("All production health checks recovered and passed.\n\n")
+              else:
+                  f.write("One or more production health checks failed after cold-start retries.\n\n")
+              f.write(report)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(report)
+
+          output_path = os.environ.get("GITHUB_OUTPUT")
+          if output_path:
+              with open(output_path, "a", encoding="utf-8") as f:
+                  f.write(f"passed={'true' if all_passed else 'false'}\n")
+          PY
+
+      - name: Manage production incident issue
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PASSED: ${{ steps.check.outputs.passed }}
+          REPO: ${{ github.repository }}
+        run: |
+          INCIDENT_TITLE="Production Incident: CodeSentinel health check failing"
+          LABEL_NAME="production-incident"
+
+          # Ensure the incident label exists
+          if ! gh api "repos/${REPO}/labels/${LABEL_NAME}" >/dev/null 2>&1; then
+            gh label create "$LABEL_NAME" \
+              --repo "$REPO" \
+              --color "d73a4a" \
+              --description "Automated production health check incident" || true
+          fi
+
+          ISSUE_NUMBER=$(gh issue list \
+            --repo "$REPO" \
+            --state open \
+            --label "$LABEL_NAME" \
+            --limit 50 \
+            --json number,title | python3 -c '
+          import json, sys
+          target = sys.argv[1]
+          issues = json.load(sys.stdin)
+          matches = [str(i["number"]) for i in issues if i.get("title") == target]
+          print(matches[0] if matches else "")
+          ' "$INCIDENT_TITLE")
+
+          if [ "$PASSED" != "true" ]; then
+            if [ ! -f /tmp/monitor-report.md ]; then
+              echo "Production health check job failed before report generation." > /tmp/monitor-report.md
+            fi
+            if [ -n "$ISSUE_NUMBER" ]; then
+              echo "Updating existing open incident issue #$ISSUE_NUMBER"
+              gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body-file /tmp/monitor-report.md
+            else
+              echo "Opening new incident issue"
+              gh issue create \
+                --repo "$REPO" \
+                --title "$INCIDENT_TITLE" \
+                --label "$LABEL_NAME" \
+                --body-file /tmp/monitor-report.md
+            fi
+          else
+            if [ -n "$ISSUE_NUMBER" ]; then
+              echo "Closing recovered incident issue #$ISSUE_NUMBER"
+              gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body-file /tmp/monitor-report.md
+              gh issue close "$ISSUE_NUMBER" --repo "$REPO" --reason completed
+            else
+              echo "All checks passed and no open incident issue exists."
+            fi
+          fi
+
+      - name: Fail job if checks failed
+        if: ${{ steps.check.outputs.passed != 'true' }}
+        run: |
+          echo "::error::Production health checks failed. See step summary and incident issue."
+          exit 1
