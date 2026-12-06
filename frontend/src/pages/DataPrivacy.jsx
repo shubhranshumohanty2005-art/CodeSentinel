@@ -40,26 +40,34 @@ const DATA_ITEMS = [
   {
     category: 'Code Content',
     what: 'PR diffs, file snippets, issues, commits',
-    why: 'Running the 5 AI tools',
-    where: 'Sent to AI provider, results in Firestore',
+    why: 'Running the 9 CodeSentinel tools',
+    where: 'Sent to AI provider (if consented), results in Firestore',
     whoSees: 'CodeSentinel + 1 AI provider per request',
     retention: `${C.reviewRetentionDays} days`,
   },
   {
     category: 'Analysis Results',
-    what: 'PR reviews, docs, triage, tests, health reports',
+    what: 'PR reviews, security scans, dependency health, coverage gaps, breaking changes, docs, triage, tests, health reports',
     why: 'Displaying results to you',
-    where: 'Firestore',
+    where: 'Firestore (plus 1h Redis AI/scan cache)',
     whoSees: 'You',
-    retention: `${C.reviewRetentionDays} days`,
+    retention: `${C.reviewRetentionDays} days (1h in Redis)`,
+  },
+  {
+    category: 'Ephemeral Progress & Caches',
+    what: 'Job status, repo list SWR snapshot, AI consent & query cache',
+    why: 'Live progress streaming, fast loads & offline resilience',
+    where: 'Firebase RTDB, Upstash Redis, browser localStorage',
+    whoSees: 'You, CodeSentinel backend',
+    retention: 'RTDB: cleared on completion; Redis: 60s–24h; localStorage: 30m–365d or until deletion',
   },
   {
     category: 'Usage Logs',
-    what: 'Timestamps, tool used, AI provider, errors',
+    what: 'Timestamps, tool used, AI provider, hashed UID, errors',
     why: 'Service reliability & debugging',
-    where: 'Server logs',
+    where: 'Server logs + optional Sentry',
     whoSees: 'CodeSentinel operators',
-    retention: `${C.logsRetentionDays} days`,
+    retention: `Up to ${C.logsRetentionDays} days`,
   },
 ];
 
@@ -112,6 +120,8 @@ export default function DataPrivacy() {
       try {
         window.localStorage?.removeItem('cs_oauth_scope');
         window.localStorage?.removeItem('codesentinel_consent');
+        window.localStorage?.removeItem(C.consentStorageKey);
+        window.localStorage?.removeItem(C.consentRecordsKey);
       } catch {
         // Ignore storage errors
       }

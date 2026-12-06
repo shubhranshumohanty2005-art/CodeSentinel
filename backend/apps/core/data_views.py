@@ -24,17 +24,27 @@ def download_my_data(request):
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
-    with ThreadPoolExecutor(max_workers=7) as executor:
+    with ThreadPoolExecutor(max_workers=12) as executor:
         f_user = executor.submit(db.get_user, uid)
         f_repos = executor.submit(db.get_user_repos, uid)
         f_consents = executor.submit(db.get_consent_records, uid)
+        f_pr_reviews = executor.submit(db.get_user_pr_reviews, uid)
+        f_docs = executor.submit(db.get_user_docs, uid)
+        f_triage = executor.submit(db.get_user_triage_reports, uid)
+        f_tests = executor.submit(db.get_user_test_scaffolds, uid)
+        f_health = executor.submit(db.get_user_health_reports, uid)
         f_scans = executor.submit(db.get_user_security_scans, uid)
         f_dep_health = executor.submit(db.get_user_dep_health_reports, uid)
         f_coverage_gaps = executor.submit(db.get_user_coverage_gap_reports, uid)
         f_breaking_changes = executor.submit(db.get_user_breaking_change_reports, uid)
-        user_profile = f_user.result() or {}
+        user_profile = dict(f_user.result() or {})
         repos = f_repos.result()
         consent_records = f_consents.result()
+        pr_reviews = f_pr_reviews.result()
+        docs = f_docs.result()
+        triage_reports = f_triage.result()
+        test_scaffolds = f_tests.result()
+        health_reports = f_health.result()
         security_scans = f_scans.result()
         dep_health_reports = f_dep_health.result()
         coverage_gap_reports = f_coverage_gaps.result()
@@ -48,6 +58,11 @@ def download_my_data(request):
         'profile': user_profile,
         'connectedRepos': repos,
         'consentRecords': consent_records,
+        'prReviews': pr_reviews,
+        'docs': docs,
+        'triageReports': triage_reports,
+        'testScaffolds': test_scaffolds,
+        'healthReports': health_reports,
         'securityScans': security_scans,
         'depHealthReports': dep_health_reports,
         'coverageGapReports': coverage_gap_reports,
@@ -72,6 +87,7 @@ def delete_my_account(request):
         db.invalidate_github_token_cache(uid)
         from apps.github_integration.services import invalidate_user_repos_cache
         invalidate_user_repos_cache(uid)
+        db.clear_user_redis_data(uid)
 
         # Attempt to delete Firebase Auth user
         try:
