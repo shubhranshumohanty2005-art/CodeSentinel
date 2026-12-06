@@ -247,6 +247,8 @@ def delete_user_data(uid):
 
     # Clear ephemeral RTDB nodes for this user (job_status/{uid} and presence/*/{uid})
     clear_user_rtdb_data(uid)
+    # Clear user-scoped Redis keys and local in-memory caches
+    clear_user_redis_data(uid)
     return True
 
 
@@ -324,6 +326,31 @@ def get_security_scan(repo_id, pr_number, uid=None):
     doc = _repo_doc_ref(db, repo_id, uid=uid).collection('security_scans').document(str(pr_number)).get()
     record_fs_io(reads=1)
     return doc.to_dict() if doc.exists else None
+
+
+def get_user_pr_reviews(uid):
+    """List all saved PR review reports for a user across connected repo_data docs."""
+    return _get_user_subcollection_docs(uid, 'pr_reviews', id_field='prNumber')
+
+
+def get_user_docs(uid):
+    """List all saved generated docs/changelogs for a user across connected repo_data docs."""
+    return _get_user_subcollection_docs(uid, 'docs', id_field='docId')
+
+
+def get_user_triage_reports(uid):
+    """List all saved bug triage reports for a user across connected repo_data docs."""
+    return _get_user_subcollection_docs(uid, 'triage', id_field='issueNumber')
+
+
+def get_user_test_scaffolds(uid):
+    """List all saved test scaffolds for a user across connected repo_data docs."""
+    return _get_user_subcollection_docs(uid, 'tests', id_field='testId')
+
+
+def get_user_health_reports(uid):
+    """List all saved repo health reports for a user across connected repo_data docs."""
+    return _get_user_subcollection_docs(uid, 'health_reports', id_field='reportId')
 
 
 def get_user_security_scans(uid):
@@ -627,6 +654,49 @@ def clear_job_status(repo_id, job_id, uid=None):
             ref.child(_job_status_path(repo_id, job_id, uid=uid)).delete()
     except Exception as e:
         logger.warning(f"Failed to clear job status from RTDB: {e}")
+
+
+def clear_user_redis_data(uid):
+    """Remove all user-scoped Redis keys (tokens, SWR repos, AI caches, job records) and local caches."""
+    if not uid:
+        return False
+    with _gh_token_cache_lock:
+        _gh_token_cache.pop(uid, None)
+    with _user_doc_cache_lock:
+        _user_doc_cache.pop(uid, None)
+    with _user_repos_cache_lock:
+        _user_repos_cache.pop(uid, None)
+    cache_delete(f"gh_enc_tok:{uid}")
+    cache_delete(f"repos_swr:{uid}")
+    cache_delete(f"repos_lock:{uid}")
+
+    try:
+        from apps.core import scan_utils
+        uid_str = str(uid)
+        with scan_utils._job_record_lock:
+            to_del = [k for k in scan_utils._local_job_records if k[0] == uid_str]
+            for k in to_del:
+                scan_utils._local_job_records.pop(k, None)
+    except Exception as exc:
+        logger.warning(f"Failed to clear local job records for uid={uid}: {exc}")
+
+    from apps.core.redis_client import get_redis, cache_delete_many
+    r = get_redis()
+    if not r:
+        return True
+
+    keys_to_delete = []
+    for pattern in (f"ai_cache:*:{uid}:*", f"job_rec:{uid}:*"):
+        try:
+            if hasattr(r, 'scan_iter'):
+                keys_to_delete.extend(list(r.scan_iter(match=pattern, count=100) or []))
+            elif hasattr(r, 'keys'):
+                keys_to_delete.extend(list(r.keys(pattern) or []))
+        except Exception as exc:
+            logger.warning(f"Redis key scan failed for pattern={pattern}: {exc}")
+    if keys_to_delete:
+        cache_delete_many(keys_to_delete)
+    return True
 
 
 def clear_user_rtdb_data(uid):
