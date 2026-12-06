@@ -1,8 +1,12 @@
 """
 Django settings for CodeSentinel project.
 """
+import logging
 import os
 from pathlib import Path
+import re
+from django.core.exceptions import RequestDataTooBig
+from django.http import JsonResponse
 from django.middleware.gzip import GZipMiddleware
 from django.middleware.http import ConditionalGetMiddleware
 
@@ -16,8 +20,23 @@ if env_path.is_file():
     load_dotenv(dotenv_path=env_path)
 
 SECRET_KEY = os.getenv('DJANGO_SECRET_KEY', 'dev-secret-key-change-in-production')
-DEBUG = os.getenv('DJANGO_DEBUG', 'True').lower() in ('true', '1', 'yes')
-ALLOWED_HOSTS = os.getenv('DJANGO_ALLOWED_HOSTS', '*').split(',')
+DEBUG = os.getenv('DJANGO_DEBUG', 'False').lower() in ('true', '1', 'yes')
+if not DEBUG and (not SECRET_KEY or SECRET_KEY == 'dev-secret-key-change-in-production'):
+    logging.getLogger('codesentinel.security').warning(
+        'DJANGO_SECRET_KEY is using the development fallback while DEBUG=False.'
+    )
+
+_raw_allowed_hosts = os.getenv('DJANGO_ALLOWED_HOSTS', '*' if DEBUG else 'localhost,127.0.0.1')
+_parsed_hosts = [h.strip() for h in _raw_allowed_hosts.split(',') if h.strip()]
+if not DEBUG:
+    _safe_hosts = [h for h in _parsed_hosts if '*' not in h]
+    if len(_safe_hosts) != len(_parsed_hosts):
+        logging.getLogger('codesentinel.security').warning(
+            'Wildcard entries in DJANGO_ALLOWED_HOSTS are disallowed when DEBUG=False and were stripped.'
+        )
+    ALLOWED_HOSTS = _safe_hosts or ['localhost', '127.0.0.1']
+else:
+    ALLOWED_HOSTS = _parsed_hosts or ['*']
 
 INSTALLED_APPS = [
     'django.contrib.contenttypes',
@@ -47,7 +66,9 @@ MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.common.CommonMiddleware',
     'codesentinel.settings.SSEAwareConditionalGetMiddleware',
+    'codesentinel.settings.JsonErrorHardeningMiddleware',
     'apps.core.firebase_auth.FirebaseAuthMiddleware',
+    'apps.core.throttling.PublicEndpointRateLimitMiddleware',
 ]
 
 
@@ -82,6 +103,7 @@ SESSION_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_HTTPONLY = True
 CSRF_COOKIE_SAMESITE = 'Lax'
 DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv('DATA_UPLOAD_MAX_MEMORY_SIZE', str(2 * 1024 * 1024)))
+FILE_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv('FILE_UPLOAD_MAX_MEMORY_SIZE', str(2 * 1024 * 1024)))
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
     SECURE_HSTS_SECONDS = 31536000
@@ -113,6 +135,70 @@ class ApiSecurityHeadersMiddleware:
         response.setdefault('Content-Security-Policy', self._csp_header)
         return response
 
+
+class JsonErrorHardeningMiddleware:
+    """Return safe JSON errors (no HTML or stack traces) for oversized payloads and unhandled errors."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        max_bytes = DATA_UPLOAD_MAX_MEMORY_SIZE
+        if max_bytes is not None:
+            content_length = request.META.get('CONTENT_LENGTH')
+            if content_length:
+                try:
+                    if int(content_length) > max_bytes:
+                        return JsonResponse(
+                            {
+                                'error': True,
+                                'code': 'PAYLOAD_TOO_LARGE',
+                                'message': 'Request payload exceeds maximum allowed size.',
+                                'status_code': 413,
+                            },
+                            status=413,
+                        )
+                except (TypeError, ValueError):
+                    pass
+
+        response = self.get_response(request)
+        if (
+            not DEBUG
+            and request.path.startswith('/api/')
+            and response.status_code == 404
+            and 'text/html' in response.get('Content-Type', '')
+        ):
+            return JsonResponse(
+                {'error': True, 'message': 'Not found.', 'status_code': 404},
+                status=404,
+            )
+        return response
+
+    def process_exception(self, request, exception):
+        if isinstance(exception, RequestDataTooBig):
+            return JsonResponse(
+                {
+                    'error': True,
+                    'code': 'PAYLOAD_TOO_LARGE',
+                    'message': 'Request payload exceeds maximum allowed size.',
+                    'status_code': 413,
+                },
+                status=413,
+            )
+        if not DEBUG:
+            logging.getLogger('apps.core').exception(
+                'Unhandled server exception on %s %s', request.method, request.path
+            )
+            return JsonResponse(
+                {
+                    'error': True,
+                    'message': 'An internal server error occurred.',
+                    'status_code': 500,
+                },
+                status=500,
+            )
+        return None
+
 ROOT_URLCONF = 'codesentinel.urls'
 
 TEMPLATES = [
@@ -139,19 +225,31 @@ DATABASES = {
 }
 
 # CORS
+_default_prod_cors_origins = [
+    'https://code-sentinel-seven.vercel.app',
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+]
 _cors_origins_env = os.getenv('CORS_ALLOWED_ORIGINS', '').strip()
 if _cors_origins_env:
     CORS_ALLOW_ALL_ORIGINS = False
-    CORS_ALLOWED_ORIGINS = [o.strip() for o in _cors_origins_env.split(',') if o.strip()]
+    _parsed_cors = [o.strip() for o in _cors_origins_env.split(',') if o.strip()]
+    if not DEBUG:
+        _safe_cors = [o for o in _parsed_cors if '*' not in o]
+        if len(_safe_cors) != len(_parsed_cors):
+            logging.getLogger('codesentinel.security').warning(
+                'Wildcard entries in CORS_ALLOWED_ORIGINS are disallowed when DEBUG=False and were stripped.'
+            )
+        CORS_ALLOWED_ORIGINS = _safe_cors or list(_default_prod_cors_origins)
+    else:
+        if '*' in _parsed_cors:
+            CORS_ALLOW_ALL_ORIGINS = True
+        CORS_ALLOWED_ORIGINS = [o for o in _parsed_cors if '*' not in o]
 elif DEBUG:
     CORS_ALLOW_ALL_ORIGINS = True
 else:
     CORS_ALLOW_ALL_ORIGINS = False
-    CORS_ALLOWED_ORIGINS = [
-        'https://code-sentinel-seven.vercel.app',
-        'http://localhost:5173',
-        'http://127.0.0.1:5173',
-    ]
+    CORS_ALLOWED_ORIGINS = list(_default_prod_cors_origins)
 CORS_ALLOW_CREDENTIALS = True
 CORS_EXPOSE_HEADERS = ['Server-Timing', 'X-Response-Time-Ms', 'X-Cache-Status', 'X-Request-ID', 'Retry-After', 'ETag']
 if not CORS_ALLOW_ALL_ORIGINS:
@@ -163,9 +261,11 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [],
     'DEFAULT_THROTTLE_CLASSES': [
         'apps.core.throttling.IPBurstRateThrottle',
+        'apps.core.throttling.UserBurstRateThrottle',
     ],
     'DEFAULT_THROTTLE_RATES': {
         'ip_burst': os.getenv('API_IP_RATE_LIMIT', '120/min'),
+        'user_burst': os.getenv('API_USER_RATE_LIMIT', '120/min'),
         'ai_hourly': os.getenv('AI_RATE_LIMIT_HOURLY', '10/hour'),
         'ai_daily': os.getenv('AI_RATE_LIMIT_DAILY', '25/day'),
     },
@@ -214,11 +314,92 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 _log_format = os.getenv('LOG_FORMAT', 'simple' if DEBUG else 'json').lower()
 _default_formatter = 'json' if _log_format == 'json' else 'simple'
 
+_FENCED_CODE_RE = re.compile(r'```[\s\S]*?```')
+_DIFF_BLOCK_RE = re.compile(r'(?:^|\n)(?:diff --git[^\n]*|@@\s*-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@)[\s\S]*')
+_LABELED_CODE_RE = re.compile(
+    r'((?:source_?code|code_?snippet|file_?content|raw_?code|patch|diff)\s*[:=]\s*)'
+    r'(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"[^"\n]{15,}"|\'[^\'\n]{15,}\'|[^\n]{30,})',
+    re.IGNORECASE,
+)
+_MULTILINE_CODE_RE = re.compile(
+    r'(?:^[ \t]*(?:def\s+\w+\s*\(|async\s+def\s+|class\s+\w+|function\s+\w+\s*\(|'
+    r'export\s+(?:default\s+)?(?:function|const|class)|import\s+[\w{},\s*]+\s+from\s+|'
+    r'from\s+[\w.]+\s+import\s+)[^\n]*\n?){2,}',
+    re.MULTILINE,
+)
+_URL_CREDS_RE = re.compile(r'((?:rediss?|https?|postgres(?:ql)?)://[^:\s/@]+:)([^@\s/]+)(@)', re.IGNORECASE)
+_BEARER_RE = re.compile(r'\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{6,}', re.IGNORECASE)
+_AUTH_HDR_RE = re.compile(
+    r'\b(Authorization|X-Firebase-Token|X-GitHub-Token)\s*[:=]\s*[^\s,;}\]]+',
+    re.IGNORECASE,
+)
+_GH_TOKEN_RE = re.compile(r'\b(?:github_pat_[A-Za-z0-9_]{10,}|gh[pousr]_[A-Za-z0-9._-]{8,})')
+_API_KEY_RE = re.compile(
+    r'\b(?:nvapi-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gsk_[A-Za-z0-9]{12,}|'
+    r'sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,})\b'
+)
+_KV_SECRET_RE = re.compile(
+    r'((?:api_?key|secret_?key|access_?token|refresh_?token|github_?token|firebase_?token|'
+    r'client_?secret|private_?key|password|passwd|field_encryption_key)\s*[:=]\s*[\'"]?)[^\s,\'"&}\]]+',
+    re.IGNORECASE,
+)
+_JWT_RE = re.compile(r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b')
+_EMAIL_RE = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b')
+
+
+def scrub_log_text(text):
+    """Redact tokens, API keys, emails, Bearer headers, URL credentials, and code snippets."""
+    if not text:
+        return text
+    cleaned = str(text)
+    cleaned = _FENCED_CODE_RE.sub('[CODE_REDACTED]', cleaned)
+    cleaned = _DIFF_BLOCK_RE.sub('\n[CODE_REDACTED]', cleaned)
+    cleaned = _LABELED_CODE_RE.sub(r'\1[CODE_REDACTED]', cleaned)
+    cleaned = _MULTILINE_CODE_RE.sub('[CODE_REDACTED]\n', cleaned)
+    cleaned = _URL_CREDS_RE.sub(r'\1[REDACTED]\3', cleaned)
+    cleaned = _AUTH_HDR_RE.sub(r'\1: [REDACTED]', cleaned)
+    cleaned = _BEARER_RE.sub(r'\1 [REDACTED]', cleaned)
+    cleaned = _GH_TOKEN_RE.sub('[GH_TOKEN_REDACTED]', cleaned)
+    cleaned = _API_KEY_RE.sub('[API_KEY_REDACTED]', cleaned)
+    cleaned = _KV_SECRET_RE.sub(r'\1[REDACTED]', cleaned)
+    cleaned = _JWT_RE.sub('[JWT_REDACTED]', cleaned)
+    cleaned = _EMAIL_RE.sub('[EMAIL_REDACTED]', cleaned)
+    return cleaned
+
+
+class SecretScrubbingFilter(logging.Filter):
+    """Python logging.Filter that scrubs secrets, PII, and code snippets before emission."""
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+        except Exception:
+            msg = str(record.msg)
+        record.msg = scrub_log_text(msg)
+        record.args = ()
+        if record.exc_info and not record.exc_text:
+            try:
+                record.exc_text = scrub_log_text(logging.Formatter().formatException(record.exc_info))
+            except Exception:
+                record.exc_text = None
+        elif record.exc_text:
+            record.exc_text = scrub_log_text(record.exc_text)
+        path_val = getattr(record, 'path', None)
+        if isinstance(path_val, str):
+            record.path = scrub_log_text(path_val)
+        return True
+
+
 # Structured stdout logging so startup diagnostics (e.g. Firebase credential source)
 # and per-request timing logs appear in Docker, Cloud Run, and Render container logs.
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
+    'filters': {
+        'secret_scrubber': {
+            '()': 'codesentinel.settings.SecretScrubbingFilter',
+        },
+    },
     'formatters': {
         'simple': {
             'format': '%(levelname)s %(name)s: %(message)s',
@@ -231,17 +412,37 @@ LOGGING = {
         'console': {
             'class': 'logging.StreamHandler',
             'formatter': _default_formatter,
+            'filters': ['secret_scrubber'],
         },
+    },
+    'root': {
+        'handlers': ['console'],
+        'level': os.getenv('DJANGO_LOG_LEVEL', 'WARNING'),
+        'filters': ['secret_scrubber'],
     },
     'loggers': {
         'apps': {
             'handlers': ['console'],
             'level': os.getenv('DJANGO_LOG_LEVEL', 'INFO'),
+            'filters': ['secret_scrubber'],
             'propagate': False,
         },
         'codesentinel.timing': {
             'handlers': ['console'],
             'level': os.getenv('DJANGO_LOG_LEVEL', 'INFO'),
+            'filters': ['secret_scrubber'],
+            'propagate': False,
+        },
+        'codesentinel.security': {
+            'handlers': ['console'],
+            'level': os.getenv('DJANGO_LOG_LEVEL', 'INFO'),
+            'filters': ['secret_scrubber'],
+            'propagate': False,
+        },
+        'django': {
+            'handlers': ['console'],
+            'level': os.getenv('DJANGO_FRAMEWORK_LOG_LEVEL', 'WARNING'),
+            'filters': ['secret_scrubber'],
             'propagate': False,
         },
     },
