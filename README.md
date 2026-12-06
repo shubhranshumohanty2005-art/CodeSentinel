@@ -3,6 +3,7 @@
 [![CI](https://github.com/shubhranshumohanty2005-art/CodeSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/shubhranshumohanty2005-art/CodeSentinel/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/shubhranshumohanty2005-art/CodeSentinel)](https://github.com/shubhranshumohanty2005-art/CodeSentinel/releases/latest)
+[![Status](https://img.shields.io/badge/Status-UptimeRobot-3bd671)](https://stats.uptimerobot.com/hn7iVIOolF)
 [![Live App (Vercel)](https://img.shields.io/badge/Vercel-Live%20Demo-000000?logo=vercel)](https://code-sentinel-seven.vercel.app)
 
 > AI co-pilot for software teams — PR reviews, secret & CVE scans, dependency health, coverage gaps, breaking-change detection, docs generation, bug triage, and test scaffolding powered by a triple-AI fallback chain.
@@ -37,6 +38,7 @@
 - **Hosting & Free-Tier Deployment**:
   - Frontend on **Vercel Hobby** (`https://code-sentinel-seven.vercel.app`); Backend API on **Render Free Singapore** (`CodeSentinel-1` / `https://codesentinel-1-w52d.onrender.com`, `512 MB` RAM, `0.1 CPU`, sleeps after `15 min` idle; worst-case wake-up latency after sleep is ~`30–60s`); Redis cache on **Upstash Free Mumbai** (`ap-south-1`); Auth/Firestore/RTDB on **Firebase Spark**.
   - On Landing and Login, the frontend issues a non-blocking health prefetch so Render begins waking before sign-in completes, and surfaces a wake-up notice during cold-start retries.
+  - **Status and uptime:** View live uptime and 24h/7d/30d monitor history on the [CodeSentinel Public Status Page](https://stats.uptimerobot.com/hn7iVIOolF) or the in-app [`/status`](https://code-sentinel-seven.vercel.app/status) page.
 
 ## Quick Start
 

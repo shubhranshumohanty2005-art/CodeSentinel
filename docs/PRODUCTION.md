@@ -1,13 +1,14 @@
 # CodeSentinel Production Capacity & Free-Tier Guardrails
 
 **Verified Date:** `2026-12-06`  
-**Operating Cost:** `$0/month` (100% free tiers, zero paid add-ons or billing accounts)
+**Operating Cost:** `$0/month` (100% free tiers, zero paid add-ons or billing accounts)  
+**Public Status Page:** [https://stats.uptimerobot.com/hn7iVIOolF](https://stats.uptimerobot.com/hn7iVIOolF)
 
 ## 1. Free-Tier Limits Inventory (`2026-12-06`)
 
 | Service | Plan | Verified Free-Tier Limits | Built-In Guardrails & Mitigations |
 |---|---|---|---|
-| **Render** | Free Web Service | `512 MB` RAM, `0.1` shared CPU, `1` instance, sleeps after `15m` idle, `750` instance-hours/month workspace cap | Single Singapore service (`2` Gunicorn workers × `8` threads), UptimeRobot `5m` keep-alive, `2.0s` diff parse budgets, streaming cap bounds |
+| **Render** | Free Web Service | `512 MB` RAM, `0.1` shared CPU, `1` instance, sleeps after `15m` idle, `750` instance-hours/month workspace cap | Single Singapore service (`2` Gunicorn workers × `8` threads), [UptimeRobot 5m keep-alive](https://stats.uptimerobot.com/hn7iVIOolF), `2.0s` diff parse budgets, streaming cap bounds |
 | **Upstash Redis** | Free (`ap-south-1`) | `500,000` commands/month (~`16,666/day`), `250 MB` storage, `10 GB/mo` bandwidth | SWR repo JSON cache, L1 in-process caches (`60s`–`300s`), `15s` fail-open cooldown on quota/connection errors |
 | **Firebase Spark (Firestore)** | Free | `50,000` reads/day, `20,000` writes/day, `20,000` deletes/day, `1 GiB` storage | L1 user/repo/token caches, batched deletes (`400` ops/batch), daily usage telemetry |
 | **Firebase Spark (RTDB & Auth)** | Free | RTDB: `100` concurrent connections, `1 GB` storage, `10 GB/mo`; Auth: `50,000` MAU | SSE streaming skips RTDB `job_status` writes; `60s` token verification cache |
@@ -26,7 +27,7 @@
 
 ## 3. Automated Usage Guardrails (`80%` Warning & `95%` Protective Mode)
 
-`apps/core/usage.py` tracks anonymous UTC daily counters in Redis (`INCR`/`EXPIRE 48h`, fail-open with thread-safe in-memory fallback and `sha256[:12]` hashed actor keys only — zero raw UIDs, emails, or secrets) for `ai_calls`, `redis_commands`, `firestore_reads`, and `firestore_writes`, exposed via `GET /api/status` under `usage`:
+`apps/core/usage.py` tracks anonymous UTC daily counters in Redis (`INCR`/`EXPIRE 48h`, fail-open with thread-safe in-memory fallback and `sha256[:12]` hashed actor keys only — zero raw UIDs, emails, or secrets) for `ai_calls`, `redis_commands`, `firestore_reads`, and `firestore_writes`, exposed via `GET /api/status` under `usage` (and mirrored on the [UptimeRobot Public Status Page](https://stats.uptimerobot.com/hn7iVIOolF) covering `CodeSentinel Backend Health`, `CodeSentinel Backend Health (Keyword)`, and `CodeSentinel Frontend (Vercel)`):
 
 - **`< 80%` (Normal):** `warning: false`, `protective_mode: false`, `message: null`. Standard AI token limits (`4096` NVIDIA/Gemini, `2048` Groq) apply.
 - **`>= 80%` (Warning):** `warning: true`, `protective_mode: false`. `/api/status` emits a friendly, non-alarming status message (`usage.message`) identifying `highest_metric` and `max_percent` so operators and users have early visibility before limits are reached.

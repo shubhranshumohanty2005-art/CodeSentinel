@@ -6,3 +6,6 @@ contact_links:
   - name: Live System Status
     url: https://code-sentinel-seven.vercel.app/status
     about: Check current API health, Redis/Firebase status, and free AI daily quota status.
+  - name: Service status
+    url: https://stats.uptimerobot.com/hn7iVIOolF
+    about: View UptimeRobot public uptime and 24h/7d/30d history across frontend and backend monitors.

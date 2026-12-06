@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added public status page link (`https://stats.uptimerobot.com/hn7iVIOolF`) in README, docs, issue templates, and `/status`.
+
 ---
 
 ## [1.4.2] - 2026-12-06

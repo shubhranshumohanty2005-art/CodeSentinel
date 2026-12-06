@@ -18,6 +18,7 @@ Operational procedures for operating, troubleshooting, and recovering the **Code
 | Shallow liveness | `curl -i -sS --max-time 65 https://codesentinel-1-w52d.onrender.com/api/health` | Process alive, zero DB/Redis/Firebase I/O |
 | Deep dependency check | `curl -i -sS --max-time 65 "https://codesentinel-1-w52d.onrender.com/api/health?deep=true"` | Redis `ping` latency + Firebase `project_id`, `credential_source`, `private_key_id` (8-char prefix) |
 | Public service status | `curl -sS https://codesentinel-1-w52d.onrender.com/api/status/` | `ai.enabled`, `ai.daily_used`, `ai.daily_budget`, `ai.quota_exhausted`, `ai.open_circuits`, daily counters |
+| External status page | `https://stats.uptimerobot.com/hn7iVIOolF` | UptimeRobot 5-minute availability & history (`CodeSentinel Backend Health`, `CodeSentinel Backend Health (Keyword)`, `CodeSentinel Frontend (Vercel)`) |
 
 ---
 
@@ -157,7 +158,7 @@ Render Free spins down `CodeSentinel-1` after **15 minutes** of no inbound HTTP 
    - `Firebase Admin SDK not initialized` (check `FIREBASE_ADMIN_SDK_JSON` formatting and `FIREBASE_PROJECT_ID`).
    - `Redis fail-open triggered` (Upstash quota or TLS issue).
 4. Verify keep-warm pingers:
-   - **UptimeRobot Free** (5-minute primary HTTP monitor targeting `/api/health`).
+   - **UptimeRobot Free** (5-minute primary HTTP + keyword monitors, public status page at `https://stats.uptimerobot.com/hn7iVIOolF`).
    - **GitHub Actions** `.github/workflows/keep-alive.yml` (secondary 5-minute cron; note GitHub Actions free-tier cron can lag during peak hours, so UptimeRobot is the primary wake keeper).
 
 ---
@@ -199,7 +200,7 @@ Render Free spins down `CodeSentinel-1` after **15 minutes** of no inbound HTTP 
 ## 8. Step-by-Step Incident Response Checklist
 
 1. **Detect & Triage (0–5 min):**
-   - Check **UptimeRobot** alert and **GitHub Issues** (`production-incident` label: `https://github.com/shubhranshumohanty2005-art/CodeSentinel/issues/new?labels=production-incident`).
+   - Check **UptimeRobot** alert, the public status page (`https://stats.uptimerobot.com/hn7iVIOolF`), and **GitHub Issues** (`production-incident` label: `https://github.com/shubhranshumohanty2005-art/CodeSentinel/issues/new?labels=production-incident`).
    - Run `/api/health`, `/api/health?deep=true`, and `/api/status/` (Section 1).
    - Inspect **Render Logs**, **Vercel Logs**, **Sentry** (PII-scrubbed), and **Upstash / Firebase Console** usage graphs.
 2. **Contain & Mitigate (5–15 min):**
@@ -208,7 +209,7 @@ Render Free spins down `CodeSentinel-1` after **15 minutes** of no inbound HTTP 
    - Suspected credential exposure → **Rotate immediately** (Section 3), revoke exposed GitHub/provider keys, and check Render JSON logs (`uid_hash`, `request_id`) for anomalous requests.
    - Free-tier quota spike → Follow Section 6 for the affected service.
 3. **Verify Recovery:**
-   - Confirm `/api/health?deep=true` returns HTTP `200` (`"status": "healthy"`), `ai.open_circuits` is `[]` (unless `AI_KILL_SWITCH=true`), and UptimeRobot returns `UP`.
+   - Confirm `/api/health?deep=true` returns HTTP `200` (`"status": "healthy"`), `ai.open_circuits` is `[]` (unless `AI_KILL_SWITCH=true`), and UptimeRobot (`https://stats.uptimerobot.com/hn7iVIOolF`) returns `UP` for all three monitors.
    - Confirm core non-destructive flows work (landing page, `/status`, `/api/repos` read, deterministic scan).
 4. **Document & Prevent:**
    - Open or update a GitHub Issue labeled `production-incident` with timeline (UTC), root cause, impact scope, mitigation taken, and follow-up action items (never include secrets, tokens, or user emails).

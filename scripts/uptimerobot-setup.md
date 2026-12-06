@@ -72,14 +72,16 @@ Expose live uptime metrics publicly without adding backend load:
    - `CodeSentinel Backend Health (Keyword)`
 4. **Access / Visibility**: select **Public** (available on the free plan; custom domain CNAME is optional/paid, so use the default `stats.uptimerobot.com/...` URL on the free tier).
 5. **Sort Order / Display**: choose **Show uptime percentages** and **Show 24h/7d/30d history** so users can distinguish transient cold starts from extended downtime.
-6. Click **Create Status Page** and save the public `https://stats.uptimerobot.com/...` link for your README or `/status` documentation.
+6. Click **Create Status Page** and publish it at the live free public URL:
+   - **Public Status Page URL**: `https://stats.uptimerobot.com/hn7iVIOolF`
+   - **Included Monitors**: `CodeSentinel Backend Health`, `CodeSentinel Backend Health (Keyword)`, `CodeSentinel Frontend (Vercel)`
 
 ---
 
 ## 5. Verification Checklist
 
-- [ ] `CodeSentinel Backend Health` shows `Up` (`HTTP 200`) every 5 minutes.
-- [ ] `CodeSentinel Frontend (Vercel)` shows `Up` (`HTTP 200`).
-- [ ] `CodeSentinel Backend Health (Keyword)` matches `"healthy"` in the JSON response.
-- [ ] Public Status Page opens cleanly in an incognito browser tab and lists all three monitors.
+- [x] `CodeSentinel Backend Health` shows `Up` (`HTTP 200`) every 5 minutes.
+- [x] `CodeSentinel Frontend (Vercel)` shows `Up` (`HTTP 200`).
+- [x] `CodeSentinel Backend Health (Keyword)` matches `"healthy"` in the JSON response.
+- [x] Public Status Page (`https://stats.uptimerobot.com/hn7iVIOolF`) opens cleanly in an incognito browser tab and lists all three monitors.
 - [ ] If migrating to Cloud Run (`--min-instances=1`) later, update the backend monitor URLs per [migrate-checklist.md](./migrate-checklist.md).

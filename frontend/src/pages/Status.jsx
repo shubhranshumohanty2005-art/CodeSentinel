@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { getDeepHealth, getServiceStatus } from '../api/client';
+import { getPublicStatusPageUrl } from '../utils/statusConfig';
 
 export default function Status() {
   const [health, setHealth] = useState(null);
@@ -9,6 +10,8 @@ export default function Status() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [lastCheckedAt, setLastCheckedAt] = useState(null);
+
+  const publicStatusPageUrl = getPublicStatusPageUrl();
 
   const loadStatus = async () => {
     setLoading(true);
@@ -64,9 +67,19 @@ export default function Status() {
             </span>
           )}
         </div>
-        <button onClick={loadStatus} disabled={loading} className="btn-ghost text-xs py-1.5 px-3">
-          {loading ? 'Checking...' : 'Refresh'}
-        </button>
+        <div className="flex items-center gap-2">
+          <a
+            href={publicStatusPageUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn-ghost text-xs py-1.5 px-3"
+          >
+            Public status page &rarr;
+          </a>
+          <button onClick={loadStatus} disabled={loading} className="btn-ghost text-xs py-1.5 px-3">
+            {loading ? 'Checking...' : 'Refresh'}
+          </button>
+        </div>
       </div>
 
       {error && (
