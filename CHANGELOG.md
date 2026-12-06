@@ -7,25 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-<!-- Integrator checklist before tagging v1.4.2: bump APP_VERSION in backend/codesentinel/settings.py and "version" in frontend/package.json to 1.4.2, and fill in A–D commit details below. -->
-
 ---
 
 ## [1.4.2] - 2026-12-06
 
 ### Added
 - GitHub community health and security governance files (`LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/ISSUE_TEMPLATE/*`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/dependabot.yml`, `CHANGELOG.md`, `.github/workflows/release.yml`).
+- Scheduled production monitoring workflow (`.github/workflows/prod-monitor.yml`, every 30m + manual dispatch) with Render cold-start retries, lazy JS asset checks, `/api/health?deep=true` + `/api/status` validation, and deduplicated `production-incident` GitHub issue lifecycle, plus UptimeRobot Free setup guide (`scripts/uptimerobot-setup.md`).
+- Free-tier usage guardrails (`backend/apps/core/usage.py`, `backend/apps/core/test_usage.py`, `docs/PRODUCTION.md`) tracking hashed-UID daily AI calls, Redis commands, and Firestore reads/writes against free limits (`80%` warning flag, `95%` protective mode capping `AI_PROTECTIVE_MAX_TOKENS` in `ai_client.py`, fail-open on Redis errors) and surfaced via `GET /api/status` and `/status`.
+- Production security hardening tests (`backend/apps/core/test_security_hardening.py`), `PublicEndpointRateLimitMiddleware`, `UserBurstRateThrottle`, `JsonErrorHardeningMiddleware`, and `SecretScrubbingFilter` across Django/app loggers.
+- Operational runbook (`docs/RUNBOOK.md`) covering Render/Vercel/git rollbacks, credential rotation, kill-switch/invite-only modes, free-tier mitigations, Spark backup constraints, and two-user data export/delete tests (`backend/apps/core/test_data_lifecycle.py`).
 - Full local & pre-release verification runner (`scripts/verify-all.sh`) executing backend/frontend lint, unit tests, production build, Firebase Emulator rules tests, npm/pip dependency audits, Docker Compose rebuild/tests, and all 7 mocked Playwright E2E suites.
-- <!-- [Workstream A–D] Add feature, endpoint, or test additions here -->
 
 ### Changed
-- <!-- [Workstream A–D] Add behavior, CI, config, or documentation changes here -->
+- Updated lazy `Status.jsx` to display `v1.4.2`, last health-check timestamp, `quota_exhausted`/`open_circuits`, and free-tier warning/protective-mode banners while keeping entry bundle at `~21.7 kB` (`7.15 kB` gz).
+- Updated `frontend/src/content/legal/privacy.js` (`Privacy.jsx`) with explicit per-layer retention TTLs (`90d` Firestore active, ephemeral RTDB, Redis TTLs `60s`–`48h`, `30d` logs/Sentry, browser storage).
 
 ### Fixed
-- <!-- [Workstream A–D] Add bug fixes or resilience hardening here -->
-
-### Security
-- <!-- [Workstream A–D] Add security header, auth, or dependency-hardening notes here -->
+- **Full Data Export & Delete Completeness (`a8e0019`, `29cf3b0`):** Added missing `repo_data` getters (`pr_reviews`, `docs`, `triage`, `tests`, `health_reports`) to `download_my_data`, added `clear_user_redis_data(uid)` + local job cleanup on account deletion, and updated `DataPrivacy.jsx` to clear `cs_consent` / `cs_consent_records`.
+- **Production Settings & Error Hardening (`8dea258`, `cf770fd`, `c5296a3`):** Defaulted `DJANGO_DEBUG` to `False`, stripped wildcard `*` hosts/origins when `DEBUG=False`, capped uploads (`DATA_UPLOAD_MAX_MEMORY_SIZE` & `FILE_UPLOAD_MAX_MEMORY_SIZE` at `2 MiB`), enforced runtime `settings.DEBUG` JSON error responses, and made `IPBurstRateThrottle` fall back to in-memory sliding windows.
 
 ### Dependencies
 - Merged safe Dependabot updates on `main`: `/frontend` `npm-minor-and-patch` group (`three` `0.159.0` → `0.187.0`, `autoprefixer` `10.5.4` → `10.7.1`, `postcss` `8.5.25` → `8.5.34`) and GitHub Actions (`actions/checkout` `5` → `7`, `actions/setup-node` `4` → `7`, `actions/setup-java` `4` → `6`, `google-github-actions/auth` `2` → `3`, `google-github-actions/setup-gcloud` `2` → `3`); closed major/breaking PRs and configured `.github/dependabot.yml` to ignore semver-major updates for `/frontend`, `/infra`, `/backend`, and Docker base images.
