@@ -7,8 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+<!-- Integrator checklist before tagging v1.4.2: bump APP_VERSION in backend/codesentinel/settings.py and "version" in frontend/package.json to 1.4.2, and fill in A–D commit details below. -->
+
+---
+
+## [1.4.2] - 2026-12-06
+
 ### Added
 - GitHub community health and security governance files (`LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `.github/ISSUE_TEMPLATE/*`, `.github/PULL_REQUEST_TEMPLATE.md`, `.github/dependabot.yml`, `CHANGELOG.md`, `.github/workflows/release.yml`).
+- Full local & pre-release verification runner (`scripts/verify-all.sh`) executing backend/frontend lint, unit tests, production build, Firebase Emulator rules tests, npm/pip dependency audits, Docker Compose rebuild/tests, and all 7 mocked Playwright E2E suites.
+- <!-- [Workstream A–D] Add feature, endpoint, or test additions here -->
+
+### Changed
+- <!-- [Workstream A–D] Add behavior, CI, config, or documentation changes here -->
+
+### Fixed
+- <!-- [Workstream A–D] Add bug fixes or resilience hardening here -->
+
+### Security
+- <!-- [Workstream A–D] Add security header, auth, or dependency-hardening notes here -->
 
 ### Dependencies
 - Merged safe Dependabot updates on `main`: `/frontend` `npm-minor-and-patch` group (`three` `0.159.0` → `0.187.0`, `autoprefixer` `10.5.4` → `10.7.1`, `postcss` `8.5.25` → `8.5.34`) and GitHub Actions (`actions/checkout` `5` → `7`, `actions/setup-node` `4` → `7`, `actions/setup-java` `4` → `6`, `google-github-actions/auth` `2` → `3`, `google-github-actions/setup-gcloud` `2` → `3`); closed major/breaking PRs and configured `.github/dependabot.yml` to ignore semver-major updates for `/frontend`, `/infra`, `/backend`, and Docker base images.
@@ -84,7 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Core 5 AI features powered by the triple-AI fallback chain (`NVIDIA NIM -> Google Gemini -> Groq`): **PR Reviewer**, **Docs & Changelog**, **Bug Triage**, **Test Generator**, and **Repo Health Agent**.
 - Legal & compliance pages, GitHub OAuth flow, dark glassmorphism UI, and health/keep-alive automation.
 
-[Unreleased]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.2.0...v1.3.0
