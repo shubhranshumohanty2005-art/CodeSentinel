@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added public status page link (`https://stats.uptimerobot.com/hn7iVIOolF`) in README, docs, issue templates, and `/status`.
 - Upgraded backend `firebase-admin` (`6.8.0` → `6.9.0`) and `google-genai` (`1.20.0` → `1.75.0`) with compatible `httpx==0.28.1` and `tenacity==9.1.4` pins.
+- Added `run.sh` Docker Compose launcher alongside `RUN.BAT`.
 
 ---
 

@@ -74,7 +74,7 @@
 4. **Start the app:**
    ```bash
    docker compose up --build
-   # Or on Windows: RUN.BAT
+   # Or: ./run.sh (Linux/macOS/Git Bash) | RUN.BAT (Windows)
    ```
 
 5. **Access:**
@@ -185,6 +185,7 @@
 codesentinel/
 ├── docker-compose.yml          # Docker orchestration
 ├── .env.example                # Environment template
+├── run.sh                      # Linux/macOS/Git Bash launcher
 ├── RUN.BAT                     # Windows launcher
 ├── ARCHITECTURE.md             # System architecture doc
 ├── AGENTS.md                   # Agent rules / constitution

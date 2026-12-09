@@ -26,7 +26,8 @@ Thank you for helping improve **CodeSentinel**! Every contribution must keep Cod
    [`docker-compose.yml`](docker-compose.yml) mounts it read-only at `/run/secrets/firebase-service-account.json:ro` (`FIREBASE_ADMIN_SDK_JSON_PATH=/run/secrets/firebase-service-account.json`).
 4. Build and start Redis, Django/Gunicorn backend, and Vite/Nginx frontend:
    ```bash
-   docker compose up --build
+   ./run.sh
+   # Or directly: docker compose up --build (Windows: RUN.BAT)
    ```
    - Frontend: `http://localhost:5173`
    - Backend API: `http://localhost:8000/api`
