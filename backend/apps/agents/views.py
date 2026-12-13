@@ -1,27 +1,46 @@
 """Agents views — Repo Health Agent endpoints (JSON and SSE streaming)."""
-import uuid
 import logging
+import uuid
 from rest_framework.decorators import api_view, throttle_classes
 from rest_framework.response import Response
 from apps.core import firestore_client as db
 from apps.core import metrics
-from apps.core.streaming import wants_stream, sse_job_response
-from apps.core.throttling import AIGenerationHourlyThrottle, AIGenerationDailyThrottle, IPBurstRateThrottle
+from apps.core.exceptions import sanitize_domain_response, sanitize_error_payload
+from apps.core.streaming import sse_job_response, wants_stream
+from apps.core.throttling import (
+    AIGenerationDailyThrottle,
+    AIGenerationHourlyThrottle,
+    AIGenerationIPHourlyThrottle,
+    IPBurstRateThrottle,
+)
 from apps.core.validation import (
-    parse_repo_full_name,
-    validate_repo_id,
-    require_ai_consent,
     ConsentRequiredError,
     InputValidationError,
+    parse_repo_full_name,
+    reject_unknown_fields,
+    require_ai_consent,
+    validate_repo_id,
 )
-from apps.core.view_helpers import handle_domain_exception, error_payload_from_exception
+from apps.core.view_helpers import error_payload_from_exception, handle_domain_exception
 from . import repo_health_agent
 
 logger = logging.getLogger(__name__)
 
+_RUN_ALLOWED_FIELDS = frozenset({
+    'repo',
+    'ai_consent',
+    'ai_consent_version',
+    'ai_consent_at',
+})
+
 
 @api_view(['POST'])
-@throttle_classes([AIGenerationHourlyThrottle, AIGenerationDailyThrottle, IPBurstRateThrottle])
+@throttle_classes([
+    AIGenerationHourlyThrottle,
+    AIGenerationDailyThrottle,
+    AIGenerationIPHourlyThrottle,
+    IPBurstRateThrottle,
+])
 def run_health_agent_view(request):
     """
     POST /api/agents/repo-health/run/
@@ -32,15 +51,27 @@ def run_health_agent_view(request):
         return Response({'error': 'Not authenticated'}, status=401)
 
     try:
-        require_ai_consent(request.data)
-        owner, repo_name, repo_id = parse_repo_full_name(request.data.get('repo', ''))
+        data = reject_unknown_fields(request.data, _RUN_ALLOWED_FIELDS, allow_empty=False)
+        require_ai_consent(data)
+        owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
     except ConsentRequiredError as exc:
         return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
     except InputValidationError as exc:
         return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 
-    clean_full = f"{owner}/{repo_name}"
-    job_id = f"health_{uuid.uuid4().hex[:8]}"
+    token = db.get_github_token(uid)
+    if not token:
+        return Response(
+            {
+                'error': 'GitHub token not found. Please sign out and sign in again to re-authorize.',
+                'code': 'GITHUB_TOKEN_MISSING',
+                'reconnect': True,
+            },
+            status=401,
+        )
+
+    clean_full = f'{owner}/{repo_name}'
+    job_id = f'health_{uuid.uuid4().hex[:8]}'
 
     if wants_stream(request):
         def _worker(emit):
@@ -58,8 +89,9 @@ def run_health_agent_view(request):
                 emit('result', {'report': report, 'job_id': job_id})
             except Exception as exc:
                 payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
-                logger.error(f"Health agent failed (status={status_code}): {exc}")
-                emit('error', {**payload, 'status_code': status_code, 'job_id': job_id})
+                safe_payload = sanitize_error_payload(payload, status_code)
+                logger.error(f'Health agent failed (status={status_code}): {exc}')
+                emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
 
         return sse_job_response(_worker)
 
@@ -70,8 +102,14 @@ def run_health_agent_view(request):
         metrics.increment('analyses')
         return Response({'report': report, 'job_id': job_id})
     except Exception as e:
-        db.update_job_status(repo_id, job_id, 'error', 0, str(e), uid=uid)
-        return handle_domain_exception(e, uid=uid, context='run_health_agent')
+        resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='run_health_agent'))
+        safe_msg = (
+            resp.data.get('error', 'Health agent failed.')
+            if isinstance(resp.data, dict)
+            else 'Health agent failed.'
+        )
+        db.update_job_status(repo_id, job_id, 'error', 0, str(safe_msg), uid=uid)
+        return resp
 
 
 @api_view(['GET'])

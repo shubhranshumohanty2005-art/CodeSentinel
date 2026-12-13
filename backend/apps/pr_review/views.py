@@ -1,28 +1,49 @@
 """PR Review views — analyze PRs (JSON or SSE stream) and post comments to GitHub."""
-import uuid
 import logging
+import uuid
 from rest_framework.decorators import api_view, throttle_classes
 from rest_framework.response import Response
 from apps.core import firestore_client as db
 from apps.core import metrics
-from apps.core.streaming import wants_stream, sse_job_response
-from apps.core.throttling import AIGenerationHourlyThrottle, AIGenerationDailyThrottle, IPBurstRateThrottle
+from apps.core.exceptions import sanitize_domain_response, sanitize_error_payload
+from apps.core.streaming import sse_job_response, wants_stream
+from apps.core.throttling import (
+    AIGenerationDailyThrottle,
+    AIGenerationHourlyThrottle,
+    AIGenerationIPHourlyThrottle,
+    IPBurstRateThrottle,
+)
 from apps.core.validation import (
-    parse_repo_full_name,
-    parse_positive_int,
-    validate_repo_id,
-    require_ai_consent,
     ConsentRequiredError,
     InputValidationError,
+    parse_positive_int,
+    parse_repo_full_name,
+    reject_unknown_fields,
+    require_ai_consent,
+    validate_repo_id,
 )
-from apps.core.view_helpers import handle_domain_exception, error_payload_from_exception
+from apps.core.view_helpers import error_payload_from_exception, handle_domain_exception
 from . import services
 
 logger = logging.getLogger(__name__)
 
+_ANALYZE_ALLOWED_FIELDS = frozenset({
+    'repo',
+    'pr_number',
+    'ai_consent',
+    'ai_consent_version',
+    'ai_consent_at',
+})
+_POST_ALLOWED_FIELDS = frozenset({'repo', 'pr_number'})
+
 
 @api_view(['POST'])
-@throttle_classes([AIGenerationHourlyThrottle, AIGenerationDailyThrottle, IPBurstRateThrottle])
+@throttle_classes([
+    AIGenerationHourlyThrottle,
+    AIGenerationDailyThrottle,
+    AIGenerationIPHourlyThrottle,
+    IPBurstRateThrottle,
+])
 def analyze_pr_view(request):
     """
     POST /api/pr-review/analyze/
@@ -34,9 +55,10 @@ def analyze_pr_view(request):
         return Response({'error': 'Not authenticated'}, status=401)
 
     try:
-        require_ai_consent(request.data)
-        owner, repo_name, repo_id = parse_repo_full_name(request.data.get('repo', ''))
-        pr_number = parse_positive_int(request.data.get('pr_number'), 'pr_number')
+        data = reject_unknown_fields(request.data, _ANALYZE_ALLOWED_FIELDS, allow_empty=False)
+        require_ai_consent(data)
+        owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
+        pr_number = parse_positive_int(data.get('pr_number'), 'pr_number')
     except ConsentRequiredError as exc:
         return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
     except InputValidationError as exc:
@@ -53,7 +75,7 @@ def analyze_pr_view(request):
             status=401,
         )
 
-    job_id = f"pr_review_{pr_number}_{uuid.uuid4().hex[:8]}"
+    job_id = f'pr_review_{pr_number}_{uuid.uuid4().hex[:8]}'
 
     if wants_stream(request):
         def _worker(emit):
@@ -70,8 +92,9 @@ def analyze_pr_view(request):
                 emit('result', {'report': report, 'job_id': job_id})
             except Exception as exc:
                 payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
-                logger.error(f"PR review failed (status={status_code}): {exc}")
-                emit('error', {**payload, 'status_code': status_code, 'job_id': job_id})
+                safe_payload = sanitize_error_payload(payload, status_code)
+                logger.error(f'PR review failed (status={status_code}): {exc}')
+                emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
 
         return sse_job_response(_worker)
 
@@ -84,8 +107,10 @@ def analyze_pr_view(request):
         metrics.increment('analyses')
         return Response({'report': report, 'job_id': job_id})
     except Exception as e:
-        db.update_job_status(repo_id, job_id, 'error', 0, str(e), uid=uid)
-        return handle_domain_exception(e, uid=uid, context='analyze_pr')
+        resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='analyze_pr'))
+        safe_msg = resp.data.get('error', 'PR review failed.') if isinstance(resp.data, dict) else 'PR review failed.'
+        db.update_job_status(repo_id, job_id, 'error', 0, str(safe_msg), uid=uid)
+        return resp
 
 
 @api_view(['POST'])
@@ -99,8 +124,9 @@ def post_to_github_view(request):
         return Response({'error': 'Not authenticated'}, status=401)
 
     try:
-        owner, repo_name, repo_id = parse_repo_full_name(request.data.get('repo', ''))
-        pr_number = parse_positive_int(request.data.get('pr_number'), 'pr_number')
+        data = reject_unknown_fields(request.data, _POST_ALLOWED_FIELDS, allow_empty=False)
+        owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
+        pr_number = parse_positive_int(data.get('pr_number'), 'pr_number')
     except InputValidationError as exc:
         return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 
@@ -123,7 +149,7 @@ def post_to_github_view(request):
         services.post_review_to_github(token, owner, repo_name, pr_number, report)
         return Response({'message': 'Review posted to GitHub successfully'})
     except Exception as e:
-        return handle_domain_exception(e, uid=uid, context='post_to_github')
+        return sanitize_domain_response(handle_domain_exception(e, uid=uid, context='post_to_github'))
 
 
 @api_view(['GET'])
