@@ -166,8 +166,13 @@ Follow this order whenever a credential is suspected exposed or during scheduled
 
 ## Remaining Manual Steps / Drift Detected
 
-1. **Firebase Rules Deploy (Drift Detected on 2026-12-13):** Live `devlog-ai-a07cf` still runs the previous 2026-12-04 Firestore ruleset (`/users/{uid}/**` client read/write) and older RTDB rules without top-level deny or `presence` `.validate`. Run from the repository root:
-   ```bash
-   firebase deploy --only firestore:rules,database --project devlog-ai-a07cf
-   ```
-2. **GitHub Branch Protection Completeness:** Ruleset `"Protect main"` currently enforces deletion/non-fast-forward blocks only — enable **Require a pull request before merging** and **Require status checks to pass** (`CodeSentinel CI` and `CodeSentinel Security`) on `main`.
+1. **Firebase Rules Deploy (`NOT DEPLOYED` — Live Rules Still From 2026-12-04):** Live `devlog-ai-a07cf` still runs the previous 2026-12-04 Firestore ruleset (`/users/{uid}/**` client read/write) and older RTDB rules without top-level deny. `.firebaserc` defaults `firebase-tools` to `devlog-ai-a07cf`. Run from the repository root (`main`):
+   - **Dry-run (`deploy:rules:dry`):**
+     ```bash
+     firebase deploy --only firestore:rules,database --project devlog-ai-a07cf --dry-run
+     ```
+   - **Deploy (`deploy:rules`):**
+     ```bash
+     firebase deploy --only firestore:rules,database --project devlog-ai-a07cf
+     ```
+2. **GitHub Branch Protection Completeness:** Update `"Protect main"` ruleset to require pull requests and the 8 required CI/Security check runs (`backend`, `frontend`, `firebase-rules`, `docker`, `Secret Scan (Gitleaks)`, `Dependency & Static Security Audit`, `CodeQL SAST (python)`, `CodeQL SAST (javascript-typescript)`).
