@@ -322,7 +322,7 @@ export default function KageLanding() {
         ref={frameRef}
         title="CodeSentinel — AI Code Review"
         src="/landing-pages/kage.html"
-        sandbox="allow-downloads allow-forms allow-modals allow-popups allow-same-origin allow-scripts"
+        sandbox="allow-downloads allow-forms allow-modals allow-popups allow-scripts"
         loading="eager"
         style={{
           display: 'block',
