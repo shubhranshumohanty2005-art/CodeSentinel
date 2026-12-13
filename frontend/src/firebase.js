@@ -93,10 +93,3 @@ export function setupPresence(repoId, uid) {
     set(presenceRef, null);
   };
 }
-
-export function subscribeToPresence(repoId, callback) {
-  const presenceRef = ref(rtdb, `presence/${repoId}`);
-  return onValue(presenceRef, (snapshot) => {
-    callback(snapshot.val() || {});
-  });
-}
