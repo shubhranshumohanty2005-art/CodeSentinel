@@ -15,6 +15,7 @@ from apps.core.redis_client import (
     release_lock,
 )
 from . import github_client as gh
+from .url_safety import validate_safe_uid
 
 logger = logging.getLogger(__name__)
 
@@ -28,11 +29,13 @@ _local_repo_cache = {}
 
 
 def _cache_key(uid):
-    return f"repos_swr:{uid}"
+    safe_uid = validate_safe_uid(uid)
+    return f"repos_swr:{safe_uid}"
 
 
 def _lock_key(uid):
-    return f"repos_lock:{uid}"
+    safe_uid = validate_safe_uid(uid)
+    return f"repos_lock:{safe_uid}"
 
 
 def _read_cache(uid):

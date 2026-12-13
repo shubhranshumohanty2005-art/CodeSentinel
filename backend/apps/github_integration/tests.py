@@ -192,3 +192,150 @@ class RepoListServiceTests(TestCase):
             diff_text = github_client.get_pr_diff('gho_tok', 'octo', 'app', 1, max_bytes=128 * 1024)
         self.assertEqual(len(diff_text), 128 * 1024)
         big_resp.close.assert_called_once()
+
+
+class WebhookSignatureTests(TestCase):
+    """Tests for constant-time GitHub webhook signature verification."""
+
+    def test_valid_sha256_signature_bytes_and_string(self):
+        import hashlib
+        import hmac
+        from apps.github_integration.webhooks import verify_github_webhook_signature
+
+        secret = 'whsec_super_secret_key'
+        payload = b'{"action":"opened","number":42}'
+        sig = 'sha256=' + hmac.new(secret.encode('utf-8'), payload, hashlib.sha256).hexdigest()
+
+        self.assertTrue(verify_github_webhook_signature(payload, sig, secret))
+        self.assertTrue(verify_github_webhook_signature(payload.decode('utf-8'), sig.upper(), secret))
+
+    def test_invalid_tampered_or_missing_signature_returns_false(self):
+        import hashlib
+        import hmac
+        from apps.github_integration.webhooks import verify_github_webhook_signature
+
+        secret = 'whsec_super_secret_key'
+        payload = b'{"action":"opened"}'
+        valid_sig = 'sha256=' + hmac.new(secret.encode('utf-8'), payload, hashlib.sha256).hexdigest()
+
+        self.assertFalse(verify_github_webhook_signature(b'{"action":"closed"}', valid_sig, secret))
+        self.assertFalse(verify_github_webhook_signature(payload, valid_sig, 'wrong-secret'))
+        self.assertFalse(verify_github_webhook_signature(payload, valid_sig, ''))
+        self.assertFalse(verify_github_webhook_signature(payload, valid_sig, None))
+        self.assertFalse(verify_github_webhook_signature(payload, '', secret))
+        self.assertFalse(verify_github_webhook_signature(payload, None, secret))
+        self.assertFalse(verify_github_webhook_signature(payload, 'sha1=' + ('a' * 40), secret))
+        self.assertFalse(verify_github_webhook_signature(payload, 'sha256=not-hex', secret))
+        self.assertFalse(verify_github_webhook_signature(None, valid_sig, secret))
+
+
+class SSRFAndUrlSafetyTests(TestCase):
+    """Tests for outbound URL allowlisting, redirect rejection, path guards, and key sanitization."""
+
+    def test_allowlist_accepts_known_https_endpoints_and_blocks_ssrf_targets(self):
+        from apps.github_integration.url_safety import (
+            ALLOWED_GITHUB_HOSTS,
+            SSRFValidationError,
+            validate_outbound_url,
+        )
+
+        self.assertEqual(
+            validate_outbound_url('https://api.github.com/user/repos', allowed_hosts=ALLOWED_GITHUB_HOSTS),
+            'https://api.github.com/user/repos',
+        )
+
+        blocked_urls = [
+            'http://api.github.com/user/repos',
+            'file:///etc/passwd',
+            'ftp://api.github.com/file',
+            'https://evil.com/steal',
+            'https://api.github.com.evil.com/user',
+            'https://localhost/admin',
+            'https://127.0.0.1/admin',
+            'https://169.254.169.254/latest/meta-data/',
+            'https://10.0.0.1/internal',
+            'https://192.168.1.1/router',
+            'https://172.16.0.5/service',
+            'https://[::1]/loopback',
+            'https://100.64.0.1/cgnat',
+            'https://user:pass@api.github.com/user',
+            'https://api.github.com:8443/user',
+            'https://api.github.com/repos/octo/../secret',
+            'https://api.github.com/user\nHost: evil.com',
+        ]
+        for bad_url in blocked_urls:
+            with self.assertRaises(SSRFValidationError, msg=f'Expected rejection for {bad_url}'):
+                validate_outbound_url(bad_url, allowed_hosts=ALLOWED_GITHUB_HOSTS)
+
+    def test_dns_resolution_to_private_ip_blocked(self):
+        import socket
+        from apps.github_integration.url_safety import (
+            ALLOWED_GITHUB_HOSTS,
+            SSRFValidationError,
+            validate_outbound_url,
+        )
+
+        fake_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('169.254.169.254', 443))]
+        with patch('apps.github_integration.url_safety.socket.getaddrinfo', return_value=fake_addr):
+            with self.assertRaises(SSRFValidationError):
+                validate_outbound_url(
+                    'https://api.github.com/user/repos',
+                    allowed_hosts=ALLOWED_GITHUB_HOSTS,
+                    resolve_dns=True,
+                )
+
+    def test_github_client_blocks_redirects_path_traversal_and_http_session_adapter(self):
+        from unittest.mock import MagicMock
+        from apps.github_integration import github_client
+        from apps.github_integration.url_safety import SSRFValidationError
+
+        session = github_client.get_session()
+        self.assertIn('https://', session.adapters)
+        self.assertNotIn('http://', session.adapters)
+
+        with self.assertRaises(ValueError):
+            github_client.get_repo('tok', '../evil', 'repo')
+        with self.assertRaises(ValueError):
+            github_client.get_file_content('tok', 'octo', 'app', '../../etc/passwd')
+        with self.assertRaises(ValueError):
+            github_client.get_repo_tree('tok', 'octo', 'app', ref='main?evil=1')
+
+        redirect_resp = MagicMock()
+        redirect_resp.status_code = 302
+        redirect_resp.headers = {'Location': 'http://169.254.169.254/latest/meta-data/'}
+        mock_session = MagicMock()
+        mock_session.get.return_value = redirect_resp
+        with patch('apps.github_integration.github_client.get_session', return_value=mock_session), \
+             patch('apps.github_integration.github_client.cache_get_json', return_value=None):
+            with self.assertRaises(SSRFValidationError):
+                github_client.get_pull_request('tok', 'octo', 'app', 1)
+        self.assertEqual(mock_session.get.call_args.kwargs.get('allow_redirects'), False)
+
+        # 304 Not Modified must still be honored by list_user_repos_page
+        not_modified_resp = MagicMock()
+        not_modified_resp.status_code = 304
+        not_modified_resp.headers = {}
+        mock_session.get.return_value = not_modified_resp
+        with patch('apps.github_integration.github_client.get_session', return_value=mock_session):
+            repos, etag, has_next, status = github_client.list_user_repos_page('tok', etag='"e1"')
+        self.assertIsNone(repos)
+        self.assertEqual(etag, '"e1"')
+        self.assertFalse(has_next)
+        self.assertEqual(status, 304)
+
+    def test_cache_and_uid_key_sanitization(self):
+        from apps.github_integration.url_safety import sanitize_cache_segment, validate_safe_uid
+
+        self.assertEqual(sanitize_cache_segment('octo/app', allow_slash=True), 'octo/app')
+        self.assertEqual(sanitize_cache_segment('@babel/core', allow_slash=True, allow_at=True), '@babel/core')
+        injected = sanitize_cache_segment('pkg:evil*\r\nSET x 1')
+        self.assertNotIn(':', injected)
+        self.assertNotIn('*', injected)
+        self.assertNotIn('\r', injected)
+        self.assertNotIn('\n', injected)
+
+        self.assertEqual(validate_safe_uid('user-123_abc'), 'user-123_abc')
+        with self.assertRaises(ValueError):
+            validate_safe_uid('../other_user')
+        with self.assertRaises(ValueError):
+            validate_safe_uid('user:admin')

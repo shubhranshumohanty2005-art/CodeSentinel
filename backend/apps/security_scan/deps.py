@@ -13,6 +13,13 @@ import tomllib
 import requests
 
 from apps.core.redis_client import get_redis
+from apps.github_integration.url_safety import (
+    ALLOWED_OSV_HOSTS,
+    ensure_no_redirect_response,
+    sanitize_cache_segment,
+    validate_outbound_url,
+    validate_vuln_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -903,7 +910,14 @@ def _needs_detail_fetch(vuln: dict) -> bool:
 def _fetch_vuln_detail(vuln_id: str, timeout: float) -> dict | None:
     """Fetch full OSV vulnerability details by ID; fails open returning None on error."""
     try:
-        resp = requests.get(OSV_VULN_URL.format(vuln_id=vuln_id), timeout=min(timeout, 3.0))
+        clean_id = validate_vuln_id(vuln_id)
+        url = OSV_VULN_URL.format(vuln_id=clean_id)
+        validate_outbound_url(url, allowed_hosts=ALLOWED_OSV_HOSTS)
+        try:
+            resp = requests.get(url, timeout=min(timeout, 3.0), allow_redirects=False)
+        except TypeError:
+            resp = requests.get(url, timeout=min(timeout, 3.0))
+        ensure_no_redirect_response(resp)
         resp.raise_for_status()
         data = resp.json()
         return data if isinstance(data, dict) else None
@@ -913,7 +927,10 @@ def _fetch_vuln_detail(vuln_id: str, timeout: float) -> dict | None:
 
 
 def _build_cache_key(pkg: dict) -> str:
-    return f"osv:v1:{pkg['ecosystem']}:{pkg['package']}:{pkg['version']}"
+    eco = sanitize_cache_segment(pkg.get('ecosystem', ''))
+    name = sanitize_cache_segment(pkg.get('package', ''), allow_slash=True, allow_at=True, max_len=214)
+    ver = sanitize_cache_segment(pkg.get('version', ''))
+    return f'osv:v1:{eco}:{name}:{ver}'
 
 
 def _read_cached_vulns(packages: list[dict]) -> dict[int, list[dict]]:
@@ -1089,10 +1106,21 @@ def query_osv_batch(packages: list[dict], timeout: float = 5.0) -> tuple[list[di
         ]
         resp = None
         try:
+            validate_outbound_url(OSV_BATCH_URL, allowed_hosts=ALLOWED_OSV_HOSTS)
             try:
-                resp = requests.post(OSV_BATCH_URL, json={'queries': queries}, timeout=timeout, stream=True)
+                resp = requests.post(
+                    OSV_BATCH_URL,
+                    json={'queries': queries},
+                    timeout=timeout,
+                    stream=True,
+                    allow_redirects=False,
+                )
             except TypeError:
-                resp = requests.post(OSV_BATCH_URL, json={'queries': queries}, timeout=timeout)
+                try:
+                    resp = requests.post(OSV_BATCH_URL, json={'queries': queries}, timeout=timeout, stream=True)
+                except TypeError:
+                    resp = requests.post(OSV_BATCH_URL, json={'queries': queries}, timeout=timeout)
+            ensure_no_redirect_response(resp)
             resp.raise_for_status()
             payload = _read_bounded_osv_json(resp)
             batch_results = payload.get('results') or []

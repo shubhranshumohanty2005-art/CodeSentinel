@@ -682,6 +682,28 @@ class AnalyzerBehaviorTests(unittest.TestCase):
         self.assertTrue(partial_res['partial'])
         self.assertIn('Scanned 0 of 2 packages', partial_res['partialMessage'])
 
+    @patch('apps.dep_health.analyzer.get_redis', return_value=None)
+    @patch('apps.dep_health.analyzer.query_osv_batch', return_value=([], 'ok', None))
+    @patch('apps.dep_health.analyzer.requests.get')
+    def test_registry_rejects_redirect_invalid_package_and_sanitizes_cache_key(self, mock_get, _mock_osv, _mock_redis):
+        from apps.dep_health.analyzer import _build_registry_cache_key, _fetch_npm_metadata
+
+        redir_resp = MagicMock()
+        redir_resp.status_code = 302
+        redir_resp.headers = {'Location': 'http://127.0.0.1/'}
+        mock_get.return_value = redir_resp
+        self.assertIsNone(_fetch_npm_metadata('lodash', '4.17.20', 2.0))
+
+        mock_get.reset_mock()
+        self.assertIsNone(_fetch_npm_metadata('../evil', '1.0.0', 2.0))
+        mock_get.assert_not_called()
+
+        bad_key = _build_registry_cache_key({'ecosystem': 'npm', 'package': 'bad:pkg*\r\n', 'version': '1.0:0'})
+        self.assertEqual(bad_key.count(':'), 4)
+        self.assertNotIn('\r', bad_key)
+        self.assertNotIn('\n', bad_key)
+        self.assertNotIn('*', bad_key)
+
 
 if __name__ == '__main__':
     unittest.main()
