@@ -7,11 +7,16 @@ import { clearAllAiConsent } from '../utils/aiConsent';
 import { AuthContext } from './authContext';
 
 const OAUTH_SCOPE_KEY = 'cs_oauth_scope';
+const ALLOWED_OAUTH_SCOPES = new Set(['public_repo', 'repo']);
+
+function normalizeScopeMode(scope) {
+  return ALLOWED_OAUTH_SCOPES.has(scope) ? scope : 'public_repo';
+}
 
 function readStoredScope() {
   try {
     const saved = window.localStorage?.getItem(OAUTH_SCOPE_KEY);
-    return saved === 'repo' ? 'repo' : 'public_repo';
+    return normalizeScopeMode(saved);
   } catch {
     return 'public_repo';
   }
@@ -36,7 +41,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const login = async (requestedScope) => {
-    const scopeMode = requestedScope || oauthScope || 'public_repo';
+    const scopeMode = normalizeScopeMode(requestedScope || oauthScope);
     try {
       window.localStorage?.setItem(OAUTH_SCOPE_KEY, scopeMode);
     } catch {
@@ -45,12 +50,13 @@ export function AuthProvider({ children }) {
     setOauthScope(scopeMode);
 
     const result = await signInWithGithub(scopeMode);
+    const verifiedScope = normalizeScopeMode(result?.oauthScope || scopeMode);
     try {
       await createSession(
         result.firebaseToken,
         result.githubToken,
         result.user.displayName || result.user.email || '',
-        result.oauthScope
+        verifiedScope
       );
       if (result.user?.uid) {
         clearReposCache();

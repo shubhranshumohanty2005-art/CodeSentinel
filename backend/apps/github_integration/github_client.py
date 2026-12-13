@@ -16,6 +16,14 @@ from urllib3.util.retry import Retry
 from django.conf import settings
 from apps.core.redis_client import get_redis, cache_get_json, cache_set_json
 from apps.core.timing import timed
+from apps.github_integration.url_safety import (
+    ALLOWED_GITHUB_HOSTS,
+    ensure_no_redirect_response,
+    validate_github_file_path,
+    validate_github_owner_or_repo,
+    validate_github_ref,
+    validate_outbound_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,10 +156,23 @@ def get_session():
             allowed_methods=["GET", "HEAD"],
         )
         adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=retry)
+        session.adapters.pop("http://", None)
         session.mount("https://", adapter)
-        session.mount("http://", adapter)
         _session = session
         return _session
+
+
+def _validate_github_url(url):
+    return validate_outbound_url(url, allowed_hosts=ALLOWED_GITHUB_HOSTS)
+
+
+def _positive_int(value, field_name):
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid {field_name}")
+    num = int(value)
+    if num < 1:
+        raise ValueError(f"Invalid {field_name}")
+    return num
 
 
 def _get_redis():
@@ -163,11 +184,12 @@ def _cache_key(method, url, token="", params=None):
     """Generate a token-scoped cache key for a GitHub API request."""
     tok_scope = hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16]
     raw = f"{tok_scope}:{method}:{url}:{json.dumps(params or {}, sort_keys=True)}"
-    return f"gh_cache:{hashlib.md5(raw.encode()).hexdigest()}"
+    return f"gh_cache:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
 
 
 def _cached_get(url, token, params=None):
     """GET with Redis caching and pooled keep-alive session."""
+    _validate_github_url(url)
     key = _cache_key("GET", url, token=token, params=params)
     cached = cache_get_json(key)
     if cached is not None:
@@ -180,7 +202,8 @@ def _cached_get(url, token, params=None):
     }
     session = get_session()
     with timed('github_api', desc=url.replace(GITHUB_API_BASE, '')):
-        response = session.get(url, headers=headers, params=params, timeout=30)
+        response = session.get(url, headers=headers, params=params, timeout=30, allow_redirects=False)
+    ensure_no_redirect_response(response)
     _raise_github_error(response)
     data = response.json()
 
@@ -190,6 +213,7 @@ def _cached_get(url, token, params=None):
 
 def _github_request(method, url, token, data=None, headers_extra=None):
     """Make an authenticated GitHub API request (no caching)."""
+    _validate_github_url(url)
     headers = {
         "Authorization": f"token {token}",
         "Accept": "application/vnd.github.v3+json",
@@ -200,8 +224,9 @@ def _github_request(method, url, token, data=None, headers_extra=None):
     session = get_session()
     with timed('github_api', desc=f"{method} {url.replace(GITHUB_API_BASE, '')}"):
         response = session.request(
-            method, url, headers=headers, json=data, timeout=30
+            method, url, headers=headers, json=data, timeout=30, allow_redirects=False
         )
+    ensure_no_redirect_response(response)
     _raise_github_error(response)
     if response.status_code == 204:
         return {}
@@ -218,6 +243,7 @@ def list_user_repos_page(token, page=1, per_page=100, etag=None):
         tuple: (repos_list_or_None, new_etag, has_next, status_code)
     """
     url = f"{GITHUB_API_BASE}/user/repos"
+    _validate_github_url(url)
     headers = {
         "Authorization": f"token {token}",
         "Accept": "application/vnd.github.v3+json",
@@ -228,8 +254,9 @@ def list_user_repos_page(token, page=1, per_page=100, etag=None):
     params = {"per_page": per_page, "sort": "updated", "page": page}
     session = get_session()
     with timed('github_api', desc=f"/user/repos?page={page}"):
-        response = session.get(url, headers=headers, params=params, timeout=15)
+        response = session.get(url, headers=headers, params=params, timeout=15, allow_redirects=False)
 
+    ensure_no_redirect_response(response, allow_304=True)
     if response.status_code == 304:
         return None, etag, False, 304
 
@@ -248,20 +275,29 @@ def list_user_repos(token, per_page=100):
 
 def get_repo(token, owner, repo):
     """Get details of a specific repository."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}"
     return _cached_get(url, token)
 
 
 def get_repo_tree(token, owner, repo, ref="main"):
     """Get the file tree of a repository."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/{ref}"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    clean_ref = validate_github_ref(ref, 'ref')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/git/trees/{clean_ref}"
     return _cached_get(url, token, {"recursive": "1"})
 
 
 def get_file_content(token, owner, repo, path, ref="main"):
     """Get the content of a specific file."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{path}"
-    data = _cached_get(url, token, {"ref": ref})
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    clean_path = validate_github_file_path(path)
+    clean_ref = validate_github_ref(ref, 'ref')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/contents/{clean_path}"
+    data = _cached_get(url, token, {"ref": clean_ref})
     if data.get("encoding") == "base64":
         import base64
         data["decoded_content"] = base64.b64decode(data["content"]).decode("utf-8", errors="replace")
@@ -272,27 +308,37 @@ def get_file_content(token, owner, repo, path, ref="main"):
 
 def list_pull_requests(token, owner, repo, state="open"):
     """List pull requests for a repository."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/pulls"
     return _cached_get(url, token, {"state": state, "per_page": 30})
 
 
 def get_pull_request(token, owner, repo, pr_number):
     """Get a specific pull request."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    num = _positive_int(pr_number, 'pr_number')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/pulls/{num}"
     return _cached_get(url, token)
 
 
 def get_pr_diff(token, owner, repo, pr_number, max_bytes=2 * 1024 * 1024):
     """Get the diff of a pull request with a bounded streaming download cap."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    num = _positive_int(pr_number, 'pr_number')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/pulls/{num}"
+    _validate_github_url(url)
     headers = {
         "Authorization": f"token {token}",
         "Accept": "application/vnd.github.v3.diff",
     }
     session = get_session()
-    with timed('github_api', desc=f"/repos/{owner}/{repo}/pulls/{pr_number} diff"):
-        response = session.get(url, headers=headers, timeout=30, stream=True)
+    with timed('github_api', desc=f"/repos/{clean_owner}/{clean_repo}/pulls/{num} diff"):
+        response = session.get(url, headers=headers, timeout=30, stream=True, allow_redirects=False)
         try:
+            ensure_no_redirect_response(response)
             _raise_github_error(response)
             iter_fn = getattr(response, 'iter_content', None)
             if callable(iter_fn):
@@ -322,13 +368,19 @@ def get_pr_diff(token, owner, repo, pr_number, max_bytes=2 * 1024 * 1024):
 
 def get_pr_files(token, owner, repo, pr_number):
     """Get the list of files changed in a PR."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/files"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    num = _positive_int(pr_number, 'pr_number')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/pulls/{num}/files"
     return _cached_get(url, token, {"per_page": 100})
 
 
 def post_pr_review(token, owner, repo, pr_number, body, comments=None, event="COMMENT"):
     """Post a review on a pull request."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/pulls/{pr_number}/reviews"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    num = _positive_int(pr_number, 'pr_number')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/pulls/{num}/reviews"
     data = {
         "body": body,
         "event": event,
@@ -342,25 +394,36 @@ def post_pr_review(token, owner, repo, pr_number, body, comments=None, event="CO
 
 def list_issues(token, owner, repo, state="open", per_page=30):
     """List issues for a repository."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/issues"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/issues"
     return _cached_get(url, token, {"state": state, "per_page": per_page})
 
 
 def get_issue(token, owner, repo, issue_number):
     """Get a specific issue."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/issues/{issue_number}"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    num = _positive_int(issue_number, 'issue_number')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/issues/{num}"
     return _cached_get(url, token)
 
 
 def add_issue_labels(token, owner, repo, issue_number, labels):
     """Add labels to an issue."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/issues/{issue_number}/labels"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    num = _positive_int(issue_number, 'issue_number')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/issues/{num}/labels"
     return _github_request("POST", url, token, {"labels": labels})
 
 
 def post_issue_comment(token, owner, repo, issue_number, body):
     """Post a comment on an issue."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/issues/{issue_number}/comments"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    num = _positive_int(issue_number, 'issue_number')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/issues/{num}/comments"
     return _github_request("POST", url, token, {"body": body})
 
 
@@ -368,7 +431,9 @@ def post_issue_comment(token, owner, repo, issue_number, body):
 
 def list_commits(token, owner, repo, path=None, per_page=30, sha=None):
     """List commits for a repository, optionally filtered by path."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/commits"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/commits"
     params = {"per_page": per_page}
     if path:
         params["path"] = path
@@ -379,7 +444,11 @@ def list_commits(token, owner, repo, path=None, per_page=30, sha=None):
 
 def get_commits_between(token, owner, repo, base, head):
     """Get commits between two refs."""
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/compare/{base}...{head}"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    clean_base = validate_github_ref(base, 'base')
+    clean_head = validate_github_ref(head, 'head')
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/compare/{clean_base}...{clean_head}"
     return _cached_get(url, token)
 
 
@@ -388,7 +457,10 @@ def get_commits_between(token, owner, repo, base, head):
 def create_or_update_file(token, owner, repo, path, content, message, branch="main", sha=None):
     """Create or update a file in a repository."""
     import base64
-    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{path}"
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    clean_path = validate_github_file_path(path)
+    url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/contents/{clean_path}"
     data = {
         "message": message,
         "content": base64.b64encode(content.encode()).decode(),

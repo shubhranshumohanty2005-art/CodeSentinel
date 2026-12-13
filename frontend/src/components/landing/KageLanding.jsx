@@ -65,10 +65,15 @@ export default function KageLanding() {
         // Replace h1 hero text
         const heroH1 = doc.querySelector('.hero h1');
         if (heroH1) {
-          heroH1.innerHTML = `
-            <span class="mask-line"><span>WHERE STILLNESS</span></span>
-            <span class="mask-line"><span>REVEALS THE UNSEEN.</span></span>
-          `;
+          const lines = ['WHERE STILLNESS', 'REVEALS THE UNSEEN.'].map((text) => {
+            const outer = doc.createElement('span');
+            outer.className = 'mask-line';
+            const inner = doc.createElement('span');
+            inner.textContent = text;
+            outer.appendChild(inner);
+            return outer;
+          });
+          heroH1.replaceChildren(...lines);
         }
 
         // Replace hero subtitle
@@ -179,7 +184,12 @@ export default function KageLanding() {
         lessonItems.forEach((les, i) => {
           if (lessonData[i]) {
             const h3 = les.querySelector('h3');
-            if (h3) h3.innerHTML = `${lessonData[i].title}<em class="jp">${lessonData[i].jp}</em>`;
+            if (h3) {
+              const em = doc.createElement('em');
+              em.className = 'jp';
+              em.textContent = lessonData[i].jp;
+              h3.replaceChildren(doc.createTextNode(lessonData[i].title), em);
+            }
             const p = les.querySelector('p');
             if (p) p.textContent = lessonData[i].desc;
             const t = les.querySelector('.t');
@@ -190,7 +200,11 @@ export default function KageLanding() {
         // ── Replace closing section ──
         const finH2 = doc.querySelector('.fin h2');
         if (finH2) {
-          finH2.innerHTML = 'SHIP WITH<br>CONFIDENCE';
+          finH2.replaceChildren(
+            doc.createTextNode('SHIP WITH'),
+            doc.createElement('br'),
+            doc.createTextNode('CONFIDENCE'),
+          );
         }
         const finP = doc.querySelector('.fin p');
         if (finP) {

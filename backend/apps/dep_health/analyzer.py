@@ -21,6 +21,12 @@ from urllib.parse import quote
 import requests
 
 from apps.core.redis_client import get_redis
+from apps.github_integration.url_safety import (
+    ALLOWED_REGISTRY_HOSTS,
+    ensure_no_redirect_response,
+    sanitize_cache_segment,
+    validate_outbound_url,
+)
 from apps.security_scan.deps import (
     is_dependency_file,
     parse_manifest_content,
@@ -188,7 +194,10 @@ def _deduplicate_and_cap_packages(
 
 
 def _build_registry_cache_key(pkg: dict) -> str:
-    return f"dep_reg:v1:{pkg['ecosystem']}:{pkg['package']}:{pkg['version']}"
+    eco = sanitize_cache_segment(pkg.get('ecosystem', ''))
+    name = sanitize_cache_segment(pkg.get('package', ''), allow_slash=True, allow_at=True, max_len=214)
+    ver = sanitize_cache_segment(pkg.get('version', ''))
+    return f'dep_reg:v1:{eco}:{name}:{ver}'
 
 
 def _read_registry_cache(packages: list[dict]) -> dict[int, dict]:
@@ -321,19 +330,30 @@ def _read_bounded_json(
     """
     resp = None
     try:
+        validate_outbound_url(url, allowed_hosts=ALLOWED_REGISTRY_HOSTS)
         try:
             resp = requests.get(
                 url,
                 timeout=timeout,
                 headers=headers or {'Accept': 'application/json'},
                 stream=True,
+                allow_redirects=False,
             )
         except TypeError:
-            resp = requests.get(
-                url,
-                timeout=timeout,
-                headers=headers or {'Accept': 'application/json'},
-            )
+            try:
+                resp = requests.get(
+                    url,
+                    timeout=timeout,
+                    headers=headers or {'Accept': 'application/json'},
+                    stream=True,
+                )
+            except TypeError:
+                resp = requests.get(
+                    url,
+                    timeout=timeout,
+                    headers=headers or {'Accept': 'application/json'},
+                )
+        ensure_no_redirect_response(resp)
         resp.raise_for_status()
 
         resp_headers = getattr(resp, 'headers', None)
@@ -384,6 +404,17 @@ def _read_bounded_json(
                 pass
 
 
+def _is_valid_package_name(package: str) -> bool:
+    if not isinstance(package, str):
+        return False
+    cleaned = package.strip()
+    if not cleaned or len(cleaned) > 214 or cleaned in ('.', '..') or '..' in cleaned:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in ('\\', '?', '#') for ch in cleaned):
+        return False
+    return True
+
+
 def _fetch_npm_metadata(package: str, installed_version: str, timeout: float) -> dict | None:
     """
     Fetch package metadata from the lightweight npm `/latest` endpoint (fail-open).
@@ -391,6 +422,8 @@ def _fetch_npm_metadata(package: str, installed_version: str, timeout: float) ->
     Supports both `/latest` single-version responses (~2-5 KB) and full packument
     objects (`dist-tags`, `versions`, `time`) for compatibility.
     """
+    if not _is_valid_package_name(package):
+        return None
     encoded = quote(package, safe='@')
     url = NPM_REGISTRY_URL.format(package=encoded)
     try:
@@ -452,6 +485,8 @@ def _fetch_npm_metadata(package: str, installed_version: str, timeout: float) ->
 
 def _fetch_pypi_metadata(package: str, _installed_version: str, timeout: float) -> dict | None:
     """Fetch package metadata from the public PyPI JSON API with byte caps (fail-open)."""
+    if not _is_valid_package_name(package):
+        return None
     encoded = quote(package, safe='')
     url = PYPI_REGISTRY_URL.format(package=encoded)
     try:

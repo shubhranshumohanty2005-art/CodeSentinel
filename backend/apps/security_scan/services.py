@@ -9,12 +9,18 @@ import os
 import threading
 from django.conf import settings
 from apps.ai.ai_client import generate_json
+from apps.ai.guardrails import normalize_security_scan_ai_summary
 from apps.ai.prompts.templates import security_scan_summary_prompt
 from apps.core import firestore_client as db
 from apps.core.redis_client import cache_get_json, cache_set_json, get_redis
-from apps.core.scan_utils import DailyScanRateLimitError
-from apps.core.validation import InputValidationError
+from apps.core.scan_utils import DailyScanRateLimitError, sanitize_report_secrets
+from apps.core.validation import InputValidationError, validate_repo_id
 from apps.github_integration import github_client as gh
+from apps.github_integration.url_safety import (
+    sanitize_cache_segment,
+    validate_github_owner_or_repo,
+    validate_safe_uid,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +100,9 @@ def consume_daily_scan_quota(uid: str) -> None:
     if limit <= 0:
         return
 
+    safe_uid = validate_safe_uid(uid)
     day = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-    key = f'sec_scan:daily:{uid}:{day}'
+    key = f'sec_scan:daily:{safe_uid}:{day}'
     retry_after = _seconds_until_utc_midnight()
 
     r = get_redis()
@@ -195,8 +202,9 @@ def _generate_ai_summary(owner: str, repo: str, pr_number: int, pr_title: str, s
     )
     try:
         result = generate_json(user_prompt, system=system)
+        normalized_summary = normalize_security_scan_ai_summary(result.get('data'))
         return {
-            'aiSummary': result.get('data'),
+            'aiSummary': sanitize_report_secrets(normalized_summary),
             'aiStatus': 'completed',
             'aiMessage': None,
             'aiProvider': result.get('provider') or 'unknown',
@@ -233,29 +241,37 @@ def scan_pr(
     daily quota enforcement on cache misses, deterministic scanning, optional AI summary,
     and uid-scoped Firestore persistence.
     """
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_pr', 10, 'Fetching PR metadata...', uid=uid)
-    pr_info = gh.get_pull_request(token, owner, repo, pr_number)
-    head_sha = (pr_info.get('head') or {}).get('sha') or 'unknown'
+    safe_uid = validate_safe_uid(uid)
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    clean_repo_id = validate_repo_id(repo_id)
+
+    _report_progress(clean_repo_id, job_id, progress_cb, 'fetching_pr', 10, 'Fetching PR metadata...', uid=safe_uid)
+    pr_info = gh.get_pull_request(token, clean_owner, clean_repo, pr_number)
+    raw_head_sha = (pr_info.get('head') or {}).get('sha') or 'unknown'
+    head_sha = sanitize_cache_segment(raw_head_sha, max_len=64)
 
     ai_flag = 1 if include_ai else 0
-    cache_key = f'ai_cache:security_scan:{uid}:{owner}/{repo}:{pr_number}:{head_sha}:ai={ai_flag}'
+    cache_key = f'ai_cache:security_scan:{safe_uid}:{clean_owner}/{clean_repo}:{pr_number}:{head_sha}:ai={ai_flag}'
     cached_report = cache_get_json(cache_key)
     if cached_report is not None:
         logger.info(f"Security scan cache hit: {cache_key}")
-        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Security scan loaded from cache!', uid=uid)
+        _report_progress(
+            clean_repo_id, job_id, progress_cb, 'done', 100, 'Security scan loaded from cache!', uid=safe_uid
+        )
         if job_id:
-            db.clear_job_status(repo_id, job_id, uid=uid)
+            db.clear_job_status(clean_repo_id, job_id, uid=safe_uid)
         return cached_report
 
     # Cache misses count toward the daily per-user security scan cap.
-    consume_daily_scan_quota(uid)
+    consume_daily_scan_quota(safe_uid)
 
-    _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 25, 'Fetching PR diff...', uid=uid)
+    _report_progress(clean_repo_id, job_id, progress_cb, 'fetching_diff', 25, 'Fetching PR diff...', uid=safe_uid)
     try:
-        diff_text = gh.get_pr_diff(token, owner, repo, pr_number) or ''
+        diff_text = gh.get_pr_diff(token, clean_owner, clean_repo, pr_number) or ''
     except Exception as exc:
-        logger.error(f"Failed to fetch PR diff for {owner}/{repo}#{pr_number}: {exc}")
-        _report_progress(repo_id, job_id, progress_cb, 'error', 0, f'Failed to fetch diff: {exc}', uid=uid)
+        logger.error(f"Failed to fetch PR diff for {clean_owner}/{clean_repo}#{pr_number}: {exc}")
+        _report_progress(clean_repo_id, job_id, progress_cb, 'error', 0, f'Failed to fetch diff: {exc}', uid=safe_uid)
         raise
 
     diff_capped = len(diff_text) > MAX_DIFF_CHARS
@@ -263,9 +279,9 @@ def scan_pr(
         diff_text = diff_text[:MAX_DIFF_CHARS]
 
     _report_progress(
-        repo_id, job_id, progress_cb, 'scanning', 45,
+        clean_repo_id, job_id, progress_cb, 'scanning', 45,
         'Scanning diff for secrets, security patterns, and dependencies...',
-        uid=uid,
+        uid=safe_uid,
     )
     scan_result = scan_pr_diff(
         diff_text,
@@ -281,8 +297,10 @@ def scan_pr(
 
     pr_title = pr_info.get('title', '')
     if include_ai:
-        _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 70, 'Generating AI security summary...', uid=uid)
-        ai_meta = _generate_ai_summary(owner, repo, pr_number, pr_title, scan_result)
+        _report_progress(
+            clean_repo_id, job_id, progress_cb, 'calling_ai', 70, 'Generating AI security summary...', uid=safe_uid
+        )
+        ai_meta = _generate_ai_summary(clean_owner, clean_repo, pr_number, pr_title, scan_result)
     else:
         ai_meta = {
             'aiSummary': None,
@@ -293,9 +311,9 @@ def scan_pr(
 
     consent = consent_meta or {}
     truncated = bool(scan_result.get('truncated', False) or diff_capped)
-    report = {
-        'repo': f'{owner}/{repo}',
-        'repoId': repo_id,
+    report = sanitize_report_secrets({
+        'repo': f'{clean_owner}/{clean_repo}',
+        'repoId': clean_repo_id,
         'prNumber': pr_number,
         'prTitle': pr_title,
         'prUrl': pr_info.get('html_url', ''),
@@ -328,17 +346,17 @@ def scan_pr(
         'aiProvider': ai_meta['aiProvider'],
         'aiConsentAt': consent.get('consented_at', '') if include_ai else '',
         'aiConsentVersion': consent.get('version', '') if include_ai else '',
-    }
+    })
 
-    _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving security scan report...', uid=uid)
-    db.save_security_scan(repo_id, pr_number, report, uid=uid)
+    _report_progress(clean_repo_id, job_id, progress_cb, 'saving', 90, 'Saving security scan report...', uid=safe_uid)
+    db.save_security_scan(clean_repo_id, pr_number, report, uid=safe_uid)
 
     if ai_meta['aiStatus'] != 'unavailable':
         cache_set_json(cache_key, report, SECURITY_SCAN_CACHE_TTL)
 
-    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Security scan complete!', uid=uid)
+    _report_progress(clean_repo_id, job_id, progress_cb, 'done', 100, 'Security scan complete!', uid=safe_uid)
     if job_id:
-        db.clear_job_status(repo_id, job_id, uid=uid)
+        db.clear_job_status(clean_repo_id, job_id, uid=safe_uid)
 
     return report
 
