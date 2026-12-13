@@ -165,6 +165,20 @@ Follow this order whenever a credential is suspected exposed or during scheduled
 - **GitHub Secret Scanning & Dependabot:** Confirmed enabled via GitHub API on 2026-12-13 (`secret_scanning`, `secret_scanning_push_protection`, Dependabot `vulnerability-alerts`, and `dependabot_security_updates`).
 - **GitHub `main` Branch Ruleset (Complete):** Active ruleset `"Protect main"` (id 28809479) enforces deletion and non-fast-forward blocks, requires pull requests (`required_approving_review_count: 0`, `dismiss_stale_reviews_on_push: true`, `required_review_thread_resolution: true`, `bypass_actors: []`), and requires all 8 CI/Security status checks with strict policy (`backend`, `frontend`, `firebase-rules`, `docker`, `Secret Scan (Gitleaks)`, `Dependency & Static Security Audit`, `CodeQL SAST (python)`, `CodeQL SAST (javascript-typescript)`).
 - **Vercel Dashboard & Account 2FA/Passkeys:** Deployment Protection, Vercel Firewall, Vercel Web Analytics, and hardware/app 2FA across GitHub, Vercel, Render, Firebase/GCP, and Upstash completed by owner on 2026-12-13.
+- **Authenticated Smoke Test (GitHub sign-in → session → repo load → PR Review):** Verified works, manually, by the owner on 2026-12-13. Automated re-runs require a throwaway `TEST_GITHUB_USER` / `TEST_GITHUB_PASSWORD` account, which is not stored in the repo.
+
+## Kage Landing Iframe Sandbox
+
+`/landing-pages/kage.html` is embedded by `frontend/src/components/landing/KageLanding.jsx` with
+`sandbox="allow-downloads allow-forms allow-modals allow-popups allow-scripts"` and **no** `allow-same-origin`.
+The frame therefore runs in an opaque origin: it cannot read `window.parent`, `contentDocument` injection from
+the React page is impossible, and all of its images are cross-origin (hence `Cross-Origin-Resource-Policy: cross-origin`
+for `/landing-pages/*` and `crossOrigin='anonymous'` image loads). The CTA ("Begin the walk") navigates the app via
+`parent.postMessage({ type: 'kage:cta' }, '*')`, which `KageLanding` accepts only when
+`event.source === frame.contentWindow` and routes to `/dashboard`. `allow-same-origin` is deliberately not combined
+with `allow-scripts`: that combination lets a frame remove its own sandbox and escalate to the parent document.
+`/landing-pages/kage.html` alone keeps `frame-ancestors 'self'` + `X-Frame-Options: SAMEORIGIN` so the homepage can
+embed it while other sites cannot.
 
 ## Periodic Maintenance
 

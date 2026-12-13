@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 
 /* ═══════════════════════════════════════════════════════════════════════════
    KageLanding — Loads the authored Kage temple HTML document as a full
@@ -14,7 +15,20 @@ const BRANDING_CSS = `
 
 export default function KageLanding() {
   const frameRef = useRef(null);
+  const navigate = useNavigate();
   const [ready, setReady] = useState(false);
+
+  // The sandboxed frame (no allow-same-origin) cannot read or write the parent,
+  // so the CTA asks for navigation via postMessage instead of contentDocument.
+  useEffect(() => {
+    const onMessage = (event) => {
+      const frame = frameRef.current;
+      if (!frame || event.source !== frame.contentWindow) return;
+      if (event.data && event.data.type === 'kage:cta') navigate('/dashboard');
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [navigate]);
 
   useEffect(() => {
     const frame = frameRef.current;
