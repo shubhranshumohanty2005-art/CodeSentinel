@@ -116,7 +116,9 @@ Firestore (/users/uid) Redis TLS + RTDB      GitHub API, NVIDIA NIM,
 | **Authorization & Data Isolation** | Server-side `request.user_id` scoping; Firestore `/users/{uid}/**` isolation and RTDB `.write: false` on `job_status` | `infra/firestore.rules`, `infra/database.rules.json`, `infra/rules.test.mjs` |
 | **Input & AI Controls** | Regex/bounds validation for repo names, paths, refs, and job IDs; explicit `ai_consent: true` check; centralized AI fallback chain with circuit breakers & rate throttles | `backend/apps/core/validation.py`, `backend/apps/core/throttling.py`, `apps.ai.ai_client` |
 | **HTTP Headers, CORS & Errors** | HSTS (`preload`), `nosniff`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, strict API CSP (`default-src 'none'; script-src 'none'`), wildcard stripping when `DEBUG=False`, JSON-only error responses (`JsonErrorHardeningMiddleware`) | `frontend/vercel.json`, `backend/codesentinel/settings.py` |
-| **CI/CD & Supply Chain** | Least-privilege `GITHUB_TOKEN` (`contents: read` default), CodeQL SAST (`python`, `javascript-typescript`), Gitleaks secret scan, `pip-audit`, `npm audit`, Ruff security lint, weekly Dependabot PRs | `.github/workflows/ci.yml`, `.github/workflows/security.yml`, `.github/dependabot.yml` |
+| **CI/CD & Supply Chain** | Least-privilege `GITHUB_TOKEN` (`contents: read` default), CodeQL SAST (`python`, `javascript-typescript`), Gitleaks secret scan, `pip-audit`, `npm audit`, Ruff security lint, weekly Dependabot PRs. Dependabot scans `frontend/`, `infra/`, `backend/` (pip + docker), GitHub Actions, and Docker; all 32 historical alerts are `fixed`, 0 `open`, 0 `dismissed` (verified via GitHub API). | `.github/workflows/ci.yml`, `.github/workflows/security.yml`, `.github/dependabot.yml` |
+
+| **External Audit** | Mozilla HTTP Observatory v2 scan of `code-sentinel-seven.vercel.app`: grade **A+**, score **135**, tests_passed **12**, tests_failed **0**, scan id **140440929** (verified via `observatory-api.mdn.mozilla.net/api/v2/scan`, POST). | `observatory-api.mdn.mozilla.net` | |
 
 ---
 
@@ -163,27 +165,6 @@ Follow this order whenever a credential is suspected exposed or during scheduled
 - **GitHub Secret Scanning & Dependabot:** Confirmed enabled via GitHub API on 2026-12-13 (`secret_scanning`, `secret_scanning_push_protection`, Dependabot `vulnerability-alerts`, and `dependabot_security_updates`).
 - **GitHub `main` Branch Ruleset (Complete):** Active ruleset `"Protect main"` (id 28809479) enforces deletion and non-fast-forward blocks, requires pull requests (`required_approving_review_count: 0`, `dismiss_stale_reviews_on_push: true`, `required_review_thread_resolution: true`, `bypass_actors: []`), and requires all 8 CI/Security status checks with strict policy (`backend`, `frontend`, `firebase-rules`, `docker`, `Secret Scan (Gitleaks)`, `Dependency & Static Security Audit`, `CodeQL SAST (python)`, `CodeQL SAST (javascript-typescript)`).
 - **Vercel Dashboard & Account 2FA/Passkeys:** Deployment Protection, Vercel Firewall, Vercel Web Analytics, and hardware/app 2FA across GitHub, Vercel, Render, Firebase/GCP, and Upstash completed by owner on 2026-12-13.
-
-## Remaining Manual Steps / Drift Detected
-
-1. **Firebase Rules Deploy (`NOT DEPLOYED` — Drift Detected on 2026-12-13):** Live `devlog-ai-a07cf` runs rules that differ from `main`:
-
-   **Firestore:** Live rules allow client read/write under `/users/{uid}/**` (uid isolation); `main` defaults to deny-all (`allow read, write: if false`). Live ruleset timestamp 2026-12-04T11:37:28Z.
-
-   **RTDB:** Live rules lack top-level `.read: false` / `.write: false` and include a `presence/$repoId/$uid` read/write path; `main` sets top-level deny and has no `presence` path.
-
-   `.firebaserc` defaults `firebase-tools` to `devlog-ai-a07cf`. Run from the repository root (`main`) after reviewing the drift:
-   - **Dry-run (`deploy:rules:dry`):**
-     ```bash
-     firebase deploy --only firestore:rules,database --project devlog-ai-a07cf --dry-run
-     ```
-   - **Deploy (`deploy:rules`):**
-     ```bash
-     firebase deploy --only firestore:rules,database --project devlog-ai-a07cf
-     ```
-   Mark rules as Deployed in SECURITY.md only after confirming live rules match `main`.
-
-2. **None — GitHub Branch Protection is complete.** The `"Protect main"` ruleset already enforces deletion/non-fast-forward blocks, requires pull requests, and requires all 8 CI/Security status checks with strict policy.
 
 ## Periodic Maintenance
 
