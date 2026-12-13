@@ -122,11 +122,13 @@ Firestore (/users/uid) Redis TLS + RTDB      GitHub API, NVIDIA NIM,
 
 ## Remaining Free-Tier Risks & Assumptions
 
-1. **Single-Region Free Hosting & Cold Starts (Render Free / Vercel Hobby):** Render Free instances (`512 MB` RAM) sleep after idle periods. If Redis (`REDIS_URL`) is temporarily unreachable, `ResilientRateThrottle` falls back to an in-process sliding window (`_fallback_history`), which is per-worker rather than globally synchronized.
+1. **Single-Region Free Hosting & Cold Starts (Render Free / Vercel Hobby):** Render Free instances (`512 MB` RAM, `0.1 CPU`) sleep after ~15 minutes of idle time. If Redis (`REDIS_URL`) is temporarily unreachable, `ResilientRateThrottle` falls back to an in-process sliding window (`_fallback_history`), which is per-worker rather than globally synchronized.
 2. **Shared Free-Tier AI Quotas:** Backend AI features share project-wide NVIDIA NIM, Gemini, and Groq free-tier API keys. `AIGenerationHourlyThrottle` / `AIGenerationDailyThrottle` mitigate single-user abuse, but coordinated multi-account traffic can still exhaust upstream provider quotas.
 3. **Public Repository & Public CI Logs:** CodeSentinel is a public GitHub repository; workflow logs are publicly readable. Workflows must never echo environment secrets, and `gitleaks/gitleaks-action@v2` relies on personal-repo free usage (if transferred to a GitHub Organization, configure `GITLEAKS_LICENSE` or switch to the `zricethezav/gitleaks` CLI binary).
-4. **Frontend CSP `'unsafe-inline'` & Public Firebase Web Config:** `frontend/vercel.json` currently permits `'unsafe-inline'` in `script-src` and `style-src` for SPA/font compatibility, and `frontend/.env.production` holds the public Firebase Web SDK `VITE_FIREBASE_API_KEY`. Risk relies on strict HTTP-referrer/API restrictions in Google Cloud Console alongside Firestore/RTDB security rules.
-5. **Action Tag Pinning & Advisory Ruff Rules:** Existing workflows reference major action tags (e.g., `@v7`, `@v3`, `@v2`) managed via Dependabot rather than immutable commit SHAs. Additionally, `ruff check --select S backend` is currently split in CI into a blocking critical-rule gate (`S102,S103,S104,S108,S113,S301,S307,S501,S506,S602,S603,S605,S608,S701`) and an advisory full-`S` report covering existing `S110`, `S105`, and `S324` findings.
+4. **COOP `same-origin-allow-popups` Exception (GitHub OAuth Popup):** `frontend/vercel.json` sets `Cross-Origin-Opener-Policy: same-origin-allow-popups` on the SPA instead of `same-origin` because Firebase's `signInWithPopup(auth, GithubAuthProvider)` relies on cross-origin popup window status (`window.closed` / opener checks) during GitHub OAuth sign-in. The Django API (`backend/codesentinel/settings.py`) enforces strict `Cross-Origin-Opener-Policy: same-origin`.
+5. **Landing Iframe Framing & Style Exceptions (`frontend/vercel.json`):** `script-src 'unsafe-inline'` has been removed from the main SPA (`script-src 'self' https://apis.google.com https://www.gstatic.com`, `X-Frame-Options: DENY`, `frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-origin`). Only `/landing-pages/kage.html` relaxes `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'` (plus legacy landing inline script/style) so the `/` homepage `<iframe>` can embed it cleanly; no other frontend route permits framing. Both main and landing CSP headers send violations via `report-uri` and `Reporting-Endpoints` (`report-to csp-endpoint`) to our rate-limited `POST /api/csp-report/` collector (`30/min` per IP, `16 KB` cap, stripped URLs only). Residual style `'unsafe-inline'` remains for React Three/Framer/Tailwind compatibility, and `frontend/.env.production` holds the public Firebase Web SDK `VITE_FIREBASE_API_KEY` (protected via GCP HTTP-referrer/API restrictions and locked-down Firestore/RTDB rules).
+6. **Direct RTDB `subscribeToPresence` Unused Hook:** All durable Firestore access is strictly server-mediated via the Django Admin SDK (`infra/firestore.rules` sets `allow read, write: if false`). In RTDB (`infra/database.rules.json`), active clients read `job_status/$uid/$repoId/$jobId` only; `presence/$repoId/$uid` allows validated owner writes/deletes, and the unused helper `subscribeToPresence(repoId)` (parent read on `presence/$repoId`, `0` active page callers) is intentionally blocked by `database.rules.json` to prevent cross-user UID enumeration.
+7. **Action Tag Pinning & Advisory Ruff Rules:** Existing workflows reference major action tags (e.g., `@v7`, `@v3`, `@v2`) managed via Dependabot rather than immutable commit SHAs. Additionally, `ruff check --select S backend` is currently split in CI into a blocking critical-rule gate (`S102,S103,S104,S108,S113,S301,S307,S501,S506,S602,S603,S605,S608,S701`) and an advisory full-`S` report covering existing `S110`, `S105`, and `S324` findings.
 
 ---
 
@@ -154,17 +156,20 @@ Follow this order whenever a credential is suspected exposed or during scheduled
 
 ---
 
-## GitHub / Vercel / Render Dashboard Hardening Summary
+## Pending Manual Steps
 
-Manual platform settings outside source control that should remain enabled:
+Execute these manual platform steps in order outside source control:
 
-- **GitHub Repository Settings:**
-  - Protect `main` branch: require pull request reviews, disallow force-pushes/deletions, and require `CodeSentinel CI` and `CodeSentinel Security` checks before merge.
-  - Under **Code security and analysis**: enable **Dependabot alerts**, **Dependabot security updates**, **Secret scanning**, and **Push protection**.
-  - Under **Actions → General**: set default `GITHUB_TOKEN` workflow permissions to **Read repository contents and packages permissions**.
-- **Vercel (`frontend/`):**
-  - Scope sensitive build/preview variables strictly to intended environments; verify `vercel.json` security headers (`Strict-Transport-Security`, `Content-Security-Policy`, `X-Frame-Options`) on the production domain.
-- **Render (`backend/`):**
-  - Keep `DJANGO_DEBUG=False`, store all credentials as secret environment variables (`sync: false` in `render.yaml`), and keep `CORS_ALLOWED_ORIGINS` restricted to the exact Vercel production origin.
-- **Google Cloud / Firebase:**
-  - Restrict the browser `VITE_FIREBASE_API_KEY` by HTTP referrer (`https://code-sentinel-seven.vercel.app/*`) and limit enabled APIs to Firebase Auth / Installations / Firestore / RTDB only.
+1. **Render Environment (`backend/`):** Set `CORS_ALLOWED_ORIGINS=https://code-sentinel-seven.vercel.app` and `DJANGO_DEBUG=False` in Render Service Environment settings (with all secret credentials marked secret).
+2. **Firebase Rules Deploy:** Deploy the verified Firestore and Realtime Database security rules from the repo root:
+   ```bash
+   firebase deploy --only firestore:rules,database
+   ```
+3. **Restrict the Firebase API Key (Google Cloud Console):** Add HTTP referrer restriction (`https://code-sentinel-seven.vercel.app/*`) and limit enabled APIs strictly to Firebase Authentication, Identity Toolkit, Firebase Installations, and Realtime Database.
+4. **GitHub Repository Security Settings:**
+   - Enable **Secret scanning**, **Push protection**, and **Dependabot** alerts/security updates under **Settings → Code security and analysis**.
+   - Enable `main` **Branch protection** requiring pull requests, no force-pushes/deletions, and the two required status checks: `CodeSentinel CI` and `CodeSentinel Security`.
+5. **Vercel Deployment Protection:** Enable Deployment Protection on preview deployments in Vercel Project Settings.
+6. **Vercel Firewall / WAF:** Add edge rate-limiting / firewall rules in the Vercel Dashboard to protect SPA entry and auth triggers.
+7. **Vercel Web Analytics:** Enable privacy-friendly Web Analytics in the Vercel Dashboard (no PII).
+8. **2FA or Passkeys Everywhere:** Confirm hardware passkeys or authenticator-app 2FA are enforced on GitHub, Vercel, Render, Firebase / Google Cloud, and Upstash.
