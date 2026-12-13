@@ -12,6 +12,29 @@ import { generateDocs, commitDocs } from '../api/client';
 import { useJobStatus } from '../hooks/useJobStatus';
 import { useRepos } from '../hooks/useRepos';
 import { useAiConsent } from '../hooks/useAiConsent';
+import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../utils/markdownSafety';
+
+const SAFE_MARKDOWN_COMPONENTS = {
+  a: ({ href, children }) => {
+    const safeHref = safeMarkdownUrlTransform(href);
+    if (!safeHref) {
+      return <span className="text-white/50 underline decoration-dotted">{children}</span>;
+    }
+    if (isExternalHttpUrl(safeHref)) {
+      return (
+        <a href={safeHref} target="_blank" rel="noopener noreferrer">
+          {children}
+        </a>
+      );
+    }
+    return <a href={safeHref}>{children}</a>;
+  },
+  img: ({ src, alt }) => {
+    const safeSrc = safeMarkdownUrlTransform(src);
+    if (!safeSrc) return null;
+    return <img src={safeSrc} alt={alt || ''} loading="lazy" />;
+  },
+};
 
 export default function DocsGenerator() {
   const { repos, loading: reposLoading, error: reposError, errorDetails: reposErrorDetails, fetchRepos } = useRepos();
@@ -214,7 +237,12 @@ export default function DocsGenerator() {
             </p>
           )}
           <div className="p-4 bg-navy-800 rounded-xl border border-white/5 prose prose-invert prose-sm max-w-none overflow-auto max-h-[600px]">
-            <ReactMarkdown>{result.content}</ReactMarkdown>
+            <ReactMarkdown
+              urlTransform={safeMarkdownUrlTransform}
+              components={SAFE_MARKDOWN_COMPONENTS}
+            >
+              {result.content}
+            </ReactMarkdown>
           </div>
           <p className="text-xs text-white/30 mt-2">AI Provider: {result.aiProvider}</p>
         </GlassCard>
