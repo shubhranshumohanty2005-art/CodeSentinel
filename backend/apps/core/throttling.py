@@ -225,6 +225,8 @@ class PublicEndpointRateLimitMiddleware:
         path = request.path.rstrip('/')
         if path == '/api/auth/session':
             return 'auth_session', os.getenv('AUTH_SESSION_RATE_LIMIT', '10/min')
+        if path == '/api/csp-report':
+            return 'csp_report', os.getenv('CSP_REPORT_RATE_LIMIT', '30/min')
         if path == '/api/status':
             return 'public_status', os.getenv('PUBLIC_STATUS_RATE_LIMIT', '60/min')
         if path == '/api/health':

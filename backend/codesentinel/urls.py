@@ -2,12 +2,14 @@
 CodeSentinel URL Configuration
 """
 from django.urls import path, include
-from apps.core.views import health_check, public_status, get_job_status_view
+from apps.core.views import health_check, public_status, get_job_status_view, csp_report_view
 from apps.github_integration.views import list_repos
 
 urlpatterns = [
     path('api/health', health_check, name='health_check_noslash'),
     path('api/health/', health_check, name='health_check'),
+    path('api/csp-report', csp_report_view, name='csp_report_noslash'),
+    path('api/csp-report/', csp_report_view, name='csp_report'),
     path('api/status', public_status, name='public_status_noslash'),
     path('api/status/', public_status, name='public_status'),
     path('api/jobs/<str:repo_id>/<str:job_id>/', get_job_status_view, name='job_status'),
