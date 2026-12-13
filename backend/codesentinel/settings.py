@@ -118,7 +118,7 @@ CSP_STYLE_SRC = ("'self'",)
 CSP_SCRIPT_SRC = ("'none'",)
 PERMISSIONS_POLICY = (
     'camera=(), microphone=(), geolocation=(), payment=(), usb=(), '
-    'magnetometer=(), gyroscope=(), accelerometer=(), browsing-topics=()'
+    'magnetometer=(), gyroscope=(), accelerometer=()'
 )
 
 
