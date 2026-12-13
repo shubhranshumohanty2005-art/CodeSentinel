@@ -41,7 +41,7 @@ Automatically runs right after Step 1 popup sign-in succeeds, redirecting you to
   - **Blocked by CORS / `No 'Access-Control-Allow-Origin' header`:** Check Render env var `CORS_ALLOWED_ORIGINS=https://code-sentinel-seven.vercel.app` (no trailing slash) and check `backend/codesentinel/settings.py` (`cdc6abe`).
   - **`400 INVALID_INPUT`:** Schema strict validation (`reject_unknown_fields` in `backend/apps/core/views.py`) rejected a payload field -> inspect request JSON keys; revert `fe87cfb` / `d76886c` if schema mismatched frontend.
   - **`401 AUTH_TOKEN_INVALID`:** Firebase token verification failed -> check `FIREBASE_ADMIN_SDK_JSON` on Render and system clock.
-  - **`429 RATE_LIMITED`:** Exceeded `AUTH_SESSION_RATE_LIMIT` (`10/min` per IP) -> wait for the `Retry-After` header seconds shown in UI.
+  - **`429 RATE_LIMITED`:** Exceeded `AUTH_SESSION_RATE_LIMIT` (`10/min` per IP+token or token-less IP, and `40/min` shared-NAT ceiling per IP) -> wait for the `Retry-After` header seconds shown in UI.
 
 ---
 
