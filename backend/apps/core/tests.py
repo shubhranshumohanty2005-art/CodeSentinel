@@ -1138,3 +1138,288 @@ class CompressionCachingAndStartupTests(TestCase):
 
         for heavy in ('openai', 'groq', 'google', 'requests', 'firebase_admin', 'cryptography'):
             self.assertNotIn(heavy, top_level_modules)
+
+
+class StrictSchemaValidationAndAuthEdgeTests(TestCase):
+    """Verify strict request schema validation, unknown-field rejection, and auth edge guards."""
+
+    def setUp(self):
+        from apps.core.throttling import (
+            AIGenerationDailyThrottle,
+            AIGenerationHourlyThrottle,
+            AIGenerationIPHourlyThrottle,
+            AuthDataIPThrottle,
+            AuthDataUserThrottle,
+            IPBurstRateThrottle,
+            PublicEndpointRateLimitMiddleware,
+            UserBurstRateThrottle,
+        )
+        for cls in (
+            AIGenerationHourlyThrottle,
+            AIGenerationDailyThrottle,
+            AIGenerationIPHourlyThrottle,
+            AuthDataUserThrottle,
+            AuthDataIPThrottle,
+            IPBurstRateThrottle,
+            UserBurstRateThrottle,
+        ):
+            cls.clear_fallback_history()
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+
+    def test_validation_helpers_enforce_types_bounds_and_strict_fields(self):
+        from apps.core.validation import (
+            InputValidationError,
+            parse_bool,
+            parse_enum,
+            parse_positive_int,
+            parse_string,
+            parse_string_list,
+            reject_unknown_fields,
+            validate_function_name,
+            validate_iso_timestamp,
+            validate_url,
+        )
+
+        self.assertEqual(reject_unknown_fields({'a': 1}, {'a', 'b'}), {'a': 1})
+        with self.assertRaises(InputValidationError):
+            reject_unknown_fields({'a': 1, 'extra': True}, {'a'})
+        with self.assertRaises(InputValidationError):
+            reject_unknown_fields(['not', 'a', 'dict'], {'a'})
+
+        with self.assertRaises(InputValidationError):
+            parse_positive_int(True, 'pr_number')
+        with self.assertRaises(InputValidationError):
+            parse_positive_int(1.5, 'pr_number')
+        self.assertEqual(parse_positive_int('42', 'pr_number'), 42)
+
+        self.assertIs(parse_bool(False, 'analytics'), False)
+        with self.assertRaises(InputValidationError):
+            parse_bool('true', 'analytics')
+        with self.assertRaises(InputValidationError):
+            parse_bool(1, 'analytics')
+
+        with self.assertRaises(InputValidationError):
+            parse_string('hello\x00world', 'content')
+        with self.assertRaises(InputValidationError):
+            parse_enum('invalid', 'mode', ('readme', 'changelog'))
+        with self.assertRaises(InputValidationError):
+            parse_string_list(['ok', 123], 'labels')
+        with self.assertRaises(InputValidationError):
+            validate_iso_timestamp('../../users/victim', 'timestamp')
+        self.assertEqual(validate_iso_timestamp('2026-12-13T12:00:00Z', 'timestamp'), '2026-12-13T12:00:00Z')
+        self.assertIsNone(validate_function_name('   '))
+        self.assertEqual(validate_url('https://github.com/octo/app'), 'https://github.com/octo/app')
+        with self.assertRaises(InputValidationError):
+            validate_url('http://github.com/octo/app', allowed_schemes=('https',))
+
+    def test_owned_endpoints_reject_unknown_fields_and_invalid_types(self):
+        import json as _json
+
+        client = Client()
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-strict'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value='gho_valid'):
+            cases = [
+                (
+                    'post',
+                    '/api/auth/session/',
+                    {'firebase_token': 'fb', 'uid': 'spoofed'},
+                    False,
+                ),
+                (
+                    'post',
+                    '/api/auth/session/',
+                    {'firebase_token': 'fb', 'oauth_scope': 'admin'},
+                    False,
+                ),
+                (
+                    'post',
+                    '/api/auth/data/consent/',
+                    {'essential': True, 'uid': 'spoofed'},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/auth/data/consent/',
+                    {'essential': 'yes'},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/auth/data/consent/',
+                    {'timestamp': '../../bad'},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/auth/data/disconnect-github/',
+                    {'uid': 'victim'},
+                    True,
+                ),
+                (
+                    'delete',
+                    '/api/auth/data/delete/',
+                    {'uid': 'victim'},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/pr-review/analyze/',
+                    {'repo': 'octo/app', 'pr_number': 1, 'ai_consent': True, 'extra': 1},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/pr-review/analyze/',
+                    {'repo': 'octo/app', 'pr_number': True, 'ai_consent': True},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/pr-review/post-to-github/',
+                    {'repo': 'octo/app', 'pr_number': 1, 'uid': 'other'},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/docs/generate/',
+                    {'repo': 'octo/app', 'mode': 'readme', 'ai_consent': True, 'extra': 'x'},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/docs/commit/',
+                    {'repo': 'octo/app', 'file_path': 'README.md', 'content': '', 'message': 'hi'},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/bug-triage/analyze/',
+                    {'repo': 'octo/app', 'issue_number': 2, 'ai_consent': True, 'unexpected': 1},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/bug-triage/apply-labels/',
+                    {'repo': 'octo/app', 'issue_number': 2, 'labels': ['bug', 42]},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/test-scaffolding/generate/',
+                    {'repo': 'octo/app', 'file_path': 'src/a.py', 'function_name': 'bad\nname', 'ai_consent': True},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/test-scaffolding/commit/',
+                    {'repo': 'octo/app', 'test_path': 'tests/t.py', 'content': 'ok', 'extra': True},
+                    True,
+                ),
+                (
+                    'post',
+                    '/api/agents/repo-health/run/',
+                    {'repo': 'octo/app', 'ai_consent': True, 'uid': 'other'},
+                    True,
+                ),
+            ]
+
+            for method, url, body, use_auth in cases:
+                headers = {'HTTP_AUTHORIZATION': 'Bearer tok-strict'} if use_auth else {}
+                resp = getattr(client, method)(
+                    url,
+                    data=_json.dumps(body),
+                    content_type='application/json',
+                    **headers,
+                )
+                self.assertEqual(resp.status_code, 400, f'Expected 400 for {method.upper()} {url} body={body}')
+                self.assertEqual(resp.json().get('code'), 'INVALID_INPUT', f'{url} -> {resp.json()}')
+
+    def test_valid_frontend_shaped_payloads_still_accepted(self):
+        import json as _json
+
+        client = Client()
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-valid'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value='gho_valid'), \
+             patch('apps.core.firestore_client.update_job_status'), \
+             patch('apps.docs_generator.services.generate_readme', return_value={'content': '# Hi'}), \
+             patch('apps.test_scaffolding.services.generate_tests', return_value={'generatedTest': 'pass'}), \
+             patch('apps.core.firestore_client.save_consent_record', return_value=True):
+            docs_resp = client.post(
+                '/api/docs/generate/',
+                data=_json.dumps({
+                    'repo': 'octo/app',
+                    'mode': 'readme',
+                    'base_ref': None,
+                    'head_ref': None,
+                    'ai_consent': True,
+                    'ai_consent_version': '2026-12-04',
+                    'ai_consent_at': '2026-12-13T00:00:00.000Z',
+                }),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-v',
+            )
+            test_resp = client.post(
+                '/api/test-scaffolding/generate/',
+                data=_json.dumps({
+                    'repo': 'octo/app',
+                    'file_path': 'src/app.py',
+                    'function_name': None,
+                    'ai_consent': True,
+                    'ai_consent_version': '2026-12-04',
+                    'ai_consent_at': '',
+                }),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-v',
+            )
+            consent_resp = client.post(
+                '/api/auth/data/consent/',
+                data=_json.dumps({
+                    'essential': True,
+                    'functional': True,
+                    'analytics': False,
+                    'version': '1.0.0',
+                    'timestamp': '2026-12-13T12:00:00.000Z',
+                }),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-v',
+            )
+        self.assertEqual(docs_resp.status_code, 200)
+        self.assertEqual(test_resp.status_code, 200)
+        self.assertEqual(consent_resp.status_code, 200)
+
+    def test_sensitive_paths_and_public_path_prefix_normalization(self):
+        client = Client()
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-sens'}) as mock_v, \
+             patch('apps.core.firestore_client.get_user', return_value={'githubLogin': 'octo'}), \
+             patch('apps.core.firestore_client.get_user_repos', return_value=[]), \
+             patch('apps.core.firestore_client.get_consent_records', return_value=[]), \
+             patch('apps.core.firestore_client.get_user_pr_reviews', return_value=[]), \
+             patch('apps.core.firestore_client.get_user_docs', return_value=[]), \
+             patch('apps.core.firestore_client.get_user_triage_reports', return_value=[]), \
+             patch('apps.core.firestore_client.get_user_test_scaffolds', return_value=[]), \
+             patch('apps.core.firestore_client.get_user_health_reports', return_value=[]), \
+             patch('apps.core.firestore_client.get_user_security_scans', return_value=[]), \
+             patch('apps.core.firestore_client.get_user_dep_health_reports', return_value=[]), \
+             patch('apps.core.firestore_client.get_user_coverage_gap_reports', return_value=[]), \
+             patch('apps.core.firestore_client.get_user_breaking_change_reports', return_value=[]):
+            dl = client.get('/api/auth/data/download/', HTTP_AUTHORIZATION='Bearer tok-sens')
+        self.assertEqual(dl.status_code, 200)
+        mock_v.assert_called_once_with('tok-sens', check_revoked=True)
+
+        # Missing uid in decoded token must return 401 AUTH_TOKEN_INVALID when DEBUG=False
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'email': 'a@b.com'}):
+            no_uid = client.get('/api/auth/me/', HTTP_AUTHORIZATION='Bearer tok-nouid')
+        self.assertEqual(no_uid.status_code, 401)
+        self.assertEqual(no_uid.json()['code'], 'AUTH_TOKEN_INVALID')
+
+        # Public path matching is exact-normalized, not naive prefix
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-p'}) as mock_p:
+            res = client.get('/api/health/extra/', HTTP_AUTHORIZATION='Bearer tok-p')
+        self.assertEqual(res.status_code, 404)
+        mock_p.assert_called_once_with('tok-p', check_revoked=False)
+
