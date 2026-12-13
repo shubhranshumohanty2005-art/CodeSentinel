@@ -3,22 +3,30 @@ node_modules/
 __pycache__/
 *.pyc
 *.pyo
+*.pyd
 .venv/
 venv/
 env/
 
-# Environment
+# Environment (block all local env files; keep templates and tracked public Vite config)
 .env
-.env.local
-.env.*.local
-.env.deploy
+.env.*
+!.env.example
+!.env.deploy.example
+!frontend/.env.production
 
 # Auth state captures
 auth.json
 
-# Firebase
+# Keys, Certificates & Firebase Credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
 firebase-service-account.json
-*-service-account.json
+*service-account*.json
+.firebase/
 
 # Build
 dist/
@@ -43,11 +51,25 @@ Thumbs.db
 # Logs
 *.log
 logs/
+firebase-debug*.log
+database-debug*.log
+firestore-debug*.log
 
-# Coverage
+# Coverage & Tool Caches
 htmlcov/
+coverage/
 .coverage
 coverage.xml
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.eslintcache
+.vite/
+.vercel/
+.turbo/
+.cache/
+playwright-report/
+test-results/
 
 # Redis
 dump.rdb
