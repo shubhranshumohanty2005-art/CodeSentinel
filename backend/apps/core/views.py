@@ -126,8 +126,8 @@ def create_session(request):
         oauth_scope = None
         if raw_scope is not None and raw_scope != '':
             oauth_scope = parse_enum(raw_scope, 'oauth_scope', ('public_repo', 'repo'))
-    except InputValidationError as exc:
-        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+    except InputValidationError:
+        return Response({'error': 'Invalid session request payload.', 'code': 'INVALID_INPUT'}, status=400)
 
     # Verify the Firebase ID token using the shared cached verifier
     try:
@@ -248,8 +248,8 @@ def get_job_status_view(request, repo_id, job_id):
     try:
         clean_repo_id = validate_repo_id(repo_id)
         clean_job_id = validate_job_id(job_id)
-    except InputValidationError as exc:
-        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+    except InputValidationError:
+        return Response({'error': 'Invalid repository or job identifier.', 'code': 'INVALID_INPUT'}, status=400)
 
     from apps.core.scan_utils import get_job_record
     job = get_job_record(uid, clean_repo_id, clean_job_id) or db.get_job_status(uid, clean_repo_id, clean_job_id)

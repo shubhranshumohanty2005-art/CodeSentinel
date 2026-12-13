@@ -105,8 +105,8 @@ def delete_my_account(request):
 
     try:
         _validate_empty_body(request)
-    except InputValidationError as exc:
-        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+    except InputValidationError:
+        return Response({'error': 'Request body must be empty.', 'code': 'INVALID_INPUT'}, status=400)
 
     try:
         db.delete_user_data(uid)
@@ -146,8 +146,8 @@ def disconnect_github(request):
 
     try:
         _validate_empty_body(request)
-    except InputValidationError as exc:
-        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+    except InputValidationError:
+        return Response({'error': 'Request body must be empty.', 'code': 'INVALID_INPUT'}, status=400)
 
     db.create_or_update_user(uid, {'githubTokenEncrypted': '', 'githubLogin': ''})
     db.invalidate_github_token_cache(uid)
@@ -194,8 +194,8 @@ def save_consent(request):
             'timestamp',
             default=datetime.now(timezone.utc).isoformat(),
         )
-    except InputValidationError as exc:
-        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+    except InputValidationError:
+        return Response({'error': 'Invalid consent payload.', 'code': 'INVALID_INPUT'}, status=400)
 
     consent_data = {
         'essential': essential,

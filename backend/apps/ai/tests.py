@@ -370,3 +370,16 @@ class AiGuardrailsTests(TestCase):
 
         with self.assertRaises(AIInvalidOutputError):
             normalize_security_scan_ai_summary(['not', 'a', 'dict'])
+
+    def test_pem_redaction_handles_repeated_unclosed_headers_in_linear_time(self):
+        import time
+        from apps.ai.guardrails import redact_text_secrets
+
+        header = f'-----BEGIN {"PRIVATE KEY"}-----'
+        adversarial = header * 2500
+        t0 = time.perf_counter()
+        redacted = redact_text_secrets(adversarial)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.25)
+        self.assertIn('[REDACTED PRIVATE KEY]', redacted)
+        self.assertNotIn(header, redacted)

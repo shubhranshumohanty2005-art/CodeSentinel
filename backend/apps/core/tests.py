@@ -1325,8 +1325,11 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
                 ),
             ]
 
-            for method, url, body, use_auth in cases:
-                headers = {'HTTP_AUTHORIZATION': 'Bearer tok-strict'} if use_auth else {}
+            for idx, (method, url, body, use_auth) in enumerate(cases, start=1):
+                headers = {
+                    'REMOTE_ADDR': f'10.88.0.{idx}',
+                    **({'HTTP_AUTHORIZATION': 'Bearer tok-strict'} if use_auth else {}),
+                }
                 resp = getattr(client, method)(
                     url,
                     data=_json.dumps(body),
@@ -1360,6 +1363,7 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
                 }),
                 content_type='application/json',
                 HTTP_AUTHORIZATION='Bearer tok-v',
+                REMOTE_ADDR='10.89.0.1',
             )
             test_resp = client.post(
                 '/api/test-scaffolding/generate/',
@@ -1373,6 +1377,7 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
                 }),
                 content_type='application/json',
                 HTTP_AUTHORIZATION='Bearer tok-v',
+                REMOTE_ADDR='10.89.0.2',
             )
             consent_resp = client.post(
                 '/api/auth/data/consent/',
@@ -1385,6 +1390,7 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
                 }),
                 content_type='application/json',
                 HTTP_AUTHORIZATION='Bearer tok-v',
+                REMOTE_ADDR='10.89.0.3',
             )
         self.assertEqual(docs_resp.status_code, 200)
         self.assertEqual(test_resp.status_code, 200)
@@ -1406,21 +1412,21 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
              patch('apps.core.firestore_client.get_user_dep_health_reports', return_value=[]), \
              patch('apps.core.firestore_client.get_user_coverage_gap_reports', return_value=[]), \
              patch('apps.core.firestore_client.get_user_breaking_change_reports', return_value=[]):
-            dl = client.get('/api/auth/data/download/', HTTP_AUTHORIZATION='Bearer tok-sens')
+            dl = client.get('/api/auth/data/download/', HTTP_AUTHORIZATION='Bearer tok-sens', REMOTE_ADDR='10.89.0.4')
         self.assertEqual(dl.status_code, 200)
         mock_v.assert_called_once_with('tok-sens', check_revoked=True)
 
         # Missing uid in decoded token must return 401 AUTH_TOKEN_INVALID when DEBUG=False
         with self.settings(DEBUG=False), \
              patch('apps.core.firebase_auth.verify_firebase_token', return_value={'email': 'a@b.com'}):
-            no_uid = client.get('/api/auth/me/', HTTP_AUTHORIZATION='Bearer tok-nouid')
+            no_uid = client.get('/api/auth/me/', HTTP_AUTHORIZATION='Bearer tok-nouid', REMOTE_ADDR='10.89.0.5')
         self.assertEqual(no_uid.status_code, 401)
         self.assertEqual(no_uid.json()['code'], 'AUTH_TOKEN_INVALID')
 
         # Public path matching is exact-normalized, not naive prefix
         with self.settings(DEBUG=False), \
              patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-p'}) as mock_p:
-            res = client.get('/api/health/extra/', HTTP_AUTHORIZATION='Bearer tok-p')
+            res = client.get('/api/health/extra/', HTTP_AUTHORIZATION='Bearer tok-p', REMOTE_ADDR='10.89.0.6')
         self.assertEqual(res.status_code, 404)
         mock_p.assert_called_once_with('tok-p', check_revoked=False)
 
