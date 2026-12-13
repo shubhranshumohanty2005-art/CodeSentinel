@@ -1430,3 +1430,57 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
         self.assertEqual(res.status_code, 404)
         mock_p.assert_called_once_with('tok-p', check_revoked=False)
 
+    def test_csp_report_endpoint_accepts_sanitized_reports_and_enforces_limits(self):
+        import json as _json
+        client = Client()
+        with self.settings(DEBUG=False), self.assertLogs('apps.core.views', level='WARNING') as logs:
+            resp = client.post(
+                '/api/csp-report/',
+                data=_json.dumps({
+                    'csp-report': {
+                        'document-uri': 'https://code-sentinel-seven.vercel.app/login?token=secret123',
+                        'violated-directive': 'script-src',
+                        'effective-directive': 'script-src',
+                        'blocked-uri': 'https://evil.example/a.js?secret=should_not_log\r\ninjected=1',
+                    }
+                }),
+                content_type='application/csp-report',
+                REMOTE_ADDR='10.89.0.20',
+            )
+            rep_v1 = client.post(
+                '/api/csp-report/',
+                data=_json.dumps([
+                    {
+                        'type': 'csp-violation',
+                        'body': {
+                            'effectiveDirective': 'style-src',
+                            'blockedURL': 'inline',
+                        },
+                    }
+                ]),
+                content_type='application/reports+json',
+                REMOTE_ADDR='10.89.0.21',
+            )
+        self.assertEqual(resp.status_code, 204)
+        self.assertEqual(rep_v1.status_code, 204)
+        joined = '\n'.join(logs.output)
+        self.assertNotIn('should_not_log', joined)
+        self.assertNotIn('secret123', joined)
+
+        too_big = client.post(
+            '/api/csp-report/',
+            data='x' * 17000,
+            content_type='application/json',
+            REMOTE_ADDR='10.89.0.22',
+        )
+        self.assertEqual(too_big.status_code, 413)
+        bad_json = client.post(
+            '/api/csp-report/',
+            data='{bad',
+            content_type='application/json',
+            REMOTE_ADDR='10.89.0.23',
+        )
+        self.assertEqual(bad_json.status_code, 400)
+        bad_method = client.get('/api/csp-report/', REMOTE_ADDR='10.89.0.24')
+        self.assertEqual(bad_method.status_code, 405)
+

@@ -2,10 +2,13 @@
 Core views — session creation, user profile, and health check.
 """
 from datetime import datetime, timezone
+import json
 import logging
+import re
 import time
+from urllib.parse import urlsplit
 from django.conf import settings
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from . import firestore_client as db
@@ -257,3 +260,71 @@ def get_job_status_view(request, repo_id, job_id):
         return Response({'error': 'Job not found'}, status=404)
 
     return Response({'job': job})
+
+
+_MAX_CSP_REPORT_BYTES = 16384
+_SAFE_CSP_TOKEN_RE = re.compile(r'[^A-Za-z0-9._:/-]+')
+
+
+def _clean_csp_value(value, is_url=False):
+    """Sanitize a CSP report field so logs never record query strings, secrets, or control chars."""
+    if not isinstance(value, str) or not value:
+        return 'none'
+    candidate = value.strip()
+    if is_url and '://' in candidate:
+        try:
+            parts = urlsplit(candidate)
+            candidate = f'{parts.scheme}://{parts.netloc}{parts.path}'
+        except Exception:
+            candidate = candidate.split('?', 1)[0].split('#', 1)[0]
+    cleaned = _SAFE_CSP_TOKEN_RE.sub('_', candidate[:80])
+    return cleaned or 'none'
+
+
+def csp_report_view(request):
+    """
+    POST /api/csp-report/
+
+    Free, rate-limited CSP violation collector supporting both legacy report-uri
+    (`application/csp-report`) and Reporting API v1 (`application/reports+json`).
+    Logs sanitized directives/origins only (never query strings, bodies, or tokens).
+    """
+    if request.method != 'POST':
+        return JsonResponse({'error': True, 'message': 'Method not allowed.', 'status_code': 405}, status=405)
+
+    raw_body = request.body or b''
+    if len(raw_body) > _MAX_CSP_REPORT_BYTES:
+        return JsonResponse(
+            {'error': True, 'code': 'PAYLOAD_TOO_LARGE', 'message': 'CSP report exceeds size limit.'},
+            status=413,
+        )
+
+    try:
+        payload = json.loads(raw_body.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return JsonResponse({'error': True, 'code': 'INVALID_INPUT', 'message': 'Invalid CSP report JSON.'}, status=400)
+
+    reports = []
+    if isinstance(payload, dict):
+        if isinstance(payload.get('csp-report'), dict):
+            reports.append(payload['csp-report'])
+        elif isinstance(payload.get('body'), dict):
+            reports.append(payload['body'])
+        else:
+            reports.append(payload)
+    elif isinstance(payload, list):
+        for item in payload[:10]:
+            if isinstance(item, dict):
+                reports.append(item.get('body') if isinstance(item.get('body'), dict) else item)
+
+    for entry in reports[:10]:
+        raw_directive = (
+            entry.get('effective-directive')
+            or entry.get('effectiveDirective')
+            or entry.get('violated-directive')
+        )
+        directive = _clean_csp_value(raw_directive)
+        blocked = _clean_csp_value(entry.get('blocked-uri') or entry.get('blockedURL'), is_url=True)
+        logger.warning('CSP violation recorded directive=%s blocked=%s', directive, blocked)
+
+    return HttpResponse(status=204)

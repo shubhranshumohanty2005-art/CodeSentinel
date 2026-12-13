@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 # Endpoints that don't require authentication (matched as normalized exact paths)
 PUBLIC_PATHS = frozenset({
     '/api/auth/session',
+    '/api/csp-report',
     '/api/health',
     '/api/status',
 })
