@@ -40,7 +40,7 @@ Instead, we enforce strict static CSP without `'unsafe-inline'` or `'unsafe-eval
   - `Content-Security-Policy`: `default-src 'none'; style-src 'self'; script-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`
   - `Cross-Origin-Opener-Policy`: `same-origin`
   - `Cross-Origin-Resource-Policy`: `cross-origin` on `/api/*` (required so the Vercel frontend origin can consume cross-origin API responses and SSE streams) and `same-origin` elsewhere.
-  - `Permissions-Policy`: disables `camera`, `microphone`, `geolocation`, `payment`, `usb`, `magnetometer`, `gyroscope`, `accelerometer`, and `browsing-topics`.
+  - `Permissions-Policy`: disables `camera`, `microphone`, `geolocation`, `payment`, `usb`, `magnetometer`, `gyroscope`, `accelerometer`.
   - `Referrer-Policy`: `strict-origin-when-cross-origin`
   - Preserves SSE streaming (`SSEAwareGZipMiddleware`, `SSEAwareConditionalGetMiddleware`).
 
