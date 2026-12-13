@@ -4390,6 +4390,11 @@ function wireNav() {
     e.preventDefault();
     scrollTo({ top: a.getAttribute('href') === '#top' ? 0 : t.offsetTop - 40, behavior: REDUCE ? 'auto' : 'smooth' });
   }));
+  /* The CTA is the one control that needs the host page: the sandboxed frame
+     (no allow-same-origin) cannot touch window.parent, so ask via postMessage
+     and let KageLanding route the app. */
+  const cta = document.querySelector('.cta');
+  if (cta) cta.addEventListener('click', () => { try { parent.postMessage({ type: 'kage:cta' }, '*'); } catch (err) {} });
 }
 
 function wireFocus() {
