@@ -1,0 +1,41 @@
+name: Monthly Security Maintenance
+
+on:
+  schedule:
+    - cron: '0 9 1 * *'
+
+jobs:
+  security-maintenance:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open monthly security maintenance issue
+        uses: peter-evans/create-issue-from-file@v3
+        with:
+          title: Monthly security maintenance
+          body: |
+            ## Dependency review
+            - [ ] Review Dependabot alerts and security advisories
+            - [ ] Bump direct dependencies and add overrides/constraints as needed
+            - [ ] Regenerate lockfiles
+
+            ## Secret rotation every 90 days
+            - [ ] Rotate FIELD_ENCRYPTION_KEY if due
+            - [ ] Rotate DJANGO_SECRET_KEY if due
+            - [ ] Rotate OAuth app client secrets if due
+            - [ ] Rotate Firebase Admin SDK key if due
+            - [ ] Rotate AI provider keys (NVIDIA, Gemini, Groq) if due
+            - [ ] Rotate REDIS_URL password if due
+
+            ## Re-run after infra changes
+            - [ ] Re-run Mozilla HTTP Observatory scan
+            - [ ] Re-run live throttle verification (11st attempt = 429; 70-request CSP burst)
+            - [ ] Re-test OAuth popup if COOP changes from same-origin-allow-popups
+
+            ## THROTTLE_TRUSTED_PROXIES check
+            - [ ] Verify THROTTLE_TRUSTED_PROXIES env var if Render or Cloudflare changes proxy chain
+
+            ## Project status
+            - [ ] Confirm Vercel Production healthy
+            - [ ] Confirm Render healthy
