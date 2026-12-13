@@ -98,6 +98,7 @@ SECURE_BROWSER_XSS_FILTER = True
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = 'DENY'
 SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
+SECURE_CROSS_ORIGIN_OPENER_POLICY = 'same-origin'
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_HTTPONLY = True
@@ -106,18 +107,23 @@ DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv('DATA_UPLOAD_MAX_MEMORY_SIZE', str(2
 FILE_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv('FILE_UPLOAD_MAX_MEMORY_SIZE', str(2 * 1024 * 1024)))
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
-    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_SECONDS = 63072000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
 # CSP for the API endpoints (mostly to prevent execution if someone opens an API URL in browser)
 CSP_DEFAULT_SRC = ("'none'",)
 CSP_STYLE_SRC = ("'self'",)
 CSP_SCRIPT_SRC = ("'none'",)
+PERMISSIONS_POLICY = (
+    'camera=(), microphone=(), geolocation=(), payment=(), usb=(), '
+    'magnetometer=(), gyroscope=(), accelerometer=(), browsing-topics=()'
+)
 
 
 class ApiSecurityHeadersMiddleware:
-    """Emit Content-Security-Policy on API responses using configured CSP_* directives."""
+    """Emit security headers (CSP, COOP, CORP, Permissions-Policy, Referrer-Policy) on responses."""
 
     def __init__(self, get_response):
         self.get_response = get_response
@@ -133,6 +139,13 @@ class ApiSecurityHeadersMiddleware:
     def __call__(self, request):
         response = self.get_response(request)
         response.setdefault('Content-Security-Policy', self._csp_header)
+        response.setdefault('Cross-Origin-Opener-Policy', SECURE_CROSS_ORIGIN_OPENER_POLICY)
+        response.setdefault(
+            'Cross-Origin-Resource-Policy',
+            'cross-origin' if request.path.startswith('/api/') else 'same-origin',
+        )
+        response.setdefault('Permissions-Policy', PERMISSIONS_POLICY)
+        response.setdefault('Referrer-Policy', SECURE_REFERRER_POLICY)
         return response
 
 
@@ -226,11 +239,9 @@ DATABASES = {
     }
 }
 
-# CORS
+# CORS — production defaults strictly to the deployed Vercel origin (never localhost)
 _default_prod_cors_origins = [
     'https://code-sentinel-seven.vercel.app',
-    'http://localhost:5173',
-    'http://127.0.0.1:5173',
 ]
 _cors_origins_env = os.getenv('CORS_ALLOWED_ORIGINS', '').strip()
 if _cors_origins_env:
