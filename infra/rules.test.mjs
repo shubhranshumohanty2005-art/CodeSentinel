@@ -97,16 +97,37 @@ test('RTDB enforces owner read-only job_status and uid-scoped presence writes', 
   // Owner can read own job_status, but clients cannot forge job_status writes
   await assertSucceeds(aliceRtdb.ref('job_status/alice/octo_app/job_1').get());
   await assertFails(aliceRtdb.ref('job_status/alice/octo_app/job_1').set({ status: 'forged' }));
+  await assertFails(aliceRtdb.ref('job_status/alice').get());
+  await assertFails(aliceRtdb.ref('job_status/alice/octo_app').get());
 
   // Bob and anon cannot read or write Alice's job_status
   await assertFails(bobRtdb.ref('job_status/alice/octo_app/job_1').get());
+  await assertFails(bobRtdb.ref('job_status/alice/octo_app/job_1').set({ status: 'forged' }));
   await assertFails(anonRtdb.ref('job_status/alice/octo_app/job_1').get());
+  await assertFails(anonRtdb.ref('job_status/alice/octo_app/job_1').set({ status: 'forged' }));
 
   // Presence is scoped to /$repoId/$uid with validated { online: bool, lastActive: number }
-  await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').set({ online: true, lastActive: 1700000000000 }));
+  // Matches setupPresence(): set({ online: true, lastActive: serverTimestamp() }), cleanup set(null), onDisconnect.remove()
+  await assertSucceeds(
+    aliceRtdb.ref('presence/octo_app/alice').set({ online: true, lastActive: { '.sv': 'timestamp' } }),
+  );
   await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').get());
+  await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').set(null));
+  await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').set({ online: true, lastActive: 1700000000000 }));
+  await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').remove());
+
+  // Parent node subscribeToPresence(repoId) is denied under per-uid rules (no cross-user enumeration)
+  await assertFails(aliceRtdb.ref('presence/octo_app').get());
+  await assertFails(bobRtdb.ref('presence/octo_app').get());
+  await assertFails(anonRtdb.ref('presence/octo_app').get());
+
+  // Invalid presence schema, cross-user access, unauthenticated access, and root reads/writes fail
   await assertFails(aliceRtdb.ref('presence/octo_app/alice').set({ active: true }));
+  await assertFails(aliceRtdb.ref('presence/octo_app/alice').set({ online: 'yes', lastActive: 1700000000000 }));
   await assertFails(bobRtdb.ref('presence/octo_app/alice').get());
   await assertFails(bobRtdb.ref('presence/octo_app/alice').set({ online: false, lastActive: 1700000000000 }));
   await assertFails(anonRtdb.ref('presence/octo_app/alice').get());
+  await assertFails(anonRtdb.ref('presence/octo_app/alice').set({ online: true, lastActive: 1700000000000 }));
+  await assertFails(aliceRtdb.ref('/').get());
+  await assertFails(aliceRtdb.ref('unknown_root/item').set({ ok: true }));
 });
