@@ -1484,3 +1484,134 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
         bad_method = client.get('/api/csp-report/', REMOTE_ADDR='10.89.0.24')
         self.assertEqual(bad_method.status_code, 405)
 
+    def test_auth_session_nat_users_not_locked_out_while_token_replay_and_anon_limited(self):
+        import json as _json
+        from apps.core.throttling import PublicEndpointRateLimitMiddleware
+
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+        client = Client()
+        shared_ip = '198.51.100.10'
+
+        # 1. Shared NAT: 40 distinct users with unique tokens from one IP are NOT locked out (< 40/min NAT cap),
+        # and hitting 41 distinct tokens trips the 40/min shared-NAT ceiling.
+        with self.settings(DEBUG=False), \
+             patch('apps.core.throttling.time.time', return_value=1700000010.0), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value=None):
+            for idx in range(40):
+                resp = client.post(
+                    '/api/auth/session/',
+                    data=_json.dumps({'firebase_token': f'unique-user-token-{idx}'}),
+                    content_type='application/json',
+                    REMOTE_ADDR=shared_ip,
+                )
+                self.assertNotEqual(resp.status_code, 429, f'NAT user {idx} unexpectedly throttled')
+            nat_blocked = client.post(
+                '/api/auth/session/',
+                data=_json.dumps({'firebase_token': 'unique-user-token-40'}),
+                content_type='application/json',
+                REMOTE_ADDR=shared_ip,
+            )
+        self.assertEqual(nat_blocked.status_code, 429)
+        self.assertTrue(int(nat_blocked['Retry-After']) >= 1)
+
+        # 2. Same token replayed > 10 times from one IP hits 429 with Retry-After on attempt 11
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+        replay_ip = '198.51.100.11'
+        with self.settings(DEBUG=False), \
+             patch('apps.core.throttling.time.time', return_value=1700000010.0), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value=None):
+            for idx in range(10):
+                resp = client.post(
+                    '/api/auth/session/',
+                    data=_json.dumps({'firebase_token': 'replayed-token-secret-xyz'}),
+                    content_type='application/json',
+                    REMOTE_ADDR=replay_ip,
+                )
+                self.assertNotEqual(resp.status_code, 429, f'Replay {idx} blocked early')
+            blocked = client.post(
+                '/api/auth/session/',
+                data=_json.dumps({'firebase_token': 'replayed-token-secret-xyz'}),
+                content_type='application/json',
+                REMOTE_ADDR=replay_ip,
+            )
+        self.assertEqual(blocked.status_code, 429)
+        self.assertTrue(int(blocked['Retry-After']) >= 1)
+
+        # 3. Token-less requests keep strict 10/min IP-only limit
+        anon_ip = '198.51.100.12'
+        with self.settings(DEBUG=False), \
+             patch('apps.core.throttling.time.time', return_value=1700000010.0), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value=None):
+            for _idx in range(10):
+                resp = client.post(
+                    '/api/auth/session/',
+                    data=_json.dumps({}),
+                    content_type='application/json',
+                    REMOTE_ADDR=anon_ip,
+                )
+                self.assertNotEqual(resp.status_code, 429)
+            anon_blocked = client.post(
+                '/api/auth/session/',
+                data=_json.dumps({}),
+                content_type='application/json',
+                REMOTE_ADDR=anon_ip,
+            )
+        self.assertEqual(anon_blocked.status_code, 429)
+        self.assertTrue(int(anon_blocked['Retry-After']) >= 1)
+
+    def test_auth_session_throttle_does_not_fail_open_when_redis_unavailable(self):
+        import json as _json
+        from apps.core.throttling import PublicEndpointRateLimitMiddleware, _AtomicFixedWindowCounter
+
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+        client = Client()
+        fail_ip = '198.51.100.13'
+        with self.settings(DEBUG=False), \
+             patch('apps.core.throttling.time.time', return_value=1700000010.0), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value=None), \
+             patch('apps.core.throttling.default_cache.add', side_effect=ConnectionError('redis down')):
+            statuses = []
+            last_resp = None
+            for _idx in range(12):
+                r = client.post(
+                    '/api/auth/session/',
+                    data=_json.dumps({'firebase_token': 'fallback-replay-token-secret'}),
+                    content_type='application/json',
+                    REMOTE_ADDR=fail_ip,
+                )
+                statuses.append(r.status_code)
+                last_resp = r
+        self.assertEqual(statuses.count(429), 2)
+        self.assertTrue(int(last_resp['Retry-After']) >= 1)
+        keys_joined = ' '.join(_AtomicFixedWindowCounter._fallback_counters.keys())
+        self.assertNotIn('fallback-replay-token-secret', keys_joined)
+
+    def test_csp_report_parallel_burst_70_enforces_429_after_30(self):
+        import json as _json
+        from concurrent.futures import ThreadPoolExecutor
+        from apps.core.throttling import PublicEndpointRateLimitMiddleware
+
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+        burst_ip = '198.51.100.20'
+        payload = _json.dumps({'csp-report': {'effective-directive': 'script-src', 'blocked-uri': 'inline'}})
+
+        def send_one(_):
+            c = Client()
+            r = c.post(
+                '/api/csp-report/',
+                data=payload,
+                content_type='application/csp-report',
+                REMOTE_ADDR=burst_ip,
+            )
+            return r.status_code, r.get('Retry-After')
+
+        with self.settings(DEBUG=False), patch('apps.core.throttling.time.time', return_value=1700000010.0):
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                results = list(pool.map(send_one, range(70)))
+
+        codes = [code for code, _ in results]
+        retry_headers = [ra for code, ra in results if code == 429]
+        self.assertEqual(codes.count(204), 30)
+        self.assertEqual(codes.count(429), 40)
+        self.assertTrue(all(ra is not None and int(ra) >= 1 for ra in retry_headers))
+

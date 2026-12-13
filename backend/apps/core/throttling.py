@@ -1,8 +1,11 @@
 """DRF throttling classes and public-endpoint rate-limit middleware backed by Redis with safe in-memory fallback."""
+import hashlib
+import json
 import logging
 import os
 import threading
 import time
+from django.core.cache import cache as default_cache
 from django.http import JsonResponse
 from rest_framework.throttling import SimpleRateThrottle
 
@@ -190,7 +193,7 @@ class UserBurstRateThrottle(ResilientRateThrottle):
 
 
 class _PublicEndpointIPThrottle(ResilientRateThrottle):
-    """Per-IP rate limiter for public/unauthenticated Django views and auth session creation."""
+    """Per-IP helper for extracting client identifiers and parsing rate limits."""
     _fallback_lock = threading.Lock()
     _fallback_history = {}
 
@@ -207,10 +210,111 @@ class _PublicEndpointIPThrottle(ResilientRateThrottle):
         return self.cache_format % {'scope': self.scope, 'ident': ident}
 
 
+class _AtomicFixedWindowCounter:
+    """
+    Atomic fixed-window counter backed by cache.add + cache.incr (Redis SET NX / INCR)
+    with a lock-protected in-memory fallback when Redis is unavailable.
+    Never fails open on unexpected cache errors for auth endpoints.
+    """
+    _fallback_lock = threading.Lock()
+    _fallback_counters = {}  # key -> (expires_at, count)
+
+    @classmethod
+    def clear(cls):
+        with cls._fallback_lock:
+            cls._fallback_counters.clear()
+
+    @classmethod
+    def _prune_locked(cls, now):
+        if len(cls._fallback_counters) <= _MAX_FALLBACK_KEYS:
+            return
+        expired = [k for k, (exp, _) in cls._fallback_counters.items() if exp <= now]
+        for k in expired:
+            cls._fallback_counters.pop(k, None)
+        if len(cls._fallback_counters) > _MAX_FALLBACK_KEYS:
+            overflow = len(cls._fallback_counters) - _MAX_FALLBACK_KEYS
+            for k in list(cls._fallback_counters.keys())[:overflow]:
+                cls._fallback_counters.pop(k, None)
+
+    @classmethod
+    def _fallback_allow(cls, bucket_key, limit, duration, now):
+        bucket_end = (int(now // duration) + 1) * duration
+        with cls._fallback_lock:
+            cls._prune_locked(now)
+            exp, count = cls._fallback_counters.get(bucket_key, (bucket_end, 0))
+            if exp <= now:
+                count = 0
+                exp = bucket_end
+            count += 1
+            cls._fallback_counters[bucket_key] = (exp, count)
+        wait_sec = max(1, int(exp - now))
+        return count <= limit, wait_sec
+
+    @classmethod
+    def allow(cls, scope, ident, rate_str, default_rate='10/min'):
+        try:
+            num_str, period = (rate_str or default_rate).split('/', 1)
+            limit = int(num_str)
+            duration = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[period[0]]
+        except Exception:
+            num_str, period = default_rate.split('/', 1)
+            limit = int(num_str)
+            duration = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[period[0]]
+
+        if limit <= 0 or duration <= 0:
+            return True, 1
+
+        now = time.time()
+        bucket = int(now // duration)
+        wait_sec = max(1, int((bucket + 1) * duration - now))
+        bucket_key = f'throttle:{scope}:{ident}:{bucket}'
+
+        try:
+            default_cache.add(bucket_key, 0, timeout=duration + 5)
+            try:
+                count = default_cache.incr(bucket_key)
+            except ValueError:
+                default_cache.add(bucket_key, 0, timeout=duration + 5)
+                count = default_cache.incr(bucket_key)
+            return count <= limit, wait_sec
+        except Exception as exc:
+            logger.debug('Atomic Redis throttle fallback (scope=%s): %s', scope, type(exc).__name__)
+            return cls._fallback_allow(bucket_key, limit, duration, now)
+
+
+def _extract_session_token_hash(request):
+    """
+    Return a short SHA-256 hex digest of a submitted Firebase token (never logging or storing it).
+    Checks Authorization Bearer header first, then JSON body (`firebase_token` or `idToken`).
+    """
+    token = ''
+    auth_header = (request.META.get('HTTP_AUTHORIZATION') or '').strip()
+    if auth_header.lower().startswith('bearer '):
+        token = auth_header[7:].strip()
+
+    if not token:
+        ctype = (request.META.get('CONTENT_TYPE') or '').lower()
+        if 'application/json' in ctype:
+            raw_body = request.body or b''
+            if len(raw_body) <= 65536:
+                try:
+                    data = json.loads(raw_body.decode('utf-8'))
+                    if isinstance(data, dict):
+                        candidate = data.get('firebase_token') or data.get('idToken')
+                        if isinstance(candidate, str):
+                            token = candidate.strip()
+                except Exception:
+                    token = ''
+
+    if not token:
+        return None
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()[:16]
+
+
 class PublicEndpointRateLimitMiddleware:
     """
-    Enforce per-IP rate limits on unauthenticated public endpoints
-    (/api/auth/session/, /api/status, /api/health), including plain Django views.
+    Enforce atomic per-IP / token-scoped rate limits on unauthenticated public endpoints
+    (/api/auth/session/, /api/csp-report/, /api/status, /api/health), including plain Django views.
     """
 
     def __init__(self, get_response):
@@ -220,6 +324,26 @@ class PublicEndpointRateLimitMiddleware:
     def clear_fallback_history(cls):
         with _PublicEndpointIPThrottle._fallback_lock:
             _PublicEndpointIPThrottle._fallback_history.clear()
+        _AtomicFixedWindowCounter.clear()
+
+    @staticmethod
+    def _rate_limit_response(wait_sec):
+        response = JsonResponse(
+            {
+                'error': True,
+                'code': 'RATE_LIMITED',
+                'message': f'Rate limit exceeded. Try again in {wait_sec} seconds.',
+                'retry_after': wait_sec,
+                'status_code': 429,
+            },
+            status=429,
+        )
+        response['Retry-After'] = str(wait_sec)
+        return response
+
+    def _get_client_ip(self, request):
+        helper = _PublicEndpointIPThrottle('ident', '10/min')
+        return helper.get_ident(request) or 'unknown'
 
     def _resolve_policy(self, request):
         path = request.path.rstrip('/')
@@ -238,22 +362,55 @@ class PublicEndpointRateLimitMiddleware:
     def __call__(self, request):
         scope, rate = self._resolve_policy(request)
         if scope and rate:
+            if scope == 'auth_session':
+                client_ip = self._get_client_ip(request)
+                token_hash = _extract_session_token_hash(request)
+                if token_hash:
+                    allowed_tok, wait_tok = _AtomicFixedWindowCounter.allow(
+                        'auth_session_token',
+                        f'{client_ip}:{token_hash}',
+                        rate,
+                        default_rate='10/min',
+                    )
+                    if not allowed_tok:
+                        return self._rate_limit_response(wait_tok)
+                    nat_rate = os.getenv('AUTH_SESSION_NAT_RATE_LIMIT', '40/min')
+                    allowed_nat, wait_nat = _AtomicFixedWindowCounter.allow(
+                        'auth_session_nat',
+                        client_ip,
+                        nat_rate,
+                        default_rate='40/min',
+                    )
+                    if not allowed_nat:
+                        return self._rate_limit_response(wait_nat)
+                else:
+                    allowed_anon, wait_anon = _AtomicFixedWindowCounter.allow(
+                        'auth_session_anon',
+                        client_ip,
+                        rate,
+                        default_rate='10/min',
+                    )
+                    if not allowed_anon:
+                        return self._rate_limit_response(wait_anon)
+                return self.get_response(request)
+
+            if scope == 'csp_report':
+                client_ip = self._get_client_ip(request)
+                allowed, wait_sec = _AtomicFixedWindowCounter.allow(
+                    'csp_report',
+                    client_ip,
+                    rate,
+                    default_rate='30/min',
+                )
+                if not allowed:
+                    return self._rate_limit_response(wait_sec)
+                return self.get_response(request)
+
             try:
                 throttle = _PublicEndpointIPThrottle(scope, rate)
                 if not throttle.allow_request(request, None):
                     wait_sec = max(1, int(throttle.wait() or 60))
-                    response = JsonResponse(
-                        {
-                            'error': True,
-                            'code': 'RATE_LIMITED',
-                            'message': f'Rate limit exceeded. Try again in {wait_sec} seconds.',
-                            'retry_after': wait_sec,
-                            'status_code': 429,
-                        },
-                        status=429,
-                    )
-                    response['Retry-After'] = str(wait_sec)
-                    return response
+                    return self._rate_limit_response(wait_sec)
             except Exception as exc:
                 logger.warning('Public rate limit check failed open (scope=%s): %s', scope, type(exc).__name__)
         return self.get_response(request)

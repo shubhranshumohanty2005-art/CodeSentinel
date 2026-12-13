@@ -156,20 +156,18 @@ Follow this order whenever a credential is suspected exposed or during scheduled
 
 ---
 
-## Pending Manual Steps
+## Completed Manual Steps (Verified / Reported 2026-12-13)
 
-Execute these manual platform steps in order outside source control:
+- **Render Environment (`backend/`):** Confirmed `CORS_ALLOWED_ORIGINS=https://code-sentinel-seven.vercel.app` and `DJANGO_DEBUG=False` behavior live (`CORS` exact origin match, `404` JSON without stack traces, `localhost` blocked). *(Exact Render dashboard values remain dashboard-private.)*
+- **Google Cloud / Firebase API Key Restrictions:** Completed by owner on 2026-12-13 in Google Cloud Console (`https://code-sentinel-seven.vercel.app/*` HTTP referrer + Firebase API restrictions).
+- **GitHub Secret Scanning & Dependabot:** Confirmed enabled via GitHub API on 2026-12-13 (`secret_scanning`, `secret_scanning_push_protection`, Dependabot `vulnerability-alerts`, and `dependabot_security_updates`).
+- **GitHub `main` Branch Ruleset (Partial):** Active ruleset `"Protect main"` blocks branch deletion and force-pushes.
+- **Vercel Dashboard & Account 2FA/Passkeys:** Deployment Protection, Vercel Firewall, Vercel Web Analytics, and hardware/app 2FA across GitHub, Vercel, Render, Firebase/GCP, and Upstash completed by owner on 2026-12-13.
 
-1. **Render Environment (`backend/`):** Set `CORS_ALLOWED_ORIGINS=https://code-sentinel-seven.vercel.app` and `DJANGO_DEBUG=False` in Render Service Environment settings (with all secret credentials marked secret).
-2. **Firebase Rules Deploy:** Deploy the verified Firestore and Realtime Database security rules from the repo root:
+## Remaining Manual Steps / Drift Detected
+
+1. **Firebase Rules Deploy (Drift Detected on 2026-12-13):** Live `devlog-ai-a07cf` still runs the previous 2026-12-04 Firestore ruleset (`/users/{uid}/**` client read/write) and older RTDB rules without top-level deny or `presence` `.validate`. Run from the repository root:
    ```bash
-   firebase deploy --only firestore:rules,database
+   firebase deploy --only firestore:rules,database --project devlog-ai-a07cf
    ```
-3. **Restrict the Firebase API Key (Google Cloud Console):** Add HTTP referrer restriction (`https://code-sentinel-seven.vercel.app/*`) and limit enabled APIs strictly to Firebase Authentication, Identity Toolkit, Firebase Installations, and Realtime Database.
-4. **GitHub Repository Security Settings:**
-   - Enable **Secret scanning**, **Push protection**, and **Dependabot** alerts/security updates under **Settings → Code security and analysis**.
-   - Enable `main` **Branch protection** requiring pull requests, no force-pushes/deletions, and the two required status checks: `CodeSentinel CI` and `CodeSentinel Security`.
-5. **Vercel Deployment Protection:** Enable Deployment Protection on preview deployments in Vercel Project Settings.
-6. **Vercel Firewall / WAF:** Add edge rate-limiting / firewall rules in the Vercel Dashboard to protect SPA entry and auth triggers.
-7. **Vercel Web Analytics:** Enable privacy-friendly Web Analytics in the Vercel Dashboard (no PII).
-8. **2FA or Passkeys Everywhere:** Confirm hardware passkeys or authenticator-app 2FA are enforced on GitHub, Vercel, Render, Firebase / Google Cloud, and Upstash.
+2. **GitHub Branch Protection Completeness:** Ruleset `"Protect main"` currently enforces deletion/non-fast-forward blocks only — enable **Require a pull request before merging** and **Require status checks to pass** (`CodeSentinel CI` and `CodeSentinel Security`) on `main`.
