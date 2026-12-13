@@ -29,6 +29,7 @@ from apps.core.validation import (
     InputValidationError,
     parse_positive_int,
     parse_repo_full_name,
+    reject_unknown_fields,
     require_ai_consent,
 )
 from apps.core.view_helpers import error_payload_from_exception, handle_domain_exception
@@ -390,6 +391,7 @@ def execute_analysis_request(
     require_pr_number: bool,
     runner_fn,
     extra_runner_kwargs: dict | None = None,
+    allowed_fields: set[str] | frozenset[str] | None = None,
 ):
     """
     Shared view pipeline for POST analysis endpoints:
@@ -401,10 +403,17 @@ def execute_analysis_request(
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
-    data = request.data if isinstance(request.data, dict) else {}
-    include_ai = parse_include_ai(data)
+    default_fields = {'repo', 'pr_number', 'include_ai', 'ai_consent', 'ai_consent_version', 'ai_consent_at'}
+    if not require_pr_number:
+        default_fields = {'repo', 'branch', 'include_ai', 'ai_consent', 'ai_consent_version', 'ai_consent_at'}
 
     try:
+        data = reject_unknown_fields(
+            request.data if request.data is not None else {},
+            allowed_fields or default_fields,
+            allow_empty=True,
+        )
+        include_ai = parse_include_ai(data)
         if include_ai:
             consent_meta = require_ai_consent(data)
         else:

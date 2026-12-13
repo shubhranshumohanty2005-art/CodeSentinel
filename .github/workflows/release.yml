@@ -6,7 +6,7 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   DJANGO_SECRET_KEY: ci-release-secret-key
@@ -78,6 +78,8 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     needs: [backend, frontend]
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
       - name: Extract release notes from CHANGELOG.md

@@ -1,8 +1,14 @@
 const SAFE_PROTOCOLS = new Set(['https:', 'http:']);
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
 const SCHEME_PREFIX_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 const MAILTO_RE = /^mailto:[^\s<>]+$/i;
+
+function hasControlChars(str) {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x20 || code === 0x7F) return true;
+  }
+  return false;
+}
 
 /**
  * Strict URL transform for ReactMarkdown `urlTransform`.
@@ -13,12 +19,12 @@ const MAILTO_RE = /^mailto:[^\s<>]+$/i;
  */
 export function safeMarkdownUrlTransform(rawUrl) {
   if (typeof rawUrl !== 'string') return '';
-  if (CONTROL_CHARS_RE.test(rawUrl)) return '';
+  if (hasControlChars(rawUrl)) return '';
   const cleaned = rawUrl.trim();
   if (!cleaned) return '';
 
   // Remove ASCII whitespace when probing for obfuscated schemes
-  const schemeProbe = cleaned.replace(/[\u0000-\u0020]+/g, '');
+  const schemeProbe = cleaned.replace(/\s+/g, '');
   if (!schemeProbe) return '';
 
   if (schemeProbe.startsWith('#')) {

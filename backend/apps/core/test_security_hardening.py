@@ -94,8 +94,10 @@ class ProductionSettingsHardeningTests(TestCase):
         self.assertEqual(cfg['CSRF_COOKIE_SAMESITE'], 'Lax')
         self.assertEqual(cfg['DATA_UPLOAD_MAX_MEMORY_SIZE'], 2 * 1024 * 1024)
         self.assertEqual(cfg['FILE_UPLOAD_MAX_MEMORY_SIZE'], 2 * 1024 * 1024)
-        self.assertEqual(cfg['SECURE_HSTS_SECONDS'], 31536000)
+        self.assertEqual(cfg['SECURE_HSTS_SECONDS'], 63072000)
         self.assertTrue(cfg['SECURE_HSTS_INCLUDE_SUBDOMAINS'])
+        self.assertTrue(cfg['SECURE_HSTS_PRELOAD'])
+        self.assertEqual(cfg['CORS_ALLOWED_ORIGINS'], ['https://code-sentinel-seven.vercel.app'])
 
     def test_drf_and_django_error_handling_never_leaks_tracebacks_when_debug_false(self):
         resp = custom_exception_handler(RuntimeError('secret internal db traceback /app/secret.py'), {})

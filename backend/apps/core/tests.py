@@ -966,10 +966,11 @@ class SecurityHeadersAndCorsTests(TestCase):
             prod = runpy.run_path(settings_path)
 
         self.assertFalse(prod['CORS_ALLOW_ALL_ORIGINS'])
-        self.assertIn('https://code-sentinel-seven.vercel.app', prod['CORS_ALLOWED_ORIGINS'])
+        self.assertEqual(prod['CORS_ALLOWED_ORIGINS'], ['https://code-sentinel-seven.vercel.app'])
         self.assertEqual(prod['CSRF_TRUSTED_ORIGINS'], prod['CORS_ALLOWED_ORIGINS'])
-        self.assertEqual(prod['SECURE_HSTS_SECONDS'], 31536000)
+        self.assertEqual(prod['SECURE_HSTS_SECONDS'], 63072000)
         self.assertTrue(prod['SECURE_HSTS_INCLUDE_SUBDOMAINS'])
+        self.assertTrue(prod['SECURE_HSTS_PRELOAD'])
         self.assertTrue(prod['SESSION_COOKIE_SECURE'])
         self.assertTrue(prod['CSRF_COOKIE_SECURE'])
 

@@ -10,8 +10,10 @@ from apps.core.scan_utils import (
 from apps.core.throttling import IPBurstRateThrottle
 from apps.core.validation import (
     InputValidationError,
+    parse_bool,
     parse_positive_int,
     parse_repo_full_name,
+    reject_unknown_fields,
     validate_repo_id,
 )
 from apps.core.view_helpers import handle_domain_exception
@@ -26,7 +28,16 @@ def scan_pr_view(request):
     Body: { "repo": "owner/name", "pr_number": 123, "include_ai": true, "ai_consent": true }
     Supports SSE streaming when `?stream=true` or `Accept: text/event-stream`.
     """
-    data = request.data if isinstance(request.data, dict) else {}
+    raw_data = request.data if isinstance(request.data, dict) else {}
+    try:
+        skip_dep_check = parse_bool(
+            raw_data.get('skip_dependency_check', False),
+            'skip_dependency_check',
+            default=False,
+        )
+    except InputValidationError as exc:
+        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+
     return execute_analysis_request(
         request,
         job_prefix='sec_scan',
@@ -34,7 +45,16 @@ def scan_pr_view(request):
         context_name='security_scan',
         require_pr_number=True,
         runner_fn=services.scan_pr,
-        extra_runner_kwargs={'skip_dependency_check': bool(data.get('skip_dependency_check', False))},
+        extra_runner_kwargs={'skip_dependency_check': skip_dep_check},
+        allowed_fields={
+            'repo',
+            'pr_number',
+            'include_ai',
+            'ai_consent',
+            'ai_consent_version',
+            'ai_consent_at',
+            'skip_dependency_check',
+        },
     )
 
 
@@ -48,8 +68,8 @@ def post_to_github_view(request):
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
-    data = request.data if isinstance(request.data, dict) else {}
     try:
+        data = reject_unknown_fields(request.data, {'repo', 'pr_number'}, allow_empty=False)
         owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
         pr_number = parse_positive_int(data.get('pr_number'), 'pr_number')
     except InputValidationError as exc:

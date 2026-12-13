@@ -14,10 +14,13 @@ on:
     - cron: '0 6 * * *'
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
   ping:
     if: ${{ vars.MIN_INSTANCES_ENABLED != 'true' || github.event.schedule == '0 6 * * *' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Smoke check backend /api/health with retries
         env:

@@ -2,6 +2,7 @@
 import logging
 from rest_framework.response import Response
 from apps.core import firestore_client as db
+from apps.core.exceptions import sanitize_error_payload
 from apps.core.validation import InputValidationError
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,10 @@ def error_payload_from_exception(exc, uid=None):
             'retry_after': exc.retry_after,
         }, 503, headers
 
-    return {'error': str(exc) or 'Internal server error', 'code': 'INTERNAL_ERROR'}, 500, {}
+    return sanitize_error_payload(
+        {'error': str(exc) or 'Internal server error', 'code': 'INTERNAL_ERROR'},
+        500,
+    ), 500, {}
 
 
 def handle_domain_exception(exc, uid=None, context='request'):

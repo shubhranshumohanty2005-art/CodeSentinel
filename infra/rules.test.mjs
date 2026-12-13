@@ -52,7 +52,7 @@ test.beforeEach(async () => {
   await testEnv.clearDatabase();
 });
 
-test('Firestore isolates /users/{uid}/** strictly to owner and locks down /repos/**', async () => {
+test('Firestore locks down all direct client reads and writes (server-mediated Admin SDK only)', async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
     await db.doc('users/alice').set({ githubLogin: 'alice', email: 'alice@example.com' });
@@ -65,10 +65,10 @@ test('Firestore isolates /users/{uid}/** strictly to owner and locks down /repos
   const bobDb = testEnv.authenticatedContext('bob').firestore();
   const anonDb = testEnv.unauthenticatedContext().firestore();
 
-  // Owner can read/write own tree
-  await assertSucceeds(aliceDb.doc('users/alice').get());
-  await assertSucceeds(aliceDb.doc('users/alice/repos/octo_app').get());
-  await assertSucceeds(aliceDb.doc('users/alice/pr_reviews/pr_1').set({ risk_score: 3 }));
+  // Direct client access is denied even for the signed-in owner (Django Admin SDK handles Firestore)
+  await assertFails(aliceDb.doc('users/alice').get());
+  await assertFails(aliceDb.doc('users/alice/repos/octo_app').get());
+  await assertFails(aliceDb.doc('users/alice/pr_reviews/pr_1').set({ risk_score: 3 }));
 
   // Another user and anonymous are blocked
   await assertFails(bobDb.doc('users/alice').get());
@@ -102,10 +102,11 @@ test('RTDB enforces owner read-only job_status and uid-scoped presence writes', 
   await assertFails(bobRtdb.ref('job_status/alice/octo_app/job_1').get());
   await assertFails(anonRtdb.ref('job_status/alice/octo_app/job_1').get());
 
-  // Presence is scoped to /$repoId/$uid
-  await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').set({ active: true }));
+  // Presence is scoped to /$repoId/$uid with validated { online: bool, lastActive: number }
+  await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').set({ online: true, lastActive: 1700000000000 }));
   await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').get());
+  await assertFails(aliceRtdb.ref('presence/octo_app/alice').set({ active: true }));
   await assertFails(bobRtdb.ref('presence/octo_app/alice').get());
-  await assertFails(bobRtdb.ref('presence/octo_app/alice').set({ active: false }));
+  await assertFails(bobRtdb.ref('presence/octo_app/alice').set({ online: false, lastActive: 1700000000000 }));
   await assertFails(anonRtdb.ref('presence/octo_app/alice').get());
 });

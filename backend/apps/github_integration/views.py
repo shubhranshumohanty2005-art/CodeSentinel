@@ -4,7 +4,12 @@ from django.http import JsonResponse
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from apps.core import firestore_client as db
-from apps.core.validation import parse_repo_full_name, parse_positive_int, InputValidationError
+from apps.core.validation import (
+    InputValidationError,
+    parse_positive_int,
+    parse_repo_full_name,
+    reject_unknown_fields,
+)
 from apps.core.view_helpers import handle_domain_exception
 from . import services
 
@@ -53,8 +58,9 @@ def connect_repo(request):
         return Response({'error': 'Not authenticated'}, status=401)
 
     try:
-        repo_id = parse_positive_int(request.data.get('repo_id'), 'repo_id', max_value=10_000_000_000)
-        owner, repo_name, _ = parse_repo_full_name(request.data.get('full_name'))
+        data = reject_unknown_fields(request.data, {'repo_id', 'full_name'}, allow_empty=False)
+        repo_id = parse_positive_int(data.get('repo_id'), 'repo_id', max_value=10_000_000_000)
+        owner, repo_name, _ = parse_repo_full_name(data.get('full_name'))
     except InputValidationError as exc:
         return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 
@@ -72,7 +78,8 @@ def disconnect_repo(request):
         return Response({'error': 'Not authenticated'}, status=401)
 
     try:
-        repo_id = parse_positive_int(request.data.get('repo_id'), 'repo_id', max_value=10_000_000_000)
+        data = reject_unknown_fields(request.data, {'repo_id'}, allow_empty=False)
+        repo_id = parse_positive_int(data.get('repo_id'), 'repo_id', max_value=10_000_000_000)
     except InputValidationError as exc:
         return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 
