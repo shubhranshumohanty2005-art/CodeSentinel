@@ -1,17 +1,95 @@
 """DRF throttling classes and public-endpoint rate-limit middleware backed by Redis with safe in-memory fallback."""
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import threading
 import time
+from django.conf import settings
 from django.core.cache import cache as default_cache
 from django.http import JsonResponse
+from rest_framework.settings import api_settings
 from rest_framework.throttling import SimpleRateThrottle
 
 logger = logging.getLogger(__name__)
 
 _MAX_FALLBACK_KEYS = 4096
+_TRUSTED_PEER_NETWORKS = (
+    ipaddress.ip_network('10.0.0.0/8'),
+    ipaddress.ip_network('172.16.0.0/12'),
+    ipaddress.ip_network('192.168.0.0/16'),
+    ipaddress.ip_network('127.0.0.0/8'),
+    ipaddress.ip_network('169.254.0.0/16'),
+    ipaddress.ip_network('100.64.0.0/10'),
+    ipaddress.ip_network('::1/128'),
+    ipaddress.ip_network('fc00::/7'),
+    ipaddress.ip_network('fe80::/10'),
+)
+
+
+def _parse_ip(raw_value):
+    """Parse and normalize an IPv4/IPv6 address, returning None for invalid values."""
+    if not raw_value or not isinstance(raw_value, str):
+        return None
+    candidate = raw_value.strip()
+    if not candidate:
+        return None
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
+
+
+def _is_trusted_proxy_peer(ip_str):
+    """Return True if the immediate TCP peer is an internal/loopback/CGNAT proxy ingress."""
+    if not ip_str:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(ip_obj in net for net in _TRUSTED_PEER_NETWORKS if net.version == ip_obj.version)
+
+
+def _get_trusted_proxy_hops():
+    """Return configured trusted reverse-proxy hop count (0 disables XFF/CF trust)."""
+    raw = getattr(settings, 'THROTTLE_TRUSTED_PROXIES', None)
+    if raw is None:
+        raw = api_settings.NUM_PROXIES
+    if raw is None:
+        raw = os.getenv('THROTTLE_TRUSTED_PROXIES', '3' if not getattr(settings, 'DEBUG', False) else '0')
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+def get_client_ip(request):
+    """
+    Single trusted client-IP resolver shared by all throttles.
+    - Ignores forwarded headers when the immediate peer (REMOTE_ADDR) is not a trusted internal proxy
+      or when THROTTLE_TRUSTED_PROXIES == 0.
+    - When behind Cloudflare + Render ingress (`CF-Connecting-IP` + `CF-RAY`), returns `CF-Connecting-IP`.
+    - Otherwise indexes `X-Forwarded-For` strictly from the right (`-num_proxies`) so spoofed leftmost
+      client values and rotating right-side proxy hops never change the rate-limit key.
+    """
+    remote_ip = _parse_ip(request.META.get('REMOTE_ADDR'))
+    num_proxies = _get_trusted_proxy_hops()
+
+    if num_proxies > 0 and _is_trusted_proxy_peer(remote_ip):
+        cf_ray = (request.META.get('HTTP_CF_RAY') or '').strip()
+        cf_ip = _parse_ip(request.META.get('HTTP_CF_CONNECTING_IP'))
+        if cf_ray and cf_ip:
+            return cf_ip
+
+        raw_xff = request.META.get('HTTP_X_FORWARDED_FOR') or ''
+        if raw_xff:
+            chain = [ip for part in raw_xff.split(',') if (ip := _parse_ip(part))]
+            if len(chain) >= num_proxies:
+                return chain[-num_proxies]
+
+    return remote_ip or 'unknown'
 
 
 def _prune_fallback_history(history_dict, now, max_age=3600):
@@ -53,6 +131,9 @@ class ResilientRateThrottle(SimpleRateThrottle):
         """Clear in-process fallback rate-limit history (intended for tests)."""
         with cls._fallback_lock:
             cls._fallback_history.clear()
+
+    def get_ident(self, request):
+        return get_client_ip(request)
 
     def get_cache_key(self, request, view):
         user_id = getattr(request, 'user_id', None)
@@ -128,6 +209,9 @@ class AIGenerationIPHourlyThrottle(ResilientRateThrottle):
     def get_rate(self):
         return os.getenv('AI_IP_RATE_LIMIT_HOURLY', '40/hour')
 
+    def get_ident(self, request):
+        return get_client_ip(request)
+
     def get_cache_key(self, request, view):
         ident = self.get_ident(request) or 'unknown'
         return self.cache_format % {'scope': self.scope, 'ident': ident}
@@ -141,6 +225,9 @@ class AuthDataUserThrottle(ResilientRateThrottle):
 
     def get_rate(self):
         return os.getenv('AUTH_DATA_USER_RATE_LIMIT', '15/hour')
+
+    def get_ident(self, request):
+        return get_client_ip(request)
 
     def get_cache_key(self, request, view):
         user_id = getattr(request, 'user_id', None)
@@ -157,6 +244,9 @@ class AuthDataIPThrottle(ResilientRateThrottle):
     def get_rate(self):
         return os.getenv('AUTH_DATA_IP_RATE_LIMIT', '30/hour')
 
+    def get_ident(self, request):
+        return get_client_ip(request)
+
     def get_cache_key(self, request, view):
         ident = self.get_ident(request) or 'unknown'
         return self.cache_format % {'scope': self.scope, 'ident': ident}
@@ -171,6 +261,9 @@ class IPBurstRateThrottle(ResilientRateThrottle):
     def get_rate(self):
         return os.getenv('API_IP_RATE_LIMIT', '120/min')
 
+    def get_ident(self, request):
+        return get_client_ip(request)
+
     def get_cache_key(self, request, view):
         ident = self.get_ident(request) or 'unknown'
         return self.cache_format % {'scope': self.scope, 'ident': ident}
@@ -184,6 +277,9 @@ class UserBurstRateThrottle(ResilientRateThrottle):
 
     def get_rate(self):
         return os.getenv('API_USER_RATE_LIMIT', '120/min')
+
+    def get_ident(self, request):
+        return get_client_ip(request)
 
     def get_cache_key(self, request, view):
         user_id = getattr(request, 'user_id', None)
@@ -204,6 +300,9 @@ class _PublicEndpointIPThrottle(ResilientRateThrottle):
 
     def get_rate(self):
         return self._configured_rate
+
+    def get_ident(self, request):
+        return get_client_ip(request)
 
     def get_cache_key(self, request, view):
         ident = self.get_ident(request) or 'unknown'
@@ -342,8 +441,7 @@ class PublicEndpointRateLimitMiddleware:
         return response
 
     def _get_client_ip(self, request):
-        helper = _PublicEndpointIPThrottle('ident', '10/min')
-        return helper.get_ident(request) or 'unknown'
+        return get_client_ip(request)
 
     def _resolve_policy(self, request):
         path = request.path.rstrip('/')

@@ -1615,3 +1615,136 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
         self.assertEqual(codes.count(429), 40)
         self.assertTrue(all(ra is not None and int(ra) >= 1 for ra in retry_headers))
 
+    def test_get_client_ip_ignores_spoofed_headers_from_untrusted_peer(self):
+        from django.test import RequestFactory
+        from apps.core.throttling import get_client_ip
+
+        rf = RequestFactory()
+        untrusted_req = rf.post(
+            '/api/auth/session/',
+            REMOTE_ADDR='203.0.113.50',
+            HTTP_X_FORWARDED_FOR='1.2.3.4, 198.51.100.99, 172.71.0.1, 10.226.0.1',
+            HTTP_CF_CONNECTING_IP='198.51.100.99',
+            HTTP_CF_RAY='a6959ec0fa473c23-BOM',
+        )
+        with self.settings(DEBUG=False, THROTTLE_TRUSTED_PROXIES=3):
+            self.assertEqual(get_client_ip(untrusted_req), '203.0.113.50')
+
+        proxy_req = rf.post(
+            '/api/auth/session/',
+            REMOTE_ADDR='10.226.1.10',
+            HTTP_X_FORWARDED_FOR='1.2.3.4, 198.51.100.99, 172.71.0.1, 10.226.0.1',
+            HTTP_CF_CONNECTING_IP='198.51.100.99',
+            HTTP_CF_RAY='a6959ec0fa473c23-BOM',
+        )
+        with self.settings(DEBUG=False, THROTTLE_TRUSTED_PROXIES=0):
+            self.assertEqual(get_client_ip(proxy_req), '10.226.1.10')
+
+    def test_auth_session_spoofed_xff_and_rotating_proxy_hops_enforce_11th_429(self):
+        import json as _json
+        from apps.core.throttling import PublicEndpointRateLimitMiddleware
+
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+        real_client = '198.51.100.77'
+        body = _json.dumps({'firebase_token': 'bad.token.replay'})
+
+        # Scenario A: Cloudflare + Render Ingress (rotating CF edge, Render LB, spoofed leftmost XFF)
+        with self.settings(DEBUG=False, THROTTLE_TRUSTED_PROXIES=3), \
+             patch('apps.core.throttling.time.time', return_value=1700000200.0), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value=None):
+            statuses = []
+            for idx in range(11):
+                c = Client()
+                r = c.post(
+                    '/api/auth/session/',
+                    data=body,
+                    content_type='application/json',
+                    REMOTE_ADDR=f'10.226.{idx}.10',
+                    HTTP_CF_CONNECTING_IP=real_client,
+                    HTTP_CF_RAY=f'ray{idx}abc-BOM',
+                    HTTP_X_FORWARDED_FOR=f'9.9.9.{idx}, {real_client}, 172.71.{idx}.5, 10.226.{idx}.10',
+                )
+                statuses.append((r.status_code, r.get('Retry-After')))
+
+        self.assertTrue(all(s in (400, 401, 503) for s, _ in statuses[:10]), statuses)
+        self.assertEqual(statuses[10][0], 429)
+        self.assertIsNotNone(statuses[10][1])
+
+        # Scenario B: Right-most XFF minus NUM_PROXIES without CF headers
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+        with self.settings(DEBUG=False, THROTTLE_TRUSTED_PROXIES=3), \
+             patch('apps.core.throttling.time.time', return_value=1700000300.0), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value=None):
+            xff_statuses = []
+            for idx in range(11):
+                c = Client()
+                r = c.post(
+                    '/api/auth/session/',
+                    data=body,
+                    content_type='application/json',
+                    REMOTE_ADDR=f'100.64.0.{10 + idx}',
+                    HTTP_X_FORWARDED_FOR=f'8.8.8.{idx}, {real_client}, 172.71.{idx}.9, 10.226.{idx}.20',
+                )
+                xff_statuses.append((r.status_code, r.get('Retry-After')))
+
+        self.assertTrue(all(s in (400, 401, 503) for s, _ in xff_statuses[:10]), xff_statuses)
+        self.assertEqual(xff_statuses[10][0], 429)
+        self.assertIsNotNone(xff_statuses[10][1])
+
+    def test_ip_burst_throttle_shares_key_across_rotating_proxy_hops(self):
+        from django.test import RequestFactory
+        from apps.core.throttling import IPBurstRateThrottle
+
+        rf = RequestFactory()
+        throttle = IPBurstRateThrottle()
+        real_client = '198.51.100.88'
+        req1 = rf.get(
+            '/api/health/',
+            REMOTE_ADDR='10.226.1.2',
+            HTTP_X_FORWARDED_FOR=f'1.1.1.1, {real_client}, 172.71.1.2, 10.226.1.2',
+        )
+        req2 = rf.get(
+            '/api/health/',
+            REMOTE_ADDR='100.64.10.20',
+            HTTP_X_FORWARDED_FOR=f'2.2.2.2, 3.3.3.3, {real_client}, 172.71.9.8, 10.226.9.8',
+        )
+        with self.settings(DEBUG=False, THROTTLE_TRUSTED_PROXIES=3):
+            key1 = throttle.get_cache_key(req1, None)
+            key2 = throttle.get_cache_key(req2, None)
+            self.assertEqual(key1, key2)
+            self.assertIn(real_client, key1)
+
+    def test_csp_report_parallel_burst_70_across_rotating_proxies_enforces_429_after_30(self):
+        import json as _json
+        from concurrent.futures import ThreadPoolExecutor
+        from apps.core.throttling import PublicEndpointRateLimitMiddleware
+
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+        real_client = '198.51.100.91'
+        payload = _json.dumps({'csp-report': {'effective-directive': 'script-src', 'blocked-uri': 'inline'}})
+
+        def send_one(idx):
+            c = Client()
+            r = c.post(
+                '/api/csp-report/',
+                data=payload,
+                content_type='application/csp-report',
+                REMOTE_ADDR=f'100.64.1.{idx + 1}',
+                HTTP_CF_CONNECTING_IP=real_client,
+                HTTP_CF_RAY=f'a6959ec0{idx:04x}-BOM',
+                HTTP_X_FORWARDED_FOR=f'1.2.3.{idx}, {real_client}, 172.71.0.{idx % 250}, 10.226.0.{idx % 250}',
+            )
+            return r.status_code, r.get('Retry-After')
+
+        with self.settings(DEBUG=False, THROTTLE_TRUSTED_PROXIES=3), patch(
+            'apps.core.throttling.time.time', return_value=1700000400.0
+        ):
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                results = list(pool.map(send_one, range(70)))
+
+        codes = [code for code, _ in results]
+        retry_headers = [ra for code, ra in results if code == 429]
+        self.assertEqual(codes.count(204), 30)
+        self.assertEqual(codes.count(429), 40)
+        self.assertTrue(all(ra is not None and int(ra) >= 1 for ra in retry_headers))
+

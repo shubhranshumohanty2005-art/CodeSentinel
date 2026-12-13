@@ -268,8 +268,15 @@ CORS_EXPOSE_HEADERS = ['Server-Timing', 'X-Response-Time-Ms', 'X-Cache-Status', 
 if not CORS_ALLOW_ALL_ORIGINS:
     CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
 
+# Trusted edge/load-balancer proxy hops for client IP resolution (Cloudflare + Render = 3 hops in production)
+try:
+    THROTTLE_TRUSTED_PROXIES = max(0, int(os.getenv('THROTTLE_TRUSTED_PROXIES', '3' if not DEBUG else '0')))
+except ValueError:
+    THROTTLE_TRUSTED_PROXIES = 3 if not DEBUG else 0
+
 # REST Framework
 REST_FRAMEWORK = {
+    'NUM_PROXIES': THROTTLE_TRUSTED_PROXIES or None,
     'DEFAULT_AUTHENTICATION_CLASSES': [],
     'DEFAULT_PERMISSION_CLASSES': [],
     'DEFAULT_THROTTLE_CLASSES': [
