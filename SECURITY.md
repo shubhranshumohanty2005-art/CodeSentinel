@@ -74,3 +74,97 @@ Researchers following these guidelines will not face legal action from project m
 - **User GitHub OAuth Tokens:** Encrypted at rest in Firestore and Redis using `FIELD_ENCRYPTION_KEY` (`Fernet` / `MultiFernet` rotation) and never returned to frontend JavaScript.
 - **Firebase Admin Credentials:** Loaded from environment secrets (`FIREBASE_ADMIN_SDK_JSON` or read-only Docker mount) and never committed to git.
 - **PR Secret Scanner Guarantee:** Secrets matched in PR diffs are masked in memory immediately to their first 4 and last 2 characters (e.g., `AKIA******XY`). Raw secret values are never cached in Redis, stored in Firestore, written to logs, returned in API/SSE payloads, posted to GitHub comments, or sent to AI providers.
+
+---
+
+## Architecture Threat Model & Trust Boundaries
+
+CodeSentinel separates untrusted browser clients, authenticated API execution, user-isolated storage, and external AI/SCM providers across four trust boundaries:
+
+```text
+[Zone 1: Browser SPA (Vercel Hobby)]
+   |  HTTPS + Firebase ID Token (Bearer) + CSP / HSTS / CORS
+   v
+[Zone 2: Django REST API (Render Free / Gunicorn)]
+   |  FirebaseAuthMiddleware -> request.user_id (never trusts client UID)
+   |  Validation + Rate Limiting + Secret Scrubbing + Fernet Decryption
+   +----------------------+------------------------+
+   |                      |                        |
+   v                      v                        v
+[Zone 3: Persistence]  [Zone 3: Ephemeral]   [Zone 4: External HTTPS APIs]
+Firestore (/users/uid) Redis TLS + RTDB      GitHub API, NVIDIA NIM,
+(Owner-only rules)     (Client RTDB RO)      Gemini, Groq (via ai_client)
+```
+
+### Trust Boundaries & Key Threats
+
+| Boundary | Untrusted Input / Actor | Primary Threats | Controls in Place |
+| --- | --- | --- | --- |
+| **Browser → Vercel / Django API** | Unauthenticated internet traffic, malicious PRs/repos rendered in UI | XSS, clickjacking, CSRF, oversized payloads, API flooding | Strict CSP/HSTS/XFO in `frontend/vercel.json`; `CORS_ALLOWED_ORIGINS` (no wildcards when `DEBUG=False`); `2 MiB` upload cap (`DATA_UPLOAD_MAX_MEMORY_SIZE`); `IPBurstRateThrottle` & `PublicEndpointRateLimitMiddleware` |
+| **Django Middleware → Views/Services** | Forged Firebase ID tokens, revoked sessions, cross-user `repo_id` / UID tampering | Auth bypass, cross-user IDOR, path traversal | `FirebaseAuthMiddleware` (`backend/apps/core/firebase_auth.py`) enforces token verification on all `/api/*` except `PUBLIC_PATHS` (`/api/auth/session/`, `/api/health`, `/api/status`), enforces `check_revoked=True` on `SENSITIVE_PATHS`, and binds `request.user_id` server-side; `backend/apps/core/validation.py` validates `owner/repo`, git refs, job IDs, and repo-relative paths |
+| **Client → Firebase Firestore / RTDB** | Direct Firebase SDK reads/writes from browser | Cross-tenant data access, tampering with backend job status | `infra/firestore.rules` restricts reads/writes strictly to `/users/{uid}/**` where `request.auth.uid == uid` and denies `/repos` + all other paths; `infra/database.rules.json` sets `job_status` client `.write: false` and isolates `presence` per `$uid`; verified in CI via Firebase Emulator (`infra/rules.test.mjs`) |
+| **Backend → GitHub / AI Providers** | PR diffs, source files, repo metadata, AI provider responses | Secret leakage in logs/prompts/cache, prompt-borne raw secrets, SSRF/untrusted URLs, quota exhaustion | `require_ai_consent()` before AI dispatch; centralized `apps.ai.ai_client` (`NVIDIA NIM → Gemini → Groq`) with circuit breakers & daily/hourly throttles; `SecretScrubbingFilter` (`backend/codesentinel/settings.py`) redacts tokens, JWTs, URL credentials, emails, and code snippets from logs |
+
+---
+
+## Security Controls Summary
+
+| Domain | Control / Mechanism | Implementation Reference |
+| --- | --- | --- |
+| **Secrets & Encryption** | `Fernet` / `MultiFernet` encryption for stored GitHub OAuth tokens; `SecretScrubbingFilter` log redaction; pre-commit hook + CI Gitleaks scan | `FIELD_ENCRYPTION_KEY`, `backend/codesentinel/settings.py`, `.githooks/pre-commit`, `.github/workflows/security.yml` |
+| **Authentication & Session** | Firebase ID token verification per request with short SHA-256 token cache; mandatory revocation checks (`check_revoked=True`) on destructive/commit endpoints | `backend/apps/core/firebase_auth.py` (`FirebaseAuthMiddleware`, `SENSITIVE_PATHS`) |
+| **Authorization & Data Isolation** | Server-side `request.user_id` scoping; Firestore `/users/{uid}/**` isolation and RTDB `.write: false` on `job_status` | `infra/firestore.rules`, `infra/database.rules.json`, `infra/rules.test.mjs` |
+| **Input & AI Controls** | Regex/bounds validation for repo names, paths, refs, and job IDs; explicit `ai_consent: true` check; centralized AI fallback chain with circuit breakers & rate throttles | `backend/apps/core/validation.py`, `backend/apps/core/throttling.py`, `apps.ai.ai_client` |
+| **HTTP Headers, CORS & Errors** | HSTS (`preload`), `nosniff`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, strict API CSP (`default-src 'none'; script-src 'none'`), wildcard stripping when `DEBUG=False`, JSON-only error responses (`JsonErrorHardeningMiddleware`) | `frontend/vercel.json`, `backend/codesentinel/settings.py` |
+| **CI/CD & Supply Chain** | Least-privilege `GITHUB_TOKEN` (`contents: read` default), CodeQL SAST (`python`, `javascript-typescript`), Gitleaks secret scan, `pip-audit`, `npm audit`, Ruff security lint, weekly Dependabot PRs | `.github/workflows/ci.yml`, `.github/workflows/security.yml`, `.github/dependabot.yml` |
+
+---
+
+## Remaining Free-Tier Risks & Assumptions
+
+1. **Single-Region Free Hosting & Cold Starts (Render Free / Vercel Hobby):** Render Free instances (`512 MB` RAM) sleep after idle periods. If Redis (`REDIS_URL`) is temporarily unreachable, `ResilientRateThrottle` falls back to an in-process sliding window (`_fallback_history`), which is per-worker rather than globally synchronized.
+2. **Shared Free-Tier AI Quotas:** Backend AI features share project-wide NVIDIA NIM, Gemini, and Groq free-tier API keys. `AIGenerationHourlyThrottle` / `AIGenerationDailyThrottle` mitigate single-user abuse, but coordinated multi-account traffic can still exhaust upstream provider quotas.
+3. **Public Repository & Public CI Logs:** CodeSentinel is a public GitHub repository; workflow logs are publicly readable. Workflows must never echo environment secrets, and `gitleaks/gitleaks-action@v2` relies on personal-repo free usage (if transferred to a GitHub Organization, configure `GITLEAKS_LICENSE` or switch to the `zricethezav/gitleaks` CLI binary).
+4. **Frontend CSP `'unsafe-inline'` & Public Firebase Web Config:** `frontend/vercel.json` currently permits `'unsafe-inline'` in `script-src` and `style-src` for SPA/font compatibility, and `frontend/.env.production` holds the public Firebase Web SDK `VITE_FIREBASE_API_KEY`. Risk relies on strict HTTP-referrer/API restrictions in Google Cloud Console alongside Firestore/RTDB security rules.
+5. **Action Tag Pinning & Advisory Ruff Rules:** Existing workflows reference major action tags (e.g., `@v7`, `@v3`, `@v2`) managed via Dependabot rather than immutable commit SHAs. Additionally, `ruff check --select S backend` is currently split in CI into a blocking critical-rule gate (`S102,S103,S104,S108,S113,S301,S307,S501,S506,S602,S603,S605,S608,S701`) and an advisory full-`S` report covering existing `S110`, `S105`, and `S324` findings.
+
+---
+
+## Rotate-Secrets Checklist
+
+Follow this order whenever a credential is suspected exposed or during scheduled key rotation:
+
+1. **`FIELD_ENCRYPTION_KEY` (Zero-Downtime `MultiFernet` Rotation):**
+   - Generate a new 32-byte URL-safe base64 key (`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`).
+   - Set `FIELD_ENCRYPTION_KEY="<NEW_KEY>,<OLD_KEY>"` in Render / Cloud Run Secret Manager so new writes encrypt with `<NEW_KEY>` while existing records decrypt with `<OLD_KEY>`.
+   - Re-save/re-encrypt stored user GitHub tokens (or prompt users to reconnect GitHub), then remove `<OLD_KEY>` after migration.
+2. **`DJANGO_SECRET_KEY`:**
+   - Generate a fresh 50+ character random string and update Render / Secret Manager; redeploy backend.
+3. **`GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`:**
+   - Rotate the OAuth App client secret in GitHub Developer Settings (`Settings → Developer settings → OAuth Apps`), update Render / Secret Manager, and revoke compromised user OAuth tokens if needed.
+4. **`FIREBASE_ADMIN_SDK_JSON`:**
+   - Create a new service account key in Google Cloud IAM, deploy it to Render / Secret Manager, verify `/api/health?deep=true`, and **delete/disable the old key** in GCP IAM.
+5. **AI Provider Keys (`NVIDIA_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`):**
+   - Generate replacement keys in each provider console, update Render / Secret Manager, and revoke the old keys immediately.
+6. **`REDIS_URL` (Upstash):**
+   - Rotate the Upstash Redis password/token, update `REDIS_URL` (`rediss://...`) in Render / Secret Manager, and redeploy.
+7. **Post-Rotation Verification:**
+   - Run `GET /api/health?deep=true` and confirm `redis: ok` and `firebase: ok`.
+   - Trigger `.github/workflows/prod-monitor.yml` via `workflow_dispatch` to confirm end-to-end health.
+
+---
+
+## GitHub / Vercel / Render Dashboard Hardening Summary
+
+Manual platform settings outside source control that should remain enabled:
+
+- **GitHub Repository Settings:**
+  - Protect `main` branch: require pull request reviews, disallow force-pushes/deletions, and require `CodeSentinel CI` and `CodeSentinel Security` checks before merge.
+  - Under **Code security and analysis**: enable **Dependabot alerts**, **Dependabot security updates**, **Secret scanning**, and **Push protection**.
+  - Under **Actions → General**: set default `GITHUB_TOKEN` workflow permissions to **Read repository contents and packages permissions**.
+- **Vercel (`frontend/`):**
+  - Scope sensitive build/preview variables strictly to intended environments; verify `vercel.json` security headers (`Strict-Transport-Security`, `Content-Security-Policy`, `X-Frame-Options`) on the production domain.
+- **Render (`backend/`):**
+  - Keep `DJANGO_DEBUG=False`, store all credentials as secret environment variables (`sync: false` in `render.yaml`), and keep `CORS_ALLOWED_ORIGINS` restricted to the exact Vercel production origin.
+- **Google Cloud / Firebase:**
+  - Restrict the browser `VITE_FIREBASE_API_KEY` by HTTP referrer (`https://code-sentinel-seven.vercel.app/*`) and limit enabled APIs to Firebase Auth / Installations / Firestore / RTDB only.
