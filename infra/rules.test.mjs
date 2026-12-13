@@ -84,10 +84,11 @@ test('Firestore locks down all direct client reads and writes (server-mediated A
   await assertFails(aliceDb.doc('other_collection/doc1').set({ ok: true }));
 });
 
-test('RTDB enforces owner read-only job_status and uid-scoped presence writes', async () => {
+test('RTDB enforces owner read-only job_status and denies all presence and other client paths', async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const rtdb = ctx.database();
     await rtdb.ref('job_status/alice/octo_app/job_1').set({ status: 'calling_ai', percent: 50 });
+    await rtdb.ref('presence/octo_app/alice').set({ online: true, lastActive: 1700000000000 });
   });
 
   const aliceRtdb = testEnv.authenticatedContext('alice').database();
@@ -106,28 +107,11 @@ test('RTDB enforces owner read-only job_status and uid-scoped presence writes', 
   await assertFails(anonRtdb.ref('job_status/alice/octo_app/job_1').get());
   await assertFails(anonRtdb.ref('job_status/alice/octo_app/job_1').set({ status: 'forged' }));
 
-  // Presence is scoped to /$repoId/$uid with validated { online: bool, lastActive: number }
-  // Matches setupPresence(): set({ online: true, lastActive: serverTimestamp() }), cleanup set(null), onDisconnect.remove()
-  await assertSucceeds(
-    aliceRtdb.ref('presence/octo_app/alice').set({ online: true, lastActive: { '.sv': 'timestamp' } }),
-  );
-  await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').get());
-  await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').set(null));
-  await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').set({ online: true, lastActive: 1700000000000 }));
-  await assertSucceeds(aliceRtdb.ref('presence/octo_app/alice').remove());
-
-  // Parent node subscribeToPresence(repoId) is denied under per-uid rules (no cross-user enumeration)
-  await assertFails(aliceRtdb.ref('presence/octo_app').get());
-  await assertFails(bobRtdb.ref('presence/octo_app').get());
-  await assertFails(anonRtdb.ref('presence/octo_app').get());
-
-  // Invalid presence schema, cross-user access, unauthenticated access, and root reads/writes fail
-  await assertFails(aliceRtdb.ref('presence/octo_app/alice').set({ active: true }));
-  await assertFails(aliceRtdb.ref('presence/octo_app/alice').set({ online: 'yes', lastActive: 1700000000000 }));
+  // Presence rules removed alongside unused client setupPresence/usePresence: all access denied
+  await assertFails(aliceRtdb.ref('presence/octo_app/alice').get());
+  await assertFails(aliceRtdb.ref('presence/octo_app/alice').set({ online: true, lastActive: 1700000000000 }));
   await assertFails(bobRtdb.ref('presence/octo_app/alice').get());
-  await assertFails(bobRtdb.ref('presence/octo_app/alice').set({ online: false, lastActive: 1700000000000 }));
   await assertFails(anonRtdb.ref('presence/octo_app/alice').get());
-  await assertFails(anonRtdb.ref('presence/octo_app/alice').set({ online: true, lastActive: 1700000000000 }));
   await assertFails(aliceRtdb.ref('/').get());
   await assertFails(aliceRtdb.ref('unknown_root/item').set({ ok: true }));
 });

@@ -1,6 +1,6 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GithubAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
-import { getDatabase, ref, onValue, set, onDisconnect, serverTimestamp } from 'firebase/database';
+import { getDatabase, ref, onValue } from 'firebase/database';
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -77,19 +77,4 @@ export function subscribeToJobStatus(uid, repoId, jobId, callback) {
   return onValue(jobRef, (snapshot) => {
     callback(snapshot.val());
   });
-}
-
-export function setupPresence(repoId, uid) {
-  if (!repoId || !uid) return () => {};
-  const presenceRef = ref(rtdb, `presence/${repoId}/${uid}`);
-  set(presenceRef, {
-    online: true,
-    lastActive: serverTimestamp(),
-  });
-
-  onDisconnect(presenceRef).remove();
-
-  return () => {
-    set(presenceRef, null);
-  };
 }
