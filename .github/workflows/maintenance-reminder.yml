@@ -12,39 +12,33 @@ jobs:
       issues: write
     steps:
       - name: Open monthly security maintenance issue
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
-        with:
-          title: Monthly security maintenance
-          gist: false
-          script: |
-            const body = `## Dependency review
-            - [ ] Review Dependabot alerts and security advisories
-            - [ ] Bump direct dependencies and add overrides/constraints as needed
-            - [ ] Regenerate lockfiles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > "$RUNNER_TEMP/maintenance-body.md" <<'EOF_BODY'
+          ## Dependency review
+          - [ ] Review Dependabot alerts and security advisories
+          - [ ] Bump direct dependencies and add overrides/constraints as needed
+          - [ ] Regenerate lockfiles
 
-            ## Secret rotation every 90 days
-            - [ ] Rotate FIELD_ENCRYPTION_KEY if due
-            - [ ] Rotate DJANGO_SECRET_KEY if due
-            - [ ] Rotate OAuth app client secrets if due
-            - [ ] Rotate Firebase Admin SDK key if due
-            - [ ] Rotate AI provider keys (NVIDIA, Gemini, Groq) if due
-            - [ ] Rotate REDIS_URL password if due
+          ## Secret rotation every 90 days
+          - [ ] Rotate FIELD_ENCRYPTION_KEY if due
+          - [ ] Rotate DJANGO_SECRET_KEY if due
+          - [ ] Rotate OAuth app client secrets if due
+          - [ ] Rotate Firebase Admin SDK key if due
+          - [ ] Rotate AI provider keys (NVIDIA, Gemini, Groq) if due
+          - [ ] Rotate REDIS_URL password if due
 
-            ## Re-run after infra changes
-            - [ ] Re-run Mozilla HTTP Observatory scan
-            - [ ] Re-run live throttle verification (11st attempt = 429; 70-request CSP burst)
-            - [ ] Re-test OAuth popup if COOP changes from same-origin-allow-popups
+          ## Re-run after infra changes
+          - [ ] Re-run Mozilla HTTP Observatory scan
+          - [ ] Re-run live throttle verification (11st attempt = 429; 70-request CSP burst)
+          - [ ] Re-test OAuth popup if COOP changes from same-origin-allow-popups
 
-            ## THROTTLE_TRUSTED_PROXIES check
-            - [ ] Verify THROTTLE_TRUSTED_PROXIES env var if Render or Cloudflare changes proxy chain
+          ## THROTTLE_TRUSTED_PROXIES check
+          - [ ] Verify THROTTLE_TRUSTED_PROXIES env var if Render or Cloudflare changes proxy chain
 
-            ## Project status
-            - [ ] Confirm Vercel Production healthy
-            - [ ] Confirm Render healthy
-            `;
-            await github.rest.issues.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              title,
-              body
-            });
+          ## Project status
+          - [ ] Confirm Vercel Production healthy
+          - [ ] Confirm Render healthy
+          EOF_BODY
+          gh issue create --repo "${{ github.repository }}" --title "Monthly security maintenance" --body-file "$RUNNER_TEMP/maintenance-body.md"
