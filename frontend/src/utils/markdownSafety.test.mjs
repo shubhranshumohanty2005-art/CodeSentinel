@@ -1,0 +1,47 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { safeMarkdownUrlTransform, isExternalHttpUrl } from './markdownSafety.js';
+
+test('safeMarkdownUrlTransform allows https, http, mailto, hash fragments, and safe relative paths', () => {
+  assert.equal(safeMarkdownUrlTransform('https://github.com/octo/app'), 'https://github.com/octo/app');
+  assert.equal(safeMarkdownUrlTransform('http://localhost:8000/docs'), 'http://localhost:8000/docs');
+  assert.equal(safeMarkdownUrlTransform('mailto:security@codesentinel.dev'), 'mailto:security@codesentinel.dev');
+  assert.equal(safeMarkdownUrlTransform('#privacy-policy'), '#privacy-policy');
+  assert.equal(safeMarkdownUrlTransform('/docs/getting-started'), '/docs/getting-started');
+});
+
+test('safeMarkdownUrlTransform blocks javascript, data, vbscript, file, protocol-relative, and obfuscated URLs', () => {
+  const dangerous = [
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(document.cookie)',
+    '  javascript:alert(1)  ',
+    'java\tscript:alert(1)',
+    'java\nscript:alert(1)',
+    'java\u0000script:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'data:image/svg+xml,<svg onload=alert(1)>',
+    'vbscript:msgbox(1)',
+    'file:///etc/passwd',
+    'blob:https://example.com/123',
+    '//evil.example.com/phish',
+    '/\\evil.example.com/phish',
+    'mailto:bad\nheader@example.com',
+    '',
+    null,
+    undefined,
+    123,
+  ];
+
+  for (const url of dangerous) {
+    assert.equal(safeMarkdownUrlTransform(url), '', `Expected URL to be blocked: ${String(url)}`);
+  }
+});
+
+test('isExternalHttpUrl detects http and https URLs only', () => {
+  assert.equal(isExternalHttpUrl('https://example.com'), true);
+  assert.equal(isExternalHttpUrl('http://example.com'), true);
+  assert.equal(isExternalHttpUrl('/local/path'), false);
+  assert.equal(isExternalHttpUrl('#section'), false);
+  assert.equal(isExternalHttpUrl('mailto:a@b.com'), false);
+  assert.equal(isExternalHttpUrl(''), false);
+});

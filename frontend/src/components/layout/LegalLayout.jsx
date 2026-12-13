@@ -2,6 +2,29 @@ import { useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
+import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../../utils/markdownSafety';
+
+const SAFE_MARKDOWN_COMPONENTS = {
+  a: ({ href, children }) => {
+    const safeHref = safeMarkdownUrlTransform(href);
+    if (!safeHref) {
+      return <span className="text-white/50 underline decoration-dotted">{children}</span>;
+    }
+    if (isExternalHttpUrl(safeHref)) {
+      return (
+        <a href={safeHref} target="_blank" rel="noopener noreferrer">
+          {children}
+        </a>
+      );
+    }
+    return <a href={safeHref}>{children}</a>;
+  },
+  img: ({ src, alt }) => {
+    const safeSrc = safeMarkdownUrlTransform(src);
+    if (!safeSrc) return null;
+    return <img src={safeSrc} alt={alt || ''} loading="lazy" />;
+  },
+};
 
 /**
  * LegalLayout — reusable chrome for all legal/policy pages.
@@ -84,7 +107,12 @@ export default function LegalLayout({ title, lastUpdated, sections = [] }) {
                             prose-th:border-white/10 prose-td:border-white/10
                             prose-blockquote:border-accent/40 prose-blockquote:text-white/60
                             prose-li:marker:text-accent/50">
-              <ReactMarkdown>{s.body}</ReactMarkdown>
+              <ReactMarkdown
+                urlTransform={safeMarkdownUrlTransform}
+                components={SAFE_MARKDOWN_COMPONENTS}
+              >
+                {s.body}
+              </ReactMarkdown>
             </div>
           </section>
         ))}

@@ -4,16 +4,36 @@ Data management views — download, delete, disconnect, consent recording.
 Business logic is intentionally thin: parse request → call firestore_client → return response.
 """
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import logging
-from datetime import datetime
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, throttle_classes
 from rest_framework.response import Response
 from apps.core import firestore_client as db
+from apps.core.throttling import AuthDataIPThrottle, AuthDataUserThrottle, IPBurstRateThrottle
+from apps.core.validation import (
+    InputValidationError,
+    parse_bool,
+    parse_string,
+    reject_unknown_fields,
+    validate_iso_timestamp,
+)
 
 logger = logging.getLogger(__name__)
 
 
+def _validate_empty_body(request):
+    """Reject unexpected body payloads while allowing empty POST/DELETE bodies."""
+    raw_req = getattr(request, '_request', request)
+    if not raw_req.body:
+        return
+    content_type = (request.content_type or '').split(';', 1)[0].strip().lower()
+    if content_type == 'multipart/form-data' and not raw_req.POST and not raw_req.FILES:
+        return
+    reject_unknown_fields(request.data, set(), allow_empty=True)
+
+
 @api_view(['GET'])
+@throttle_classes([AuthDataUserThrottle, AuthDataIPThrottle, IPBurstRateThrottle])
 def download_my_data(request):
     """
     GET /api/auth/data/download/
@@ -53,7 +73,7 @@ def download_my_data(request):
     user_profile.pop('githubTokenEncrypted', None)
 
     return Response({
-        'exportedAt': datetime.utcnow().isoformat(),
+        'exportedAt': datetime.now(timezone.utc).isoformat(),
         'uid': uid,
         'profile': user_profile,
         'connectedRepos': repos,
@@ -71,6 +91,7 @@ def download_my_data(request):
 
 
 @api_view(['DELETE'])
+@throttle_classes([AuthDataUserThrottle, AuthDataIPThrottle, IPBurstRateThrottle])
 def delete_my_account(request):
     """
     DELETE /api/auth/data/delete/
@@ -81,6 +102,11 @@ def delete_my_account(request):
     uid = getattr(request, 'user_id', None)
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
+
+    try:
+        _validate_empty_body(request)
+    except InputValidationError:
+        return Response({'error': 'Request body must be empty.', 'code': 'INVALID_INPUT'}, status=400)
 
     try:
         db.delete_user_data(uid)
@@ -106,6 +132,7 @@ def delete_my_account(request):
 
 
 @api_view(['POST'])
+@throttle_classes([AuthDataUserThrottle, AuthDataIPThrottle, IPBurstRateThrottle])
 def disconnect_github(request):
     """
     POST /api/auth/data/disconnect-github/
@@ -117,6 +144,11 @@ def disconnect_github(request):
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
+    try:
+        _validate_empty_body(request)
+    except InputValidationError:
+        return Response({'error': 'Request body must be empty.', 'code': 'INVALID_INPUT'}, status=400)
+
     db.create_or_update_user(uid, {'githubTokenEncrypted': '', 'githubLogin': ''})
     db.invalidate_github_token_cache(uid)
     from apps.github_integration.services import invalidate_user_repos_cache
@@ -125,6 +157,7 @@ def disconnect_github(request):
 
 
 @api_view(['POST'])
+@throttle_classes([AuthDataUserThrottle, AuthDataIPThrottle, IPBurstRateThrottle])
 def save_consent(request):
     """
     POST /api/auth/data/consent/
@@ -138,12 +171,38 @@ def save_consent(request):
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
+    try:
+        data = reject_unknown_fields(
+            request.data,
+            {'essential', 'functional', 'analytics', 'version', 'timestamp'},
+            allow_empty=True,
+        )
+        essential = parse_bool(data.get('essential'), 'essential', default=True)
+        functional = parse_bool(data.get('functional'), 'functional', default=False)
+        analytics = parse_bool(data.get('analytics'), 'analytics', default=False)
+        version = parse_string(
+            data.get('version'),
+            'version',
+            min_len=0,
+            max_len=32,
+            strip=True,
+            allow_none=True,
+            default='',
+        )
+        timestamp = validate_iso_timestamp(
+            data.get('timestamp'),
+            'timestamp',
+            default=datetime.now(timezone.utc).isoformat(),
+        )
+    except InputValidationError:
+        return Response({'error': 'Invalid consent payload.', 'code': 'INVALID_INPUT'}, status=400)
+
     consent_data = {
-        'essential': request.data.get('essential', True),
-        'functional': request.data.get('functional', False),
-        'analytics': request.data.get('analytics', False),
-        'policyVersion': request.data.get('version', ''),
-        'timestamp': request.data.get('timestamp', datetime.utcnow().isoformat()),
+        'essential': essential,
+        'functional': functional,
+        'analytics': analytics,
+        'policyVersion': version,
+        'timestamp': timestamp,
     }
 
     db.save_consent_record(uid, consent_data)

@@ -150,7 +150,7 @@ export default function GlassCard({
 
   return (
     <>
-      <style dangerouslySetInnerHTML={{ __html: beforeAfterStyles }} />
+      <style>{beforeAfterStyles}</style>
       <Component
         ref={cardRef}
         data-glow

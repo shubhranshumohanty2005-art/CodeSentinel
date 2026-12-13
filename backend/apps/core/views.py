@@ -9,6 +9,14 @@ from django.http import JsonResponse
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from . import firestore_client as db
+from .validation import (
+    InputValidationError,
+    parse_enum,
+    parse_string,
+    reject_unknown_fields,
+    validate_job_id,
+    validate_repo_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +47,10 @@ def health_check(request):
                 checks['redis'] = {'status': 'unavailable'}
         except Exception as e:
             logger.warning(f"Health check — Redis unreachable: {e}")
-            checks['redis'] = {'status': 'error', 'message': str(e)}
+            checks['redis'] = {
+                'status': 'error',
+                'message': str(e) if settings.DEBUG else 'Connectivity check failed.',
+            }
 
         try:
             from apps.core.firebase_auth import _get_firebase_app, get_firebase_diagnostics
@@ -59,7 +70,10 @@ def health_check(request):
                 checks['firebase'] = {'status': 'not_configured'}
         except Exception as e:
             logger.warning(f"Health check — Firebase error: {e}")
-            checks['firebase'] = {'status': 'error', 'message': str(e)}
+            checks['firebase'] = {
+                'status': 'error',
+                'message': str(e) if settings.DEBUG else 'Connectivity check failed.',
+            }
 
     all_ok = all(c.get('status') in ('ok', 'not_configured') for c in checks.values())
     response = JsonResponse({
@@ -81,26 +95,60 @@ def create_session(request):
     Verifies the ID token, encrypts and stores the GitHub token in Firestore,
     and creates/updates the user profile.
 
-    Body: { "firebase_token": "...", "github_token": "...", "github_login": "..." }
+    Body: { "firebase_token": "...", "github_token": "...", "github_login": "...", "oauth_scope"?: "..." }
     """
-    firebase_token = request.data.get('firebase_token', '')
-    github_token = request.data.get('github_token', '')
-    github_login = request.data.get('github_login', '')
+    try:
+        data = reject_unknown_fields(
+            request.data,
+            {'firebase_token', 'github_token', 'github_login', 'oauth_scope'},
+            allow_empty=False,
+        )
+        raw_fb_token = data.get('firebase_token')
+        if not raw_fb_token:
+            raise InputValidationError('firebase_token is required')
+        firebase_token = parse_string(raw_fb_token, 'firebase_token', min_len=1, max_len=8192, strip=True)
+        if any(ch.isspace() for ch in firebase_token):
+            raise InputValidationError('firebase_token must not contain whitespace')
 
-    if not firebase_token:
-        return Response({'error': 'firebase_token is required'}, status=400)
+        raw_gh_token = data.get('github_token')
+        github_token = ''
+        if raw_gh_token is not None:
+            github_token = parse_string(raw_gh_token, 'github_token', min_len=0, max_len=512, strip=True)
+            if github_token and any(ch.isspace() for ch in github_token):
+                raise InputValidationError('github_token must not contain whitespace')
+
+        raw_gh_login = data.get('github_login')
+        github_login = ''
+        if raw_gh_login is not None:
+            github_login = parse_string(raw_gh_login, 'github_login', min_len=0, max_len=255, strip=True)
+
+        raw_scope = data.get('oauth_scope')
+        oauth_scope = None
+        if raw_scope is not None and raw_scope != '':
+            oauth_scope = parse_enum(raw_scope, 'oauth_scope', ('public_repo', 'repo'))
+    except InputValidationError:
+        return Response({'error': 'Invalid session request payload.', 'code': 'INVALID_INPUT'}, status=400)
 
     # Verify the Firebase ID token using the shared cached verifier
     try:
-        from apps.core.firebase_auth import verify_firebase_token
+        from apps.core.firebase_auth import _classify_token_error, verify_firebase_token
         decoded = verify_firebase_token(firebase_token)
-        if decoded:
-            uid = decoded['uid']
+        if decoded is None:
+            if settings.DEBUG:
+                uid = 'dev-user'
+            else:
+                return Response(
+                    {'error': 'Authentication service unavailable', 'code': 'AUTH_UNAVAILABLE'},
+                    status=503,
+                )
         else:
-            uid = 'dev-user'
+            uid = decoded.get('uid') if isinstance(decoded, dict) else None
+            if not isinstance(uid, str) or not uid.strip():
+                return Response({'error': 'Invalid Firebase token', 'code': 'AUTH_TOKEN_INVALID'}, status=401)
     except Exception as e:
-        logger.warning(f"Token verification failed in session creation: {e}")
-        return Response({'error': 'Invalid Firebase token'}, status=401)
+        status_code, code, message = _classify_token_error(e)
+        logger.warning(f"Token verification failed in session creation (code={code}): {e}")
+        return Response({'error': message, 'code': code}, status=status_code)
 
     existing_user = db.get_user(uid)
 
@@ -111,8 +159,7 @@ def create_session(request):
         'githubLogin': github_login,
         'githubTokenEncrypted': encrypted_token,
     }
-    oauth_scope = request.data.get('oauth_scope')
-    if oauth_scope in ('public_repo', 'repo'):
+    if oauth_scope:
         user_data['oauthScope'] = oauth_scope
 
     db.create_or_update_user(uid, user_data)
@@ -198,12 +245,11 @@ def get_job_status_view(request, repo_id, job_id):
     if not uid:
         return Response({'error': 'Not authenticated'}, status=401)
 
-    from apps.core.validation import validate_repo_id, validate_job_id, InputValidationError
     try:
         clean_repo_id = validate_repo_id(repo_id)
         clean_job_id = validate_job_id(job_id)
-    except InputValidationError as exc:
-        return Response({'error': str(exc)}, status=400)
+    except InputValidationError:
+        return Response({'error': 'Invalid repository or job identifier.', 'code': 'INVALID_INPUT'}, status=400)
 
     from apps.core.scan_utils import get_job_record
     job = get_job_record(uid, clean_repo_id, clean_job_id) or db.get_job_status(uid, clean_repo_id, clean_job_id)

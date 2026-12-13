@@ -544,6 +544,32 @@ class PerformanceAndCapTests(unittest.TestCase):
         self.assertEqual(vulns2, [])
         self.assertEqual(status2, 'unavailable')
 
+    @patch('apps.security_scan.deps.get_redis', return_value=None)
+    @patch('apps.security_scan.deps.requests.post')
+    def test_osv_rejects_redirect_and_sanitizes_cache_key(self, mock_post, _mock_redis):
+        from apps.security_scan.deps import _build_cache_key, _fetch_vuln_detail, query_osv_batch
+
+        redir_resp = MagicMock()
+        redir_resp.status_code = 302
+        redir_resp.headers = {'Location': 'http://169.254.169.254/'}
+        mock_post.return_value = redir_resp
+        vulns, status, _ = query_osv_batch([{
+            'ecosystem': 'PyPI',
+            'package': 'django',
+            'version': '4.2.0',
+            'file': 'requirements.txt',
+            'line': 1,
+        }])
+        self.assertEqual(vulns, [])
+        self.assertEqual(status, 'unavailable')
+
+        self.assertIsNone(_fetch_vuln_detail('../admin', 3.0))
+        bad_key = _build_cache_key({'ecosystem': 'npm', 'package': 'evil:pkg*\r\n', 'version': '1.0:2'})
+        self.assertEqual(bad_key.count(':'), 4)
+        self.assertNotIn('\r', bad_key)
+        self.assertNotIn('\n', bad_key)
+        self.assertNotIn('*', bad_key)
+
 
 class _NullContext:
     def __enter__(self):

@@ -17,21 +17,26 @@ from apps.core.timing import timed
 
 logger = logging.getLogger(__name__)
 
-# Endpoints that don't require authentication
-PUBLIC_PATHS = [
-    '/api/auth/session/',
+# Endpoints that don't require authentication (matched as normalized exact paths)
+PUBLIC_PATHS = frozenset({
+    '/api/auth/session',
     '/api/health',
     '/api/status',
-]
+})
 
-# Sensitive mutating / destructive endpoints that always enforce check_revoked=True
-SENSITIVE_PATHS = (
-    '/api/auth/data/delete/',
-    '/api/auth/data/disconnect-github/',
-    '/api/pr-review/post-to-github/',
-    '/api/docs/commit/',
-    '/api/test-scaffolding/commit/',
-)
+# Sensitive mutating / destructive / export endpoints that always enforce check_revoked=True
+SENSITIVE_PATHS = frozenset({
+    '/api/auth/data/delete',
+    '/api/auth/data/disconnect-github',
+    '/api/auth/data/download',
+    '/api/pr-review/post-to-github',
+    '/api/docs/commit',
+    '/api/test-scaffolding/commit',
+    '/api/bug-triage/apply-labels',
+    '/api/security-scan/post-to-github',
+    '/api/github/repos/connect',
+    '/api/github/repos/disconnect',
+})
 
 _TOKEN_CACHE_TTL = 60  # seconds (short window on read routes; capped by token exp)
 _TOKEN_CACHE_MAX = 512
@@ -294,7 +299,8 @@ class FirebaseAuthMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
-        if any(request.path.startswith(p) for p in PUBLIC_PATHS):
+        normalized_path = request.path.rstrip('/') or '/'
+        if normalized_path in PUBLIC_PATHS:
             request.user_id = None
             request.firebase_token = None
             return self.get_response(request)
@@ -312,7 +318,7 @@ class FirebaseAuthMiddleware:
             return self.get_response(request)
 
         try:
-            require_revocation_check = any(request.path.startswith(p) for p in SENSITIVE_PATHS)
+            require_revocation_check = normalized_path in SENSITIVE_PATHS
             decoded_token = verify_firebase_token(token, check_revoked=require_revocation_check)
             if decoded_token is None:
                 if settings.DEBUG:
@@ -320,11 +326,25 @@ class FirebaseAuthMiddleware:
                     request.firebase_token = None
                     return self.get_response(request)
                 return JsonResponse(
-                    {'error': 'Authentication service unavailable'},
+                    {'error': 'Authentication service unavailable', 'code': 'AUTH_UNAVAILABLE'},
                     status=503,
                 )
 
-            request.user_id = decoded_token['uid']
+            uid = decoded_token.get('uid') if isinstance(decoded_token, dict) else None
+            if not isinstance(uid, str) or not uid.strip():
+                if settings.DEBUG:
+                    request.user_id = 'dev-user'
+                    request.firebase_token = None
+                    return self.get_response(request)
+                return JsonResponse(
+                    {
+                        'error': 'Invalid or expired authentication token. Please sign in again.',
+                        'code': 'AUTH_TOKEN_INVALID',
+                    },
+                    status=401,
+                )
+
+            request.user_id = uid
             request.firebase_token = decoded_token
         except Exception as e:
             status_code, code, message = _classify_token_error(e)

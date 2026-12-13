@@ -34,6 +34,11 @@ export default [
       'react-hooks/exhaustive-deps': 'warn',
       'react/prop-types': 'off',
       'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
+      'react/no-danger': 'error',
+      'no-eval': 'error',
+      'no-implied-eval': 'error',
+      'no-new-func': 'error',
+      'no-script-url': 'error',
       'no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }],
     },
   },
@@ -49,6 +54,12 @@ export default [
       globals: {
         ...globals.node,
       },
+    },
+  },
+  {
+    files: ['**/*.test.mjs'],
+    rules: {
+      'no-script-url': 'off',
     },
   },
   {

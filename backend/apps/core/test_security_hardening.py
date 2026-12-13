@@ -94,8 +94,10 @@ class ProductionSettingsHardeningTests(TestCase):
         self.assertEqual(cfg['CSRF_COOKIE_SAMESITE'], 'Lax')
         self.assertEqual(cfg['DATA_UPLOAD_MAX_MEMORY_SIZE'], 2 * 1024 * 1024)
         self.assertEqual(cfg['FILE_UPLOAD_MAX_MEMORY_SIZE'], 2 * 1024 * 1024)
-        self.assertEqual(cfg['SECURE_HSTS_SECONDS'], 31536000)
+        self.assertEqual(cfg['SECURE_HSTS_SECONDS'], 63072000)
         self.assertTrue(cfg['SECURE_HSTS_INCLUDE_SUBDOMAINS'])
+        self.assertTrue(cfg['SECURE_HSTS_PRELOAD'])
+        self.assertEqual(cfg['CORS_ALLOWED_ORIGINS'], ['https://code-sentinel-seven.vercel.app'])
 
     def test_drf_and_django_error_handling_never_leaks_tracebacks_when_debug_false(self):
         resp = custom_exception_handler(RuntimeError('secret internal db traceback /app/secret.py'), {})
@@ -399,3 +401,178 @@ class DeploymentConfigAuditTests(TestCase):
             )
         else:
             self.assertEqual(raw.count('version-update:semver-major'), 5)
+
+
+class StrictApiValidationAuthThrottleAndRedactionTests(TestCase):
+    """Verify strict schema validation, auth/ownership guards, rate limits, and error redaction."""
+
+    def setUp(self):
+        from apps.core.throttling import (
+            AIGenerationIPHourlyThrottle,
+            AuthDataIPThrottle,
+            AuthDataUserThrottle,
+        )
+        IPBurstRateThrottle.clear_fallback_history()
+        UserBurstRateThrottle.clear_fallback_history()
+        ResilientRateThrottle.clear_fallback_history()
+        AIGenerationHourlyThrottle.clear_fallback_history()
+        AIGenerationDailyThrottle.clear_fallback_history()
+        AIGenerationIPHourlyThrottle.clear_fallback_history()
+        AuthDataUserThrottle.clear_fallback_history()
+        AuthDataIPThrottle.clear_fallback_history()
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+
+    def tearDown(self):
+        self.setUp()
+
+    def test_auth_data_endpoints_enforce_user_and_ip_throttles_when_redis_down(self):
+        client = Client()
+        with self.settings(DEBUG=False), \
+             patch.dict(os.environ, {'AUTH_DATA_USER_RATE_LIMIT': '2/hour', 'AUTH_DATA_IP_RATE_LIMIT': '10/hour'}), \
+             patch('django.core.cache.cache.get', side_effect=ConnectionError('Redis down')), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'data-u1'}), \
+             patch('apps.core.firestore_client.save_consent_record', return_value=True):
+            r1 = client.post(
+                '/api/auth/data/consent/',
+                data=json.dumps({'essential': True, 'functional': False, 'analytics': False}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-d1',
+                REMOTE_ADDR='10.40.0.1',
+            )
+            r2 = client.post(
+                '/api/auth/data/consent/',
+                data=json.dumps({'essential': True, 'functional': True, 'analytics': False}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-d1',
+                REMOTE_ADDR='10.40.0.1',
+            )
+            r3 = client.post(
+                '/api/auth/data/consent/',
+                data=json.dumps({'essential': True}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-d1',
+                REMOTE_ADDR='10.40.0.1',
+            )
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r3.status_code, 429)
+        self.assertEqual(r3.json()['code'], 'RATE_LIMITED')
+        self.assertIn('Retry-After', r3)
+
+    def test_ai_ip_hourly_throttle_blocks_multi_user_abuse_when_redis_down(self):
+        client = Client()
+        with self.settings(DEBUG=False), \
+             patch.dict(
+                 os.environ,
+                 {
+                     'AI_RATE_LIMIT_HOURLY': '100/hour',
+                     'AI_RATE_LIMIT_DAILY': '100/day',
+                     'AI_IP_RATE_LIMIT_HOURLY': '2/hour',
+                 },
+             ), \
+             patch('django.core.cache.cache.get', side_effect=ConnectionError('Redis down')), \
+             patch(
+                 'apps.core.firebase_auth.verify_firebase_token',
+                 side_effect=lambda tok, check_revoked=False: {'uid': tok},
+             ), \
+             patch('apps.core.firestore_client.get_github_token', return_value=None):
+            for idx, uid in enumerate(('u-rot-1', 'u-rot-2', 'u-rot-3'), start=1):
+                resp = client.post(
+                    '/api/pr-review/analyze/',
+                    data=json.dumps({'repo': 'octo/app', 'pr_number': idx, 'ai_consent': True}),
+                    content_type='application/json',
+                    HTTP_AUTHORIZATION=f'Bearer {uid}',
+                    REMOTE_ADDR='10.41.0.99',
+                )
+                if idx < 3:
+                    self.assertEqual(resp.status_code, 401)
+                else:
+                    self.assertEqual(resp.status_code, 429)
+                    self.assertIn('Retry-After', resp)
+
+    def test_resilient_throttle_fails_open_on_invalid_rate_config(self):
+        rf = RequestFactory()
+        req = rf.get('/api/auth/me/', REMOTE_ADDR='10.42.0.1')
+        req.user_id = 'u-bad-rate'
+        with patch.dict(os.environ, {'API_IP_RATE_LIMIT': 'not-a-rate'}), \
+             patch('django.core.cache.cache.get', side_effect=ConnectionError('Redis down')):
+            throttle = IPBurstRateThrottle()
+            self.assertTrue(throttle.allow_request(req, None))
+
+    def test_error_redaction_on_drf_500_health_deep_and_feature_views(self):
+        from rest_framework.exceptions import APIException
+
+        with self.settings(DEBUG=False):
+            drf_500 = custom_exception_handler(APIException('secret /srv/backend/settings.py password=123'), {})
+            self.assertEqual(drf_500.status_code, 500)
+            self.assertEqual(drf_500.data['code'], 'INTERNAL_ERROR')
+            self.assertEqual(drf_500.data['message'], 'An internal server error occurred.')
+            self.assertNotIn('/srv/backend', str(drf_500.data))
+
+        client = Client()
+        broken_redis = type('BrokenRedis', (), {'ping': lambda self: (_ for _ in ()).throw(
+            RuntimeError('rediss://default:superSecret@host:6379 failed')
+        )})()
+        with self.settings(DEBUG=False), \
+             patch('apps.core.redis_client.get_redis', return_value=broken_redis), \
+             patch('apps.core.firebase_auth._get_firebase_app', side_effect=RuntimeError('/etc/sa.json broken')):
+            health_resp = client.get('/api/health?deep=true', REMOTE_ADDR='10.43.0.1')
+        self.assertEqual(health_resp.status_code, 200)
+        health_json = health_resp.json()
+        self.assertEqual(health_json['status'], 'degraded')
+        self.assertEqual(health_json['checks']['redis']['message'], 'Connectivity check failed.')
+        self.assertEqual(health_json['checks']['firebase']['message'], 'Connectivity check failed.')
+        self.assertNotIn('superSecret', health_resp.content.decode('utf-8'))
+        self.assertNotIn('/etc/sa.json', health_resp.content.decode('utf-8'))
+
+        # Feature view JSON & SSE 500 errors must redact internal trace/path strings when DEBUG=False
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-err'}), \
+             patch('apps.core.firestore_client.get_github_token', return_value='gho_ok'), \
+             patch('apps.core.firestore_client.update_job_status') as mock_job_status, \
+             patch(
+                 'apps.pr_review.services.analyze_pr',
+                 side_effect=RuntimeError('Internal crash in /app/secrets/key.pem token=ghp_secret123'),
+             ):
+            json_err = client.post(
+                '/api/pr-review/analyze/',
+                data=json.dumps({'repo': 'octo/app', 'pr_number': 4, 'ai_consent': True}),
+                content_type='application/json',
+                HTTP_AUTHORIZATION='Bearer tok-err',
+                REMOTE_ADDR='10.43.0.2',
+            )
+            sse_err = client.post(
+                '/api/pr-review/analyze/?stream=true',
+                data=json.dumps({'repo': 'octo/app', 'pr_number': 4, 'ai_consent': True}),
+                content_type='application/json',
+                HTTP_ACCEPT='text/event-stream, application/json',
+                HTTP_AUTHORIZATION='Bearer tok-err',
+                REMOTE_ADDR='10.43.0.2',
+            )
+        self.assertEqual(json_err.status_code, 500)
+        self.assertEqual(json_err.json()['error'], 'An internal server error occurred.')
+        self.assertNotIn('/app/secrets', json_err.content.decode('utf-8'))
+        self.assertNotIn('ghp_secret123', json_err.content.decode('utf-8'))
+        # Stored job error message must also be redacted
+        last_status_call = mock_job_status.call_args_list[-1]
+        self.assertNotIn('/app/secrets', str(last_status_call))
+        self.assertNotIn('ghp_secret123', str(last_status_call))
+
+        sse_body = b''.join(sse_err.streaming_content).decode('utf-8')
+        self.assertIn('An internal server error occurred.', sse_body)
+        self.assertNotIn('/app/secrets', sse_body)
+        self.assertNotIn('ghp_secret123', sse_body)
+
+    def test_create_session_fails_closed_when_firebase_unavailable_and_debug_false(self):
+        client = Client()
+        with self.settings(DEBUG=False), \
+             patch('apps.core.firebase_auth.verify_firebase_token', return_value=None):
+            resp = client.post(
+                '/api/auth/session/',
+                data=json.dumps({'firebase_token': 'some-token', 'github_token': 'gho_123'}),
+                content_type='application/json',
+                REMOTE_ADDR='10.44.0.1',
+            )
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.json()['code'], 'AUTH_UNAVAILABLE')
+

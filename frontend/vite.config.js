@@ -64,7 +64,8 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    sourcemap: 'hidden',
+    // Never emit .js.map files in production builds (Vercel serves dist/assets/ publicly)
+    sourcemap: false,
     rollupOptions: {
       output: {
         manualChunks(id) {

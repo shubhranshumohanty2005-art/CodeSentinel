@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 import logging
 import threading
 from apps.ai.ai_client import generate_json
+from apps.ai.guardrails import normalize_dep_health_ai_summary
 from apps.ai.prompts.templates import dep_health_summary_prompt
 from apps.core import firestore_client as db
 from apps.core.redis_client import cache_get_json, cache_set_json, get_redis
@@ -17,7 +18,13 @@ from apps.core.scan_utils import (
     run_optional_ai_summary,
     sanitize_report_secrets,
 )
+from apps.core.validation import validate_repo_id
 from apps.github_integration import github_client as gh
+from apps.github_integration.url_safety import (
+    sanitize_cache_segment,
+    validate_github_owner_or_repo,
+    validate_safe_uid,
+)
 from apps.security_scan.masking import redact_line_secrets
 
 logger = logging.getLogger(__name__)
@@ -46,8 +53,9 @@ def reset_local_daily_counts() -> None:
 
 def consume_daily_dep_health_quota(uid: str) -> None:
     """Enforce per-user daily dependency health scan cap (default 10/day)."""
+    safe_uid = validate_safe_uid(uid)
     consume_daily_quota(
-        uid,
+        safe_uid,
         redis_prefix='dep_health',
         setting_name='DEP_HEALTH_DAILY_LIMIT',
         default_limit=10,
@@ -215,14 +223,8 @@ def _sanitize_dep_health_for_ai(analysis: dict) -> dict:
 
 
 def _normalize_dep_ai_summary(data):
-    """Ensure AI summary conforms to expected topActions cap (max 5)."""
-    if not isinstance(data, dict):
-        return data
-    normalized = dict(data)
-    actions = normalized.get('topActions')
-    if isinstance(actions, list):
-        normalized['topActions'] = [str(a) for a in actions[:5]]
-    return normalized
+    """Validate and normalize dependency health AI summary (topActions capped at 5)."""
+    return normalize_dep_health_ai_summary(data)
 
 
 def analyze_repo(
@@ -243,35 +245,47 @@ def analyze_repo(
     (uid, repo, branch, head_sha, ai), daily quota on cache misses, concurrent manifest
     fetching, optional AI recommendations, and uid-scoped Firestore persistence.
     """
+    safe_uid = validate_safe_uid(uid)
+    clean_owner = validate_github_owner_or_repo(owner, 'owner')
+    clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    clean_repo_id = validate_repo_id(repo_id)
+
     resolved_branch = branch
     if not resolved_branch:
-        report_job_progress(repo_id, job_id, progress_cb, 'fetching_repo', 5, 'Resolving default branch...', uid=uid)
-        repo_info = gh.get_repo(token, owner, repo)
+        report_job_progress(
+            clean_repo_id, job_id, progress_cb, 'fetching_repo', 5, 'Resolving default branch...', uid=safe_uid
+        )
+        repo_info = gh.get_repo(token, clean_owner, clean_repo)
         resolved_branch = (repo_info or {}).get('default_branch') or 'main'
 
-    report_job_progress(repo_id, job_id, progress_cb, 'fetching_tree', 15, 'Fetching repository file tree...', uid=uid)
-    tree_data = gh.get_repo_tree(token, owner, repo, ref=resolved_branch)
-    head_sha = (tree_data or {}).get('sha') or 'unknown'
+    report_job_progress(
+        clean_repo_id, job_id, progress_cb, 'fetching_tree', 15, 'Fetching repository file tree...', uid=safe_uid
+    )
+    tree_data = gh.get_repo_tree(token, clean_owner, clean_repo, ref=resolved_branch)
+    head_sha = sanitize_cache_segment((tree_data or {}).get('sha') or 'unknown', max_len=64)
+    cache_branch = sanitize_cache_segment(resolved_branch, allow_slash=True, max_len=120)
     tree_entries = (tree_data or {}).get('tree') or []
 
     ai_flag = 1 if include_ai else 0
-    cache_key = f'ai_cache:dep_health:{uid}:{owner}/{repo}:{resolved_branch}:{head_sha}:ai={ai_flag}'
+    cache_key = (
+        f'ai_cache:dep_health:{safe_uid}:{clean_owner}/{clean_repo}:{cache_branch}:{head_sha}:ai={ai_flag}'
+    )
     cached_report = cache_get_json(cache_key)
     if cached_report is not None:
         logger.info(f"Dependency health cache hit: {cache_key}")
         report_job_progress(
-            repo_id, job_id, progress_cb, 'done', 100, 'Dependency health loaded from cache!', uid=uid
+            clean_repo_id, job_id, progress_cb, 'done', 100, 'Dependency health loaded from cache!', uid=safe_uid
         )
         if job_id:
-            db.clear_job_status(repo_id, job_id, uid=uid)
+            db.clear_job_status(clean_repo_id, job_id, uid=safe_uid)
         return cached_report
 
-    consume_daily_dep_health_quota(uid)
+    consume_daily_dep_health_quota(safe_uid)
 
     report_job_progress(
-        repo_id, job_id, progress_cb, 'finding_manifests', 25,
+        clean_repo_id, job_id, progress_cb, 'finding_manifests', 25,
         'Finding manifests...',
-        uid=uid,
+        uid=safe_uid,
     )
     selected = select_manifest_paths(tree_entries, max_manifests=MAX_MANIFESTS)
     if isinstance(selected, tuple) and len(selected) == 2:
@@ -281,22 +295,22 @@ def analyze_repo(
         manifests_capped = len(selected or []) > MAX_MANIFESTS
 
     report_job_progress(
-        repo_id, job_id, progress_cb, 'fetching_manifests', 35,
+        clean_repo_id, job_id, progress_cb, 'fetching_manifests', 35,
         f'Fetching {len(manifest_paths)} dependency manifest(s)...',
-        uid=uid,
+        uid=safe_uid,
     )
-    manifests = _fetch_manifests(token, owner, repo, resolved_branch, manifest_paths)
+    manifests = _fetch_manifests(token, clean_owner, clean_repo, resolved_branch, manifest_paths)
 
     report_job_progress(
-        repo_id, job_id, progress_cb, 'analyzing', 55,
+        clean_repo_id, job_id, progress_cb, 'analyzing', 55,
         'Analyzing dependency versions, licenses, and advisories...',
-        uid=uid,
+        uid=safe_uid,
     )
     analysis = analyze_repo_dependencies(
         manifests,
         manifests_capped=manifests_capped,
         progress_cb=(
-            lambda pct, st, msg: report_job_progress(repo_id, job_id, progress_cb, st, pct, msg, uid=uid)
+            lambda pct, st, msg: report_job_progress(clean_repo_id, job_id, progress_cb, st, pct, msg, uid=safe_uid)
         ),
     )
     if not isinstance(analysis, dict):
@@ -304,17 +318,17 @@ def analyze_repo(
 
     if include_ai:
         report_job_progress(
-            repo_id, job_id, progress_cb, 'calling_ai', 75,
+            clean_repo_id, job_id, progress_cb, 'calling_ai', 75,
             'Generating AI dependency recommendations...',
-            uid=uid,
+            uid=safe_uid,
         )
         sanitized = _sanitize_dep_health_for_ai(analysis)
-        system, user_prompt = dep_health_summary_prompt(f'{owner}/{repo}', resolved_branch, sanitized)
+        system, user_prompt = dep_health_summary_prompt(f'{clean_owner}/{clean_repo}', resolved_branch, sanitized)
         ai_meta = run_optional_ai_summary(
             True,
             system=system,
             user_prompt=user_prompt,
-            context_label=f'Dependency health ({owner}/{repo})',
+            context_label=f'Dependency health ({clean_owner}/{clean_repo})',
             unavailable_message=_AI_UNAVAILABLE_MESSAGE,
             generate_json_fn=generate_json,
             normalizer=_normalize_dep_ai_summary,
@@ -330,8 +344,8 @@ def analyze_repo(
     consent = consent_meta or {}
     report = sanitize_report_secrets({
         **analysis,
-        'repo': f'{owner}/{repo}',
-        'repoId': repo_id,
+        'repo': f'{clean_owner}/{clean_repo}',
+        'repoId': clean_repo_id,
         'branch': resolved_branch,
         'headSha': head_sha,
         'includeAi': include_ai,
@@ -343,14 +357,18 @@ def analyze_repo(
         'aiConsentVersion': consent.get('version', '') if include_ai else '',
     })
 
-    report_job_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving dependency health report...', uid=uid)
-    db.save_dep_health_report(repo_id, report, uid=uid)
+    report_job_progress(
+        clean_repo_id, job_id, progress_cb, 'saving', 90, 'Saving dependency health report...', uid=safe_uid
+    )
+    db.save_dep_health_report(clean_repo_id, report, uid=safe_uid)
 
     if ai_meta['aiStatus'] != 'unavailable':
         cache_set_json(cache_key, report, DEP_HEALTH_CACHE_TTL)
 
-    report_job_progress(repo_id, job_id, progress_cb, 'done', 100, 'Dependency health analysis complete!', uid=uid)
+    report_job_progress(
+        clean_repo_id, job_id, progress_cb, 'done', 100, 'Dependency health analysis complete!', uid=safe_uid
+    )
     if job_id:
-        db.clear_job_status(repo_id, job_id, uid=uid)
+        db.clear_job_status(clean_repo_id, job_id, uid=safe_uid)
 
     return report

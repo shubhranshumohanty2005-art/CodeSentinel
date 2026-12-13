@@ -1,5 +1,7 @@
 {
   "rules": {
+    ".read": false,
+    ".write": false,
     "job_status": {
       "$uid": {
         "$repoId": {
@@ -14,7 +16,8 @@
       "$repoId": {
         "$uid": {
           ".read": "auth != null && auth.uid === $uid",
-          ".write": "auth != null && auth.uid === $uid"
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.hasChildren(['online', 'lastActive']) && newData.child('online').isBoolean() && newData.child('lastActive').isNumber()"
         }
       }
     }

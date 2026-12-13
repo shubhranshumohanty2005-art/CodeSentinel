@@ -205,7 +205,9 @@ class StreamingAndJobRecoveryTests(TestCase):
             stored = get_job_record('user-owner', 'octo_app', err_job_id)
             self.assertIsNotNone(stored)
             self.assertEqual(stored['status'], 'error')
-            self.assertIn('Simulated mid-scan crash', stored['error'])
+            self.assertEqual(stored['code'], 'INTERNAL_ERROR')
+            self.assertEqual(stored['error'], 'An internal server error occurred.')
+            self.assertNotIn('Simulated mid-scan crash', stored['error'])
 
     def test_all_four_scanners_sse_emit_result_when_ai_fails_and_redact_secrets(self):
         with self.settings(DEBUG=False), \

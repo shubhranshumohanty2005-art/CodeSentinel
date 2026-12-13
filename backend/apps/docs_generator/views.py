@@ -1,28 +1,53 @@
 """Docs Generator views — JSON and SSE streaming endpoints."""
-import uuid
 import logging
+import uuid
 from rest_framework.decorators import api_view, throttle_classes
 from rest_framework.response import Response
 from apps.core import firestore_client as db
 from apps.core import metrics
-from apps.core.streaming import wants_stream, sse_job_response
-from apps.core.throttling import AIGenerationHourlyThrottle, AIGenerationDailyThrottle, IPBurstRateThrottle
+from apps.core.exceptions import sanitize_domain_response, sanitize_error_payload
+from apps.core.streaming import sse_job_response, wants_stream
+from apps.core.throttling import (
+    AIGenerationDailyThrottle,
+    AIGenerationHourlyThrottle,
+    AIGenerationIPHourlyThrottle,
+    IPBurstRateThrottle,
+)
 from apps.core.validation import (
-    parse_repo_full_name,
-    sanitize_repo_path,
-    validate_git_ref,
-    require_ai_consent,
     ConsentRequiredError,
     InputValidationError,
+    parse_enum,
+    parse_repo_full_name,
+    parse_string,
+    reject_unknown_fields,
+    require_ai_consent,
+    sanitize_repo_path,
+    validate_git_ref,
 )
-from apps.core.view_helpers import handle_domain_exception, error_payload_from_exception
+from apps.core.view_helpers import error_payload_from_exception, handle_domain_exception
 from . import services
 
 logger = logging.getLogger(__name__)
 
+_GENERATE_ALLOWED_FIELDS = frozenset({
+    'repo',
+    'mode',
+    'base_ref',
+    'head_ref',
+    'ai_consent',
+    'ai_consent_version',
+    'ai_consent_at',
+})
+_COMMIT_ALLOWED_FIELDS = frozenset({'repo', 'file_path', 'content', 'message'})
+
 
 @api_view(['POST'])
-@throttle_classes([AIGenerationHourlyThrottle, AIGenerationDailyThrottle, IPBurstRateThrottle])
+@throttle_classes([
+    AIGenerationHourlyThrottle,
+    AIGenerationDailyThrottle,
+    AIGenerationIPHourlyThrottle,
+    IPBurstRateThrottle,
+])
 def generate_docs_view(request):
     """
     POST /api/docs/generate/
@@ -33,22 +58,20 @@ def generate_docs_view(request):
     """
     uid = getattr(request, 'user_id', None)
     if not uid:
-        logger.warning("Docs generate: no user_id on request")
+        logger.warning('Docs generate: no user_id on request')
         return Response({'error': 'Not authenticated'}, status=401)
 
     try:
-        require_ai_consent(request.data)
+        data = reject_unknown_fields(request.data, _GENERATE_ALLOWED_FIELDS, allow_empty=False)
+        require_ai_consent(data)
+        mode = parse_enum(data.get('mode'), 'mode', ('readme', 'changelog'), default='readme')
+        owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
+        raw_base = data.get('base_ref')
+        raw_head = data.get('head_ref')
+        base_ref = validate_git_ref(raw_base if raw_base not in (None, '') else 'main~10', 'base_ref')
+        head_ref = validate_git_ref(raw_head if raw_head not in (None, '') else 'main', 'head_ref')
     except ConsentRequiredError as exc:
         return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
-
-    mode = request.data.get('mode', 'readme')
-    if mode not in ('readme', 'changelog'):
-        return Response({'error': 'mode must be "readme" or "changelog"', 'code': 'INVALID_INPUT'}, status=400)
-
-    try:
-        owner, repo_name, repo_id = parse_repo_full_name(request.data.get('repo', ''))
-        base_ref = validate_git_ref(request.data.get('base_ref', 'main~10'), 'base_ref')
-        head_ref = validate_git_ref(request.data.get('head_ref', 'main'), 'head_ref')
     except InputValidationError as exc:
         return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
 
@@ -63,7 +86,7 @@ def generate_docs_view(request):
             status=401,
         )
 
-    job_id = f"docs_{mode}_{uuid.uuid4().hex[:8]}"
+    job_id = f'docs_{mode}_{uuid.uuid4().hex[:8]}'
 
     if wants_stream(request):
         def _worker(emit):
@@ -86,8 +109,9 @@ def generate_docs_view(request):
                 emit('result', {'result': result, 'job_id': job_id})
             except Exception as exc:
                 payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
-                logger.error(f"Docs generation failed (status={status_code}): {exc}")
-                emit('error', {**payload, 'status_code': status_code, 'job_id': job_id})
+                safe_payload = sanitize_error_payload(payload, status_code)
+                logger.error(f'Docs generation failed (status={status_code}): {exc}')
+                emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
 
         return sse_job_response(_worker)
 
@@ -105,8 +129,14 @@ def generate_docs_view(request):
         metrics.increment('analyses')
         return Response({'result': result, 'job_id': job_id})
     except Exception as e:
-        db.update_job_status(repo_id, job_id, 'error', 0, str(e), uid=uid)
-        return handle_domain_exception(e, uid=uid, context='generate_docs')
+        resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='generate_docs'))
+        safe_msg = (
+            resp.data.get('error', 'Docs generation failed.')
+            if isinstance(resp.data, dict)
+            else 'Docs generation failed.'
+        )
+        db.update_job_status(repo_id, job_id, 'error', 0, str(safe_msg), uid=uid)
+        return resp
 
 
 @api_view(['POST'])
@@ -120,13 +150,30 @@ def commit_docs_view(request):
         return Response({'error': 'Not authenticated'}, status=401)
 
     try:
-        owner, repo_name, _ = parse_repo_full_name(request.data.get('repo', ''))
-        file_path = sanitize_repo_path(request.data.get('file_path', 'README.md'), 'file_path')
+        data = reject_unknown_fields(request.data, _COMMIT_ALLOWED_FIELDS, allow_empty=False)
+        owner, repo_name, _ = parse_repo_full_name(data.get('repo', ''))
+        raw_path = data.get('file_path')
+        file_path = sanitize_repo_path(raw_path if raw_path is not None else 'README.md', 'file_path')
+        content = parse_string(
+            data.get('content'),
+            'content',
+            min_len=1,
+            max_len=1_000_000,
+            strip=False,
+            allow_newlines=True,
+        )
+        message = parse_string(
+            data.get('message'),
+            'message',
+            min_len=1,
+            max_len=1000,
+            strip=True,
+            allow_none=True,
+            default='docs: update generated documentation',
+            allow_newlines=True,
+        )
     except InputValidationError as exc:
         return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
-
-    content = request.data.get('content', '')
-    message = request.data.get('message', 'docs: update generated documentation')
 
     token = db.get_github_token(uid)
     if not token:
@@ -143,4 +190,4 @@ def commit_docs_view(request):
         result = services.commit_docs_to_github(token, owner, repo_name, file_path, content, message)
         return Response({'message': 'Docs committed successfully', 'result': result})
     except Exception as e:
-        return handle_domain_exception(e, uid=uid, context='commit_docs')
+        return sanitize_domain_response(handle_domain_exception(e, uid=uid, context='commit_docs'))

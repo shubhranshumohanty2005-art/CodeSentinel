@@ -2,22 +2,10 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Every user document, connected repo, consent log, and analysis report
-    // is strictly isolated under /users/{uid}/** and accessible only by that uid.
-    match /users/{uid} {
-      allow read, write: if request.auth != null && request.auth.uid == uid;
-
-      match /{document=**} {
-        allow read, write: if request.auth != null && request.auth.uid == uid;
-      }
-    }
-
-    // Legacy shared /repos collection is locked down from direct client access.
-    match /repos/{document=**} {
-      allow read, write: if false;
-    }
-
-    // Default deny for any other collection
+    // All Firestore reads and writes are server-mediated through the Django backend
+    // using the Firebase Admin SDK (which bypasses Security Rules).
+    // Direct client access is denied across all collections to prevent token ciphertext
+    // exposure or client-side tampering with consent, scopes, or audit/report records.
     match /{document=**} {
       allow read, write: if false;
     }

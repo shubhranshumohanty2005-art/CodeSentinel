@@ -17,9 +17,22 @@ import sys
 import threading
 import time
 from django.conf import settings
+from apps.ai.guardrails import (
+    AIInvalidOutputError,
+    MAX_PROMPT_CHARS,
+    MAX_SYSTEM_CHARS,
+    clamp_max_tokens,
+    sanitize_ai_json_strings,
+    sanitize_prompt_text,
+)
 from apps.core.redis_client import get_redis
 from apps.core.timing import timed
 from apps.core.usage import get_protective_max_tokens, is_protective_mode, record_ai_call
+from apps.github_integration.url_safety import (
+    ALLOWED_AI_HOSTS,
+    ensure_no_redirect_response,
+    validate_outbound_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -210,11 +223,15 @@ def get_nvidia_model():
         return default_model
     try:
         import requests
+        url = "https://integrate.api.nvidia.com/v1/models"
+        validate_outbound_url(url, allowed_hosts=ALLOWED_AI_HOSTS)
         res = requests.get(
-            "https://integrate.api.nvidia.com/v1/models",
+            url,
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=3,
+            allow_redirects=False,
         )
+        ensure_no_redirect_response(res)
         if res.status_code == 200:
             models = [m['id'] for m in res.json().get('data', [])]
             prefs = [
@@ -239,11 +256,15 @@ def get_groq_model():
         return default_model
     try:
         import requests
+        url = "https://api.groq.com/openai/v1/models"
+        validate_outbound_url(url, allowed_hosts=ALLOWED_AI_HOSTS)
         res = requests.get(
-            "https://api.groq.com/openai/v1/models",
+            url,
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=3,
+            allow_redirects=False,
         )
+        ensure_no_redirect_response(res)
         if res.status_code == 200:
             models = [m['id'] for m in res.json().get('data', [])]
             prefs = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
@@ -263,10 +284,15 @@ def get_gemini_model(api_key):
         return default_model
     try:
         import requests
+        url = "https://generativelanguage.googleapis.com/v1beta/models"
+        validate_outbound_url(url, allowed_hosts=ALLOWED_AI_HOSTS)
         res = requests.get(
-            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+            url,
+            headers={"x-goog-api-key": api_key},
             timeout=3,
+            allow_redirects=False,
         )
+        ensure_no_redirect_response(res)
         if res.status_code == 200:
             models = [m['name'].replace('models/', '') for m in res.json().get('models', [])]
             prefs = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite"]
@@ -280,11 +306,13 @@ def get_gemini_model(api_key):
 
 def _get_nvidia_client(api_key):
     cache_key = ("nvidia", api_key, PROVIDER_TIMEOUT)
+    base_url = "https://integrate.api.nvidia.com/v1"
+    validate_outbound_url(base_url, allowed_hosts=ALLOWED_AI_HOSTS)
     with _client_lock:
         if cache_key not in _sdk_clients:
             from openai import OpenAI
             _sdk_clients[cache_key] = OpenAI(
-                base_url="https://integrate.api.nvidia.com/v1",
+                base_url=base_url,
                 api_key=api_key,
                 timeout=PROVIDER_TIMEOUT,
                 max_retries=0,
@@ -318,12 +346,11 @@ def _get_groq_client(api_key):
 
 
 def _effective_max_tokens(default_limit, max_tokens=None):
-    """Apply protective-mode output token cap when free-tier usage is >= 95%."""
-    if max_tokens is not None:
-        return int(max_tokens)
+    """Enforce output token ceiling and protective-mode cap when free-tier usage is >= 95%."""
+    capped = clamp_max_tokens(default_limit, max_tokens)
     if is_protective_mode():
-        return min(default_limit, get_protective_max_tokens())
-    return default_limit
+        return min(capped, clamp_max_tokens(get_protective_max_tokens()))
+    return capped
 
 
 def _call_nvidia(prompt, system=None, json_mode=False, max_tokens=None):
@@ -446,21 +473,43 @@ def _supports_max_tokens(fn):
         return False
 
 
-def generate(prompt, system=None, json_mode=False, uid=None):  # NOSONAR
+def generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None):  # NOSONAR
     """
     Generate AI response with kill-switch, global daily budget, bounded concurrency,
-    automatic fallback chain, short timeout, circuit breaker, and protective token caps.
+    secret redaction, input/output caps, automatic fallback chain, short timeout,
+    circuit breaker, and protective token caps.
 
     Tries NVIDIA NIM -> Gemini -> Groq in order.
     Returns a dict: { "content": str, "provider": str }
     """
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Prompt must be a non-empty string")
+    if system is not None and not isinstance(system, str):
+        raise ValueError("System prompt must be a string")
+
     _check_kill_switch()
     _consume_daily_budget()
     record_ai_call(uid=uid)
+
+    safe_prompt = sanitize_prompt_text(prompt, max_chars=MAX_PROMPT_CHARS, redact_secrets=True)
+    safe_system = (
+        sanitize_prompt_text(system, max_chars=MAX_SYSTEM_CHARS, redact_secrets=True)
+        if system is not None
+        else None
+    )
+
     protective = is_protective_mode()
     protective_cap = get_protective_max_tokens() if protective else None
+    requested_cap = clamp_max_tokens(max_tokens, max_tokens) if max_tokens is not None else None
+    if protective_cap is not None and requested_cap is not None:
+        effective_cap = min(clamp_max_tokens(protective_cap), requested_cap)
+    elif protective_cap is not None:
+        effective_cap = clamp_max_tokens(protective_cap)
+    else:
+        effective_cap = requested_cap
+
     if protective:
-        logger.info("AI protective mode active (>=95% daily quota); capping max_tokens=%d", protective_cap)
+        logger.info("AI protective mode active (>=95% daily quota); capping max_tokens=%d", effective_cap)
 
     errors = []
     rate_limited_count = 0
@@ -477,15 +526,15 @@ def generate(prompt, system=None, json_mode=False, uid=None):  # NOSONAR
                 logger.info(f"Trying AI provider: {provider_name}")
                 start = time.time()
                 with timed(f'ai_{provider_name}'):
-                    if protective and _supports_max_tokens(provider_fn):
+                    if effective_cap is not None and _supports_max_tokens(provider_fn):
                         content = provider_fn(
-                            prompt,
-                            system=system,
+                            safe_prompt,
+                            system=safe_system,
                             json_mode=json_mode,
-                            max_tokens=protective_cap,
+                            max_tokens=effective_cap,
                         )
                     else:
-                        content = provider_fn(prompt, system=system, json_mode=json_mode)
+                        content = provider_fn(safe_prompt, system=safe_system, json_mode=json_mode)
                 elapsed = time.time() - start
                 logger.info(f"AI provider {provider_name} responded in {elapsed:.2f}s")
                 _reset_circuit(provider_name)
@@ -520,33 +569,37 @@ def generate(prompt, system=None, json_mode=False, uid=None):  # NOSONAR
     raise RuntimeError(f"All AI providers failed: {error_summary}")
 
 
-def generate_json(prompt, system=None, uid=None):
+def generate_json(prompt, system=None, uid=None, max_tokens=None):
     """
-    Convenience wrapper that requests JSON output and parses it.
+    Convenience wrapper that requests JSON output, strictly parses a JSON object,
+    and redacts any secrets before returning.
 
-    Returns: dict with 'data' (parsed JSON), 'provider' (str)
+    Returns: dict with 'data' (parsed JSON dict), 'provider' (str)
     """
     gen_kwargs = {"system": system, "json_mode": True}
     if uid is not None:
         gen_kwargs["uid"] = uid
+    if max_tokens is not None:
+        gen_kwargs["max_tokens"] = max_tokens
     result = generate(prompt, **gen_kwargs)
+    content = result.get("content") or ""
     try:
-        data = json.loads(result["content"])
-    except json.JSONDecodeError:
-        content = result["content"]
+        data = json.loads(content)
+    except (json.JSONDecodeError, TypeError) as exc:
         start = content.find('{')
         end = content.rfind('}') + 1
         if start >= 0 and end > start:
-            data = json.loads(content[start:end])
-        else:
-            start = content.find('[')
-            end = content.rfind(']') + 1
-            if start >= 0 and end > start:
+            try:
                 data = json.loads(content[start:end])
-            else:
-                data = {"raw": content}
+            except (json.JSONDecodeError, TypeError) as inner_exc:
+                raise AIInvalidOutputError("AI provider returned malformed JSON") from inner_exc
+        else:
+            raise AIInvalidOutputError("AI provider did not return a valid JSON object") from exc
+
+    if not isinstance(data, dict):
+        raise AIInvalidOutputError("AI provider JSON response must be an object")
 
     return {
-        "data": data,
+        "data": sanitize_ai_json_strings(data),
         "provider": result["provider"],
     }
