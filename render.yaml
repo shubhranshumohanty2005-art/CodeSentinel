@@ -26,6 +26,8 @@ services:
         value: "2"
       - key: GUNICORN_THREADS
         value: "8"
+      - key: THROTTLE_TRUSTED_PROXIES
+        value: "3"
       - key: FIREBASE_PROJECT_ID
         sync: false  # set manually in Render dashboard (devlog-ai-a07cf)
       - key: FIREBASE_ADMIN_SDK_JSON
