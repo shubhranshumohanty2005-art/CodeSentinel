@@ -6,6 +6,7 @@ from rest_framework.response import Response
 from apps.core import firestore_client as db
 from apps.core import metrics
 from apps.core.exceptions import sanitize_domain_response, sanitize_error_payload
+from apps.core.rate_limit import apply_rate_limit_headers, enforce_rate_limit
 from apps.core.streaming import sse_job_response, wants_stream
 from apps.core.throttling import (
     AIGenerationDailyThrottle,
@@ -25,6 +26,8 @@ from apps.core.view_helpers import error_payload_from_exception, handle_domain_e
 from . import repo_health_agent
 
 logger = logging.getLogger(__name__)
+
+_INTERNAL_ERROR_PAYLOAD = {'error': 'An internal server error occurred.', 'code': 'INTERNAL_ERROR'}
 
 _RUN_ALLOWED_FIELDS = frozenset({
     'repo',
@@ -46,86 +49,119 @@ def run_health_agent_view(request):
     POST /api/agents/repo-health/run/
     Body: { "repo": "owner/name", "ai_consent": true }
     """
-    uid = getattr(request, 'user_id', None)
-    if not uid:
-        return Response({'error': 'Not authenticated'}, status=401)
-
     try:
-        data = reject_unknown_fields(request.data, _RUN_ALLOWED_FIELDS, allow_empty=False)
-        require_ai_consent(data)
-        owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
-    except ConsentRequiredError as exc:
-        return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
-    except InputValidationError as exc:
-        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+        uid = getattr(request, 'user_id', None)
+        if not uid:
+            return Response({'error': 'Not authenticated'}, status=401)
 
-    token = db.get_github_token(uid)
-    if not token:
-        return Response(
-            {
-                'error': 'GitHub token not found. Please sign out and sign in again to re-authorize.',
-                'code': 'GITHUB_TOKEN_MISSING',
-                'reconnect': True,
-            },
-            status=401,
-        )
+        rl_result = enforce_rate_limit(request, 'EXPENSIVE', key_prefix='repo_health_run', user_id=uid)
+        if not rl_result.allowed:
+            return rl_result.error_response
 
-    clean_full = f'{owner}/{repo_name}'
-    job_id = f'health_{uuid.uuid4().hex[:8]}'
+        try:
+            data = reject_unknown_fields(request.data, _RUN_ALLOWED_FIELDS, allow_empty=False)
+            require_ai_consent(data)
+            owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
+        except ConsentRequiredError as exc:
+            response = Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+        except InputValidationError as exc:
+            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
-    if wants_stream(request):
-        def _worker(emit):
-            emit('progress', {
-                'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting health agent...',
-            })
-            try:
-                report = repo_health_agent.run(
-                    clean_full, uid, None,
-                    progress_cb=lambda pct, st, msg: emit('progress', {
-                        'job_id': job_id, 'status': st, 'percent': pct, 'message': msg,
-                    }),
-                )
-                metrics.increment('analyses')
-                emit('result', {'report': report, 'job_id': job_id})
-            except Exception as exc:
-                payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
-                safe_payload = sanitize_error_payload(payload, status_code)
-                logger.error(f'Health agent failed (status={status_code}): {exc}')
-                emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
+        token = db.get_github_token(uid)
+        if not token:
+            response = Response(
+                {
+                    'error': 'GitHub token not found. Please sign out and sign in again to re-authorize.',
+                    'code': 'GITHUB_TOKEN_MISSING',
+                    'reconnect': True,
+                },
+                status=401,
+            )
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
-        return sse_job_response(_worker)
+        clean_full = f'{owner}/{repo_name}'
+        job_id = f'health_{uuid.uuid4().hex[:8]}'
 
-    db.update_job_status(repo_id, job_id, 'queued', 0, 'Starting health agent...', uid=uid)
+        if wants_stream(request):
+            def _worker(emit):
+                emit('progress', {
+                    'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting health agent...',
+                })
+                try:
+                    report = repo_health_agent.run(
+                        clean_full, uid, None,
+                        progress_cb=lambda pct, st, msg: emit('progress', {
+                            'job_id': job_id, 'status': st, 'percent': pct, 'message': msg,
+                        }),
+                    )
+                    metrics.increment('analyses')
+                    emit('result', {'report': report, 'job_id': job_id})
+                except Exception as exc:
+                    payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
+                    safe_payload = sanitize_error_payload(payload, status_code)
+                    logger.error(f'Health agent failed (status={status_code}): {exc}')
+                    emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
 
-    try:
-        report = repo_health_agent.run(clean_full, uid, job_id)
-        metrics.increment('analyses')
-        return Response({'report': report, 'job_id': job_id})
-    except Exception as e:
-        resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='run_health_agent'))
-        safe_msg = (
-            resp.data.get('error', 'Health agent failed.')
-            if isinstance(resp.data, dict)
-            else 'Health agent failed.'
-        )
-        db.update_job_status(repo_id, job_id, 'error', 0, str(safe_msg), uid=uid)
-        return resp
+            response = sse_job_response(_worker)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        db.update_job_status(repo_id, job_id, 'queued', 0, 'Starting health agent...', uid=uid)
+
+        try:
+            report = repo_health_agent.run(clean_full, uid, job_id)
+            metrics.increment('analyses')
+            response = Response({'report': report, 'job_id': job_id})
+            apply_rate_limit_headers(response, rl_result)
+            return response
+        except Exception as e:
+            resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='run_health_agent'))
+            safe_msg = (
+                resp.data.get('error', 'Health agent failed.')
+                if isinstance(resp.data, dict)
+                else 'Health agent failed.'
+            )
+            db.update_job_status(repo_id, job_id, 'error', 0, str(safe_msg), uid=uid)
+            apply_rate_limit_headers(resp, rl_result)
+            return resp
+    except Exception:
+        logger.exception('Unexpected error in run_health_agent_view')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
 
 
 @api_view(['GET'])
 def get_health_report_view(request, repo_id):
     """GET /api/agents/repo-health/report/<repo_id>/"""
-    uid = getattr(request, 'user_id', None)
-    if not uid:
-        return Response({'error': 'Not authenticated'}, status=401)
-
     try:
-        clean_repo_id = validate_repo_id(repo_id)
-    except InputValidationError as exc:
-        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+        uid = getattr(request, 'user_id', None)
+        if not uid:
+            return Response({'error': 'Not authenticated'}, status=401)
 
-    report = db.get_latest_health_report(clean_repo_id, uid=uid)
-    if not report:
-        return Response({'error': 'No health report found'}, status=404)
+        rl_result = enforce_rate_limit(request, 'GLOBAL', key_prefix='repo_health_report', user_id=uid)
+        if not rl_result.allowed:
+            return rl_result.error_response
 
-    return Response({'report': report})
+        try:
+            clean_repo_id = validate_repo_id(repo_id)
+        except InputValidationError as exc:
+            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        report = db.get_latest_health_report(clean_repo_id, uid=uid)
+        if not report:
+            response = Response({'error': 'No health report found'}, status=404)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        response = Response({'report': report})
+        apply_rate_limit_headers(response, rl_result)
+        return response
+    except Exception:
+        logger.exception('Unexpected error in get_health_report_view')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
