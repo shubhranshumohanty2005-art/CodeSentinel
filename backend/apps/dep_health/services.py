@@ -10,6 +10,7 @@ from apps.ai.ai_client import generate_json
 from apps.ai.guardrails import normalize_dep_health_ai_summary
 from apps.ai.prompts.templates import dep_health_summary_prompt
 from apps.core import firestore_client as db
+from apps.core.logging_utils import hash_uid
 from apps.core.redis_client import cache_get_json, cache_set_json, get_redis
 from apps.core.scan_utils import (
     DailyScanRateLimitError,
@@ -136,11 +137,19 @@ def _fetch_manifests(
                     raise
                 except Exception as exc:
                     logger.warning(
-                        f"Failed to fetch manifest {path} for {owner}/{repo}: "
-                        f"{type(exc).__name__}: {redact_line_secrets(str(exc))}"
+                        'Failed to fetch manifest %s for %s/%s (%s)',
+                        path,
+                        owner,
+                        repo,
+                        type(exc).__name__,
                     )
         except FuturesTimeoutError:
-            logger.warning(f"Manifest fetch timed out for {owner}/{repo}; proceeding with {len(manifests)} fetched.")
+            logger.warning(
+                'Manifest fetch timed out for %s/%s; proceeding with %d fetched.',
+                owner,
+                repo,
+                len(manifests),
+            )
 
     return manifests
 
@@ -272,7 +281,14 @@ def analyze_repo(
     )
     cached_report = cache_get_json(cache_key)
     if cached_report is not None:
-        logger.info(f"Dependency health cache hit: {cache_key}")
+        logger.info(
+            'Dependency health cache hit for %s/%s:%s (%s, uid=%s)',
+            clean_owner,
+            clean_repo,
+            cache_branch,
+            head_sha,
+            hash_uid(safe_uid),
+        )
         report_job_progress(
             clean_repo_id, job_id, progress_cb, 'done', 100, 'Dependency health loaded from cache!', uid=safe_uid
         )
