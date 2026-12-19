@@ -30,7 +30,7 @@
 
 | Track | Status | Evidence |
 | --- | --- | --- |
-| **Track 1 — Webhook secret (Render + GitHub)** | `blocked` | `0` GitHub webhooks exist; live `POST /api/github/webhook/` returns `503` (fail-closed, no secret set). `RENDER_API_KEY` missing from env/`.env.ops` and Chrome remote debugging (`DevToolsActivePort`) unavailable for `https://dashboard.render.com`. Did not create GitHub webhook without setting secret on Render first. |
+| **Track 1 — Webhook secret (Render + GitHub)** | `blocked` | Production **stays safe**: `POST /api/github/webhook/` fails closed with `HTTP 503` until `GITHUB_WEBHOOK_SECRET` is configured (`0` GitHub webhooks exist yet). Added one-command script `scripts/finish-webhook.js` (with mocked unit tests in `scripts/finish-webhook.test.mjs`) and `workflow_dispatch`-only `.github/workflows/finish-webhook.yml` so Track 1 completes immediately once `RENDER_API_KEY` is provided. |
 | **Track 2 — 5-min uptime monitoring (no 3rd-party account)** | `done` | Added `.github/workflows/uptime.yml` (PR `#54`, merged `cf03f36`, cron `*/5 * * * *` + `workflow_dispatch`, checks `/api/health?deep=true` with `20s` timeout & `2` retries for `"healthy"`, opens/updates `outage` issue on `2` consecutive failed runs, auto-closes on recovery). Verified `workflow_dispatch` run `50496784862` passed (`success`). Existing 3 UptimeRobot monitors remain live at `https://stats.uptimerobot.com/hn7iVIOolF`. |
 | **Track 3 — GCP Web API key restriction + Alert `#1`** | `done` | Enabled `apikeys.googleapis.com`, backed up prior restrictions (without `keyString`) to gitignored `.env.ops-gcp-rollback.json`, and restricted key `projects/871560129948/locations/global/keys/db8f94dc-6595-4635-80b8-207d547c4d3a` to referrers `https://code-sentinel-seven.vercel.app/*` & `http://localhost:5173/*` and APIs `identitytoolkit.googleapis.com`, `securetoken.googleapis.com`, `firebasedatabase.googleapis.com` (`--no-check-existing-usage`). Verified Vercel & localhost accepted (`400 INVALID_CUSTOM_TOKEN`), `evil.example` blocked (`403 PERMISSION_DENIED` on Identity Toolkit and `securetoken`), live `signInWithCustomToken` `200`, direct Firestore API call blocked (`403 PERMISSION_DENIED`). Dismissed GitHub Secret Scanning Alert `#1` (`used_in_tests`); **`0` open secret scanning alerts**. |
 | **Track 4 — Cloudflare edge rate-limit rule** | `skipped` | No `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ZONE_ID`, and the backend uses Render's shared `codesentinel-1-w52d.onrender.com` origin (`Server: cloudflare`, `CF-RAY` present, `x-render-origin-server: gunicorn`) rather than a user-owned Cloudflare-proxied zone. |
@@ -104,9 +104,11 @@ GitHub Secret Scanning Alert `#1` was resolved as `used_in_tests` at `2026-12-19
 
 ## 4. Remaining Blocked Track
 
-| Track | Missing Credential / Access | Exact Action Needed |
+| Track | Missing Credential | How to Finish (Single Command or Workflow) |
 | --- | --- | --- |
-| Track 1 (Webhook) | `RENDER_API_KEY` (and optional `RENDER_SERVICE_ID`) or Chrome remote debugging | Either add `RENDER_API_KEY` to gitignored `.env.ops` (Render Dashboard -> **Account Settings** -> **API Keys** -> Create API key named `codesentinel-ops`), or enable Chrome remote debugging (`chrome://inspect/#remote-debugging`) while signed in to `https://dashboard.render.com`. |
+| Track 1 (Webhook) | `RENDER_API_KEY` | **Local one-liner:** `RENDER_API_KEY=... node scripts/finish-webhook.js` *(also reads from gitignored `.env.ops`, masks all output, uses single-variable Render `PUT`, verifies `202`/`401` + `2xx` delivery + rate limits, and removes `RENDER_API_KEY` from `.env.ops` on success).* **Or GitHub UI:** add repository secrets `RENDER_API_KEY` and `GH_ADMIN_TOKEN`, then run `.github/workflows/finish-webhook.yml` via **Actions → Finish Webhook Setup → Run workflow**. |
+
+*Note: Until `GITHUB_WEBHOOK_SECRET` is set, the backend webhook endpoint fails closed with `HTTP 503`, so production remains protected from forged or unsigned webhook payloads.*
 
 ---
 
