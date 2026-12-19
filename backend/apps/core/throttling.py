@@ -426,18 +426,37 @@ class PublicEndpointRateLimitMiddleware:
         _AtomicFixedWindowCounter.clear()
 
     @staticmethod
-    def _rate_limit_response(wait_sec):
+    def _parse_rate_limit(rate_str, default_rate='10/min'):
+        try:
+            num_str, period = (rate_str or default_rate).split('/', 1)
+            limit = int(num_str)
+            duration = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[period[0]]
+            return limit, duration
+        except Exception:
+            num_str, period = default_rate.split('/', 1)
+            return int(num_str), {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[period[0]]
+
+    @staticmethod
+    def _rate_limit_response(wait_sec, *, limit=None, remaining=0, reset=None):
+        safe_wait = max(1, int(wait_sec))
         response = JsonResponse(
             {
                 'error': True,
                 'code': 'RATE_LIMITED',
-                'message': f'Rate limit exceeded. Try again in {wait_sec} seconds.',
-                'retry_after': wait_sec,
+                'message': f'Rate limit exceeded. Try again in {safe_wait} seconds.',
+                'retry_after': safe_wait,
+                'retryAfter': safe_wait,
                 'status_code': 429,
             },
             status=429,
         )
-        response['Retry-After'] = str(wait_sec)
+        response['Retry-After'] = str(safe_wait)
+        if limit is not None:
+            response['X-RateLimit-Limit'] = str(max(0, int(limit)))
+            response['X-RateLimit-Remaining'] = str(max(0, int(remaining)))
+            response['X-RateLimit-Reset'] = str(
+                int(reset if reset is not None else time.time() + safe_wait)
+            )
         return response
 
     def _get_client_ip(self, request):
@@ -471,7 +490,8 @@ class PublicEndpointRateLimitMiddleware:
                         default_rate='10/min',
                     )
                     if not allowed_tok:
-                        return self._rate_limit_response(wait_tok)
+                        tok_limit, _ = self._parse_rate_limit(rate, '10/min')
+                        return self._rate_limit_response(wait_tok, limit=tok_limit, remaining=0)
                     nat_rate = os.getenv('AUTH_SESSION_NAT_RATE_LIMIT', '40/min')
                     allowed_nat, wait_nat = _AtomicFixedWindowCounter.allow(
                         'auth_session_nat',
@@ -480,7 +500,8 @@ class PublicEndpointRateLimitMiddleware:
                         default_rate='40/min',
                     )
                     if not allowed_nat:
-                        return self._rate_limit_response(wait_nat)
+                        nat_limit, _ = self._parse_rate_limit(nat_rate, '40/min')
+                        return self._rate_limit_response(wait_nat, limit=nat_limit, remaining=0)
                 else:
                     allowed_anon, wait_anon = _AtomicFixedWindowCounter.allow(
                         'auth_session_anon',
@@ -489,7 +510,8 @@ class PublicEndpointRateLimitMiddleware:
                         default_rate='10/min',
                     )
                     if not allowed_anon:
-                        return self._rate_limit_response(wait_anon)
+                        anon_limit, _ = self._parse_rate_limit(rate, '10/min')
+                        return self._rate_limit_response(wait_anon, limit=anon_limit, remaining=0)
                 return self.get_response(request)
 
             if scope == 'csp_report':
@@ -501,17 +523,52 @@ class PublicEndpointRateLimitMiddleware:
                     default_rate='30/min',
                 )
                 if not allowed:
-                    return self._rate_limit_response(wait_sec)
+                    csp_limit, _ = self._parse_rate_limit(rate, '30/min')
+                    return self._rate_limit_response(wait_sec, limit=csp_limit, remaining=0)
                 return self.get_response(request)
 
             try:
                 throttle = _PublicEndpointIPThrottle(scope, rate)
                 if not throttle.allow_request(request, None):
                     wait_sec = max(1, int(throttle.wait() or 60))
-                    return self._rate_limit_response(wait_sec)
+                    pub_limit, _ = self._parse_rate_limit(rate, '60/min')
+                    return self._rate_limit_response(wait_sec, limit=pub_limit, remaining=0)
             except Exception as exc:
                 logger.warning('Public rate limit check failed open (scope=%s): %s', scope, type(exc).__name__)
         return self.get_response(request)
+
+
+class GlobalApiRateLimitMiddleware:
+    """
+    Apply the GLOBAL sliding-window limit (RL_GLOBAL_PER_MIN, default 100/min)
+    to /api/* routes without a stricter dedicated middleware policy, attaching
+    X-RateLimit-* headers and returning 429 JSON cleanly when exceeded.
+    """
+
+    _DEDICATED_PATHS = frozenset({
+        '/api/auth/session',
+        '/api/csp-report',
+        '/api/status',
+        '/api/health',
+        '/api/github/webhook',
+    })
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        path = request.path.rstrip('/')
+        if not path.startswith('/api/') or path in self._DEDICATED_PATHS:
+            return self.get_response(request)
+
+        from apps.core.rate_limit import apply_rate_limit_headers, enforce_rate_limit
+
+        result = enforce_rate_limit(request, 'GLOBAL', key_prefix='global_api')
+        if not result.allowed:
+            return result.error_response
+
+        response = self.get_response(request)
+        return apply_rate_limit_headers(response, result)
 
 
 # Backwards-compatible alias kept for any existing imports
