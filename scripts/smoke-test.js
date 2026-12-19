@@ -195,7 +195,7 @@ async function main() {
     const sseHeaders = {
       ...authHeaders,
       'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
+      Accept: 'text/event-stream, application/json',
     };
 
     try {
