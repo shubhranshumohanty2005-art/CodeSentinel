@@ -84,6 +84,33 @@ test('Firestore locks down all direct client reads and writes (server-mediated A
   await assertFails(aliceDb.doc('other_collection/doc1').set({ ok: true }));
 });
 
+test('Firestore denies unauthenticated and cross-user/own-user reads and writes across standard paths', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.doc('users/alice').set({ githubLogin: 'alice' });
+    await db.doc('users/bob').set({ githubLogin: 'bob' });
+    await db.doc('repos/r1').set({ fullName: 'octo/r1' });
+    await db.doc('other/doc').set({ value: 'secret' });
+  });
+
+  const aliceDb = testEnv.authenticatedContext('alice').firestore();
+  const anonDb = testEnv.unauthenticatedContext().firestore();
+
+  // Unauthenticated read & write denied on /users/alice, /repos/r1, /other/doc
+  await assertFails(anonDb.doc('users/alice').get());
+  await assertFails(anonDb.doc('users/alice').set({ hacked: true }));
+  await assertFails(anonDb.doc('repos/r1').get());
+  await assertFails(anonDb.doc('repos/r1').set({ hacked: true }));
+  await assertFails(anonDb.doc('other/doc').get());
+  await assertFails(anonDb.doc('other/doc').set({ hacked: true }));
+
+  // Authenticated User A (alice) read & write denied on /users/alice and /users/bob
+  await assertFails(aliceDb.doc('users/alice').get());
+  await assertFails(aliceDb.doc('users/alice').set({ updated: true }));
+  await assertFails(aliceDb.doc('users/bob').get());
+  await assertFails(aliceDb.doc('users/bob').set({ hacked: true }));
+});
+
 test('RTDB enforces owner read-only job_status and denies all presence and other client paths', async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const rtdb = ctx.database();
@@ -114,4 +141,42 @@ test('RTDB enforces owner read-only job_status and denies all presence and other
   await assertFails(anonRtdb.ref('presence/octo_app/alice').get());
   await assertFails(aliceRtdb.ref('/').get());
   await assertFails(aliceRtdb.ref('unknown_root/item').set({ ok: true }));
+});
+
+test('RTDB denies unauthenticated access everywhere and enforces strict per-user read-only job_status', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const rtdb = ctx.database();
+    await rtdb.ref('job_status/alice/repo1/job1').set({ status: 'running', percent: 40 });
+    await rtdb.ref('job_status/bob/repo1/job1').set({ status: 'running', percent: 70 });
+    await rtdb.ref('presence/repo1/alice').set({ online: true });
+    await rtdb.ref('other/path').set({ secret: true });
+  });
+
+  const aliceRtdb = testEnv.authenticatedContext('alice').database();
+  const anonRtdb = testEnv.unauthenticatedContext().database();
+
+  // Unauthenticated read & write denied on job_status, presence, and root
+  await assertFails(anonRtdb.ref('job_status/alice/repo1/job1').get());
+  await assertFails(anonRtdb.ref('job_status/alice/repo1/job1').set({ status: 'forged' }));
+  await assertFails(anonRtdb.ref('presence/repo1/alice').get());
+  await assertFails(anonRtdb.ref('presence/repo1/alice').set({ online: false }));
+  await assertFails(anonRtdb.ref('/').get());
+  await assertFails(anonRtdb.ref('/').set({ wiped: true }));
+
+  // Authenticated User A can read own job_status, cannot write to it or nested child
+  await assertSucceeds(aliceRtdb.ref('job_status/alice/repo1/job1').get());
+  await assertFails(aliceRtdb.ref('job_status/alice/repo1/job1').set({ status: 'forged' }));
+  await assertFails(aliceRtdb.ref('job_status/alice/repo1/job1/status').set('forged'));
+
+  // Authenticated User A cannot read or write User B's job_status
+  await assertFails(aliceRtdb.ref('job_status/bob/repo1/job1').get());
+  await assertFails(aliceRtdb.ref('job_status/bob/repo1/job1').set({ status: 'forged' }));
+
+  // Authenticated User A cannot read or write any other RTDB path
+  await assertFails(aliceRtdb.ref('presence/repo1/alice').get());
+  await assertFails(aliceRtdb.ref('presence/repo1/alice').set({ online: false }));
+  await assertFails(aliceRtdb.ref('/').get());
+  await assertFails(aliceRtdb.ref('/').set({ wiped: true }));
+  await assertFails(aliceRtdb.ref('other/path').get());
+  await assertFails(aliceRtdb.ref('other/path').set({ tampered: true }));
 });
