@@ -1,0 +1,453 @@
+"""Unit tests for the shared sliding-window rate-limit core, middleware, and settings wiring."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import runpy
+from unittest.mock import MagicMock, patch
+
+from django.http import JsonResponse
+from django.test import RequestFactory, TestCase
+
+from apps.core import rate_limit
+from apps.core.rate_limit import (
+    LIMITER_CONFIGS,
+    RateLimitReset,
+    RateLimitResult,
+    TierConfig,
+    apply_rate_limit_headers,
+    enforceRateLimit,
+    enforce_rate_limit,
+    getClientIp,
+    get_client_ip,
+    get_tier_config,
+    rateLimitResponse,
+    rate_limit_response,
+    reset_local_state,
+)
+from apps.core.throttling import GlobalApiRateLimitMiddleware, PublicEndpointRateLimitMiddleware
+
+SETTINGS_PATH = Path(__file__).resolve().parents[2] / 'codesentinel' / 'settings.py'
+
+
+class FakeSortedSetPipeline:
+    """In-memory Redis sorted-set pipeline simulating ZREMRANGEBYSCORE/ZADD/ZCARD/PEXPIRE."""
+
+    def __init__(self, store: dict[str, dict[str, int]]):
+        self._store = store
+        self._ops: list[tuple] = []
+
+    def zremrangebyscore(self, key: str, min_score, max_score):
+        self._ops.append(('zremrangebyscore', key, min_score, max_score))
+        return self
+
+    def zadd(self, key: str, mapping: dict[str, int]):
+        self._ops.append(('zadd', key, mapping))
+        return self
+
+    def zcard(self, key: str):
+        self._ops.append(('zcard', key))
+        return self
+
+    def pexpire(self, key: str, ttl_ms: int):
+        self._ops.append(('pexpire', key, ttl_ms))
+        return self
+
+    def execute(self):
+        results = []
+        for op in self._ops:
+            name = op[0]
+            if name == 'zremrangebyscore':
+                _, key, _, max_score = op
+                zset = self._store.setdefault(key, {})
+                max_val = float(max_score)
+                to_del = [m for m, s in zset.items() if float(s) <= max_val]
+                for m in to_del:
+                    zset.pop(m, None)
+                results.append(len(to_del))
+            elif name == 'zadd':
+                _, key, mapping = op
+                zset = self._store.setdefault(key, {})
+                added = 0
+                for member, score in mapping.items():
+                    if member not in zset:
+                        added += 1
+                    zset[member] = int(score)
+                results.append(added)
+            elif name == 'zcard':
+                _, key = op
+                results.append(len(self._store.get(key, {})))
+            elif name == 'pexpire':
+                results.append(1)
+        self._ops.clear()
+        return results
+
+
+class FakeRedisClient:
+    """Minimal fake Redis client exposing pipeline() and tracking keys."""
+
+    def __init__(self):
+        self.store: dict[str, dict[str, int]] = {}
+
+    def pipeline(self, transaction: bool = True):
+        return FakeSortedSetPipeline(self.store)
+
+
+class SlidingWindowTierTests(TestCase):
+    """Verify exact defaults, sliding-window enforcement, 429 JSON shape, and headers for all 5 tiers."""
+
+    def setUp(self):
+        reset_local_state()
+        self.rf = RequestFactory()
+        self.fake_redis = FakeRedisClient()
+
+    def tearDown(self):
+        reset_local_state()
+
+    def _clean_rl_env(self):
+        return {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+
+    def test_tier_defaults_and_exports(self):
+        with patch.dict(os.environ, self._clean_rl_env(), clear=True):
+            self.assertEqual(get_tier_config('GLOBAL').limit, 100)
+            self.assertEqual(get_tier_config('AUTH').limit, 5)
+            self.assertEqual(get_tier_config('EXPENSIVE').limit, 8)
+            self.assertEqual(get_tier_config('EXPENSIVE').daily_user_limit, 100)
+            self.assertEqual(get_tier_config('PUBLIC').limit, 60)
+            self.assertEqual(get_tier_config('WEBHOOK').limit, 30)
+
+            self.assertFalse(get_tier_config('GLOBAL').fail_closed)
+            self.assertFalse(get_tier_config('PUBLIC').fail_closed)
+            self.assertFalse(get_tier_config('WEBHOOK').fail_closed)
+            self.assertTrue(get_tier_config('AUTH').fail_closed)
+            self.assertTrue(get_tier_config('EXPENSIVE').fail_closed)
+
+        self.assertIsInstance(LIMITER_CONFIGS['AUTH'], TierConfig)
+        self.assertIs(getClientIp, get_client_ip)
+        self.assertIs(enforceRateLimit, enforce_rate_limit)
+        self.assertIs(rateLimitResponse, rate_limit_response)
+        with self.assertRaises(ValueError):
+            get_tier_config('UNKNOWN_TIER')
+
+    def test_all_five_tiers_enforce_exact_default_limits_and_429_shape(self):
+        cases = [
+            ('GLOBAL', 100, '198.51.100.1'),
+            ('AUTH', 5, '198.51.100.2'),
+            ('EXPENSIVE', 8, '198.51.100.3'),
+            ('PUBLIC', 60, '198.51.100.4'),
+            ('WEBHOOK', 30, '198.51.100.5'),
+        ]
+        with patch.dict(os.environ, self._clean_rl_env(), clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
+            for tier, expected_limit, ip in cases:
+                req = self.rf.post('/api/test/', REMOTE_ADDR=ip)
+                for idx in range(expected_limit):
+                    res = enforce_rate_limit(req, tier, key_prefix=f't_{tier.lower()}')
+                    self.assertTrue(res.allowed, f'{tier} blocked early at request {idx + 1}')
+                    self.assertEqual(res.backend, 'redis')
+                    self.assertEqual(res.limit, expected_limit)
+                    self.assertEqual(res.remaining, expected_limit - (idx + 1))
+                    self.assertIsNone(res.error_response)
+
+                blocked = enforce_rate_limit(req, tier, key_prefix=f't_{tier.lower()}')
+                self.assertFalse(blocked.allowed, f'{tier} failed to block at {expected_limit + 1}')
+                self.assertEqual(blocked.remaining, 0)
+                self.assertGreaterEqual(blocked.retry_after, 1)
+                resp = blocked.error_response
+                self.assertIsNotNone(resp)
+                self.assertEqual(resp.status_code, 429)
+                body = json.loads(resp.content)
+                self.assertEqual(body['error'], 'Too many requests')
+                self.assertIsInstance(body['retryAfter'], int)
+                self.assertEqual(body['retryAfter'], int(resp['Retry-After']))
+                self.assertEqual(resp['X-RateLimit-Limit'], str(expected_limit))
+                self.assertEqual(resp['X-RateLimit-Remaining'], '0')
+                self.assertEqual(resp['X-RateLimit-Reset'], str(blocked.reset))
+
+    def test_sliding_window_expires_old_entries(self):
+        req = self.rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.55')
+        with patch.dict(os.environ, self._clean_rl_env(), clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis):
+            with patch('apps.core.rate_limit.time.time', return_value=1000.0):
+                for _ in range(5):
+                    self.assertTrue(enforce_rate_limit(req, 'AUTH', 'login').allowed)
+                self.assertFalse(enforce_rate_limit(req, 'AUTH', 'login').allowed)
+
+            # Advance just past the 60s sliding window
+            with patch('apps.core.rate_limit.time.time', return_value=1061.0):
+                allowed_again = enforce_rate_limit(req, 'AUTH', 'login')
+                self.assertTrue(allowed_again.allowed)
+                self.assertEqual(allowed_again.remaining, 4)
+
+    def test_expensive_daily_user_cap_enforced_across_routes_and_hashed(self):
+        env = {**self._clean_rl_env(), 'RL_EXPENSIVE_PER_MIN': '10', 'RL_EXPENSIVE_DAILY_PER_USER': '3'}
+        req_a = self.rf.post('/api/pr-review/analyze/', REMOTE_ADDR='198.51.100.10')
+        req_b = self.rf.post('/api/docs/generate/', REMOTE_ADDR='198.51.100.11')
+        raw_uid_a = 'secret-firebase-uid-alpha'
+        raw_uid_b = 'secret-firebase-uid-beta'
+
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
+            self.assertTrue(enforce_rate_limit(req_a, 'EXPENSIVE', 'pr_review', user_id=raw_uid_a).allowed)
+            self.assertTrue(enforce_rate_limit(req_a, 'EXPENSIVE', 'docs_gen', user_id=raw_uid_a).allowed)
+            self.assertTrue(enforce_rate_limit(req_a, 'EXPENSIVE', 'bug_triage', user_id=raw_uid_a).allowed)
+
+            blocked = enforce_rate_limit(req_a, 'EXPENSIVE', 'security_scan', user_id=raw_uid_a)
+            self.assertFalse(blocked.allowed)
+            self.assertEqual(blocked.error_response.status_code, 429)
+            self.assertEqual(blocked.limit, 3)
+
+            # Different user is unaffected
+            other_user = enforce_rate_limit(req_b, 'EXPENSIVE', 'docs_gen', user_id=raw_uid_b)
+            self.assertTrue(other_user.allowed)
+
+        # Raw UIDs must never appear in Redis keys
+        keys_joined = ' '.join(self.fake_redis.store.keys())
+        self.assertNotIn(raw_uid_a, keys_joined)
+        self.assertNotIn(raw_uid_b, keys_joined)
+
+    def test_auth_tier_hashes_extra_key_and_separates_accounts(self):
+        env = {**self._clean_rl_env(), 'RL_AUTH_PER_MIN': '2'}
+        req = self.rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.20')
+        raw_secret = 'alice@example.com-secret-token'
+
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
+            self.assertTrue(enforce_rate_limit(req, 'AUTH', 'session', extra_key=raw_secret).allowed)
+            self.assertTrue(enforce_rate_limit(req, 'AUTH', 'session', extra_key=raw_secret).allowed)
+            self.assertFalse(enforce_rate_limit(req, 'AUTH', 'session', extra_key=raw_secret).allowed)
+            self.assertTrue(enforce_rate_limit(req, 'AUTH', 'session', extra_key='bob@example.com').allowed)
+
+        keys_joined = ' '.join(self.fake_redis.store.keys())
+        self.assertNotIn(raw_secret, keys_joined)
+        self.assertNotIn('alice@example.com', keys_joined)
+        self.assertNotIn('bob@example.com', keys_joined)
+
+    def test_apply_rate_limit_headers_and_reset_helper(self):
+        res = RateLimitResult(
+            allowed=True,
+            limit=60,
+            remaining=42,
+            reset=1700000060,
+            retry_after=0,
+            tier='PUBLIC',
+            backend='redis',
+        )
+        http_resp = apply_rate_limit_headers(JsonResponse({'ok': True}), res)
+        self.assertEqual(http_resp['X-RateLimit-Limit'], '60')
+        self.assertEqual(http_resp['X-RateLimit-Remaining'], '42')
+        self.assertEqual(http_resp['X-RateLimit-Reset'], '1700000060')
+
+        rate_limit._local_state['dummy'] = [1.0]
+        with RateLimitReset():
+            self.assertEqual(rate_limit._local_state, {})
+
+
+class UpstashRestAndFailurePolicyTests(TestCase):
+    """Verify Upstash HTTPS pipeline contract, TLS verification, timeout, fail-open, and fail-closed."""
+
+    def setUp(self):
+        reset_local_state()
+        self.rf = RequestFactory()
+
+    def test_upstash_rest_https_pipeline_enforces_tls_and_timeout(self):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = [
+            {'result': 0},
+            {'result': 1},
+            {'result': 3},
+            {'result': 1},
+        ]
+        env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith('RL_')},
+            'UPSTASH_REDIS_REST_URL': 'https://demo-123.upstash.io/',
+            'UPSTASH_REDIS_REST_TOKEN': 'upstash-test-token',
+            'RL_PUBLIC_PER_MIN': '10',
+        }
+        req = self.rf.get('/api/status', REMOTE_ADDR='198.51.100.30')
+
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.rate_limit.requests.post', return_value=mock_resp) as mock_post:
+            result = enforce_rate_limit(req, 'PUBLIC', 'status')
+
+        self.assertTrue(result.allowed)
+        self.assertEqual(result.backend, 'upstash_rest')
+        self.assertEqual(result.remaining, 7)
+        mock_post.assert_called_once()
+        args, kwargs = mock_post.call_args
+        self.assertEqual(args[0], 'https://demo-123.upstash.io/pipeline')
+        self.assertEqual(kwargs['verify'], True)
+        self.assertEqual(kwargs['timeout'], 2.0)
+        self.assertEqual(kwargs['allow_redirects'], False)
+        self.assertEqual(kwargs['headers']['Authorization'], 'Bearer upstash-test-token')
+        commands = kwargs['json']
+        self.assertEqual([cmd[0] for cmd in commands], ['ZREMRANGEBYSCORE', 'ZADD', 'ZCARD', 'PEXPIRE'])
+
+    def test_upstash_rejects_insecure_http_url(self):
+        env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith('RL_')},
+            'UPSTASH_REDIS_REST_URL': 'http://insecure.upstash.io',
+            'UPSTASH_REDIS_REST_TOKEN': 'tok',
+        }
+        req = self.rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.31')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.rate_limit.requests.post') as mock_post, \
+             self.assertLogs('apps.core.rate_limit', level='ERROR'):
+            res = enforce_rate_limit(req, 'AUTH', 'session')
+
+        mock_post.assert_not_called()
+        self.assertFalse(res.allowed)
+        self.assertEqual(res.backend, 'fail_closed')
+        self.assertEqual(res.error_response.status_code, 503)
+
+    def test_fail_open_on_public_global_webhook_when_redis_raises(self):
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+        req = self.rf.get('/api/repos', REMOTE_ADDR='198.51.100.40')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('redis down')):
+            for tier in ('PUBLIC', 'GLOBAL', 'WEBHOOK'):
+                with self.assertLogs('apps.core.rate_limit', level='WARNING'):
+                    res = enforce_rate_limit(req, tier, f'open_{tier.lower()}')
+                self.assertTrue(res.allowed, f'{tier} must fail open')
+                self.assertEqual(res.backend, 'fail_open')
+                self.assertIsNone(res.error_response)
+
+    def test_fail_closed_503_on_auth_and_expensive_when_store_raises(self):
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+        req = self.rf.post('/api/pr-review/analyze/', REMOTE_ADDR='198.51.100.41')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('redis down')):
+            for tier in ('AUTH', 'EXPENSIVE'):
+                with self.assertLogs('apps.core.rate_limit', level='ERROR'):
+                    res = enforce_rate_limit(req, tier, f'closed_{tier.lower()}')
+                self.assertFalse(res.allowed, f'{tier} must fail closed')
+                self.assertEqual(res.backend, 'fail_closed')
+                resp = res.error_response
+                self.assertEqual(resp.status_code, 503)
+                body = json.loads(resp.content)
+                self.assertEqual(body, {'error': 'Rate limit service temporarily unavailable', 'retryAfter': 5})
+                self.assertEqual(resp['Retry-After'], '5')
+                self.assertIn('X-RateLimit-Limit', resp)
+                self.assertEqual(resp['X-RateLimit-Remaining'], '0')
+                self.assertIn('X-RateLimit-Reset', resp)
+
+        # Also verify fail-closed when Upstash REST raises a timeout
+        upstash_env = {
+            **env,
+            'UPSTASH_REDIS_REST_URL': 'https://demo-123.upstash.io',
+            'UPSTASH_REDIS_REST_TOKEN': 'tok',
+        }
+        with patch.dict(os.environ, upstash_env, clear=True), \
+             patch('apps.core.rate_limit.requests.post', side_effect=TimeoutError('timeout')), \
+             self.assertLogs('apps.core.rate_limit', level='ERROR'):
+            res_u = enforce_rate_limit(req, 'AUTH', 'upstash_timeout')
+        self.assertFalse(res_u.allowed)
+        self.assertEqual(res_u.backend, 'fail_closed')
+        self.assertEqual(res_u.error_response.status_code, 503)
+
+
+class ClientIpAndMiddlewareAndSettingsTests(TestCase):
+    """Verify trusted-proxy IP resolution, GlobalApiRateLimitMiddleware, and settings.py wiring."""
+
+    def setUp(self):
+        self.rf = RequestFactory()
+        self.fake_redis = FakeRedisClient()
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+
+    def test_get_client_ip_resists_spoofed_xff(self):
+        # Untrusted direct peer -> ignores XFF & CF headers completely
+        untrusted = self.rf.get(
+            '/api/repos',
+            REMOTE_ADDR='203.0.113.9',
+            HTTP_X_FORWARDED_FOR='1.2.3.4, 198.51.100.77, 172.71.0.1, 10.0.0.1',
+            HTTP_CF_CONNECTING_IP='198.51.100.77',
+            HTTP_CF_RAY='abc-BOM',
+        )
+        with self.settings(DEBUG=False, THROTTLE_TRUSTED_PROXIES=3):
+            self.assertEqual(get_client_ip(untrusted), '203.0.113.9')
+
+        # Trusted proxy peer -> ignores spoofed leftmost XFF, uses right-indexed hop
+        trusted = self.rf.get(
+            '/api/repos',
+            REMOTE_ADDR='10.0.0.5',
+            HTTP_X_FORWARDED_FOR='9.9.9.9, 198.51.100.88, 172.71.0.2, 10.0.0.5',
+        )
+        with self.settings(DEBUG=False, THROTTLE_TRUSTED_PROXIES=3):
+            self.assertEqual(get_client_ip(trusted), '198.51.100.88')
+
+    def test_global_api_middleware_attaches_headers_blocks_and_skips_dedicated_paths(self):
+        mw = GlobalApiRateLimitMiddleware(lambda r: JsonResponse({'ok': True}))
+        env = {**os.environ, 'RL_GLOBAL_PER_MIN': '2'}
+        env.pop('UPSTASH_REDIS_REST_URL', None)
+        env.pop('UPSTASH_REDIS_REST_TOKEN', None)
+
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis):
+            # Dedicated paths are skipped (no global headers added)
+            health_resp = mw(self.rf.get('/api/health', REMOTE_ADDR='198.51.100.70'))
+            self.assertEqual(health_resp.status_code, 200)
+            self.assertNotIn('X-RateLimit-Limit', health_resp)
+
+            # Regular /api/* route gets headers and 429 on 3rd request
+            req = self.rf.get('/api/repos', REMOTE_ADDR='198.51.100.71')
+            r1 = mw(req)
+            r2 = mw(req)
+            r3 = mw(req)
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r1['X-RateLimit-Limit'], '2')
+            self.assertEqual(r1['X-RateLimit-Remaining'], '1')
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2['X-RateLimit-Remaining'], '0')
+            self.assertEqual(r3.status_code, 429)
+            self.assertIn('Retry-After', r3)
+            self.assertEqual(json.loads(r3.content)['error'], 'Too many requests')
+
+    def test_settings_expose_headers_allowed_origin_and_max_body_bytes(self):
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ('MAX_BODY_BYTES', 'DATA_UPLOAD_MAX_MEMORY_SIZE', 'FILE_UPLOAD_MAX_MEMORY_SIZE',
+                         'ALLOWED_ORIGIN', 'CORS_ALLOWED_ORIGINS')
+        }
+        with patch.dict(os.environ, {**clean_env, 'DJANGO_DEBUG': 'False'}, clear=True), \
+             patch('dotenv.load_dotenv', return_value=False):
+            cfg = runpy.run_path(str(SETTINGS_PATH))
+
+        for header in ('X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset'):
+            self.assertIn(header, cfg['CORS_EXPOSE_HEADERS'])
+        self.assertEqual(cfg['MAX_BODY_BYTES'], 1048576)
+        self.assertEqual(cfg['DATA_UPLOAD_MAX_MEMORY_SIZE'], 1048576)
+        self.assertEqual(cfg['FILE_UPLOAD_MAX_MEMORY_SIZE'], 1048576)
+        self.assertEqual(cfg['ALLOWED_ORIGIN'], 'https://code-sentinel-seven.vercel.app')
+        self.assertEqual(cfg['CORS_ALLOWED_ORIGINS'], ['https://code-sentinel-seven.vercel.app'])
+
+        # Explicit DATA_UPLOAD_MAX_MEMORY_SIZE override still works, and wildcard ALLOWED_ORIGIN is rejected
+        override_env = {
+            **clean_env,
+            'DJANGO_DEBUG': 'False',
+            'MAX_BODY_BYTES': '524288',
+            'DATA_UPLOAD_MAX_MEMORY_SIZE': '2097152',
+            'ALLOWED_ORIGIN': 'https://*.evil.example',
+        }
+        with patch.dict(os.environ, override_env, clear=True), \
+             patch('dotenv.load_dotenv', return_value=False):
+            cfg_override = runpy.run_path(str(SETTINGS_PATH))
+
+        self.assertEqual(cfg_override['MAX_BODY_BYTES'], 524288)
+        self.assertEqual(cfg_override['DATA_UPLOAD_MAX_MEMORY_SIZE'], 2097152)
+        self.assertEqual(cfg_override['FILE_UPLOAD_MAX_MEMORY_SIZE'], 524288)
+        self.assertEqual(cfg_override['ALLOWED_ORIGIN'], 'https://code-sentinel-seven.vercel.app')
+        self.assertNotIn('https://*.evil.example', cfg_override['CORS_ALLOWED_ORIGINS'])

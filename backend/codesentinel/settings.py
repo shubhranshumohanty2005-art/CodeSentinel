@@ -69,6 +69,7 @@ MIDDLEWARE = [
     'codesentinel.settings.JsonErrorHardeningMiddleware',
     'apps.core.firebase_auth.FirebaseAuthMiddleware',
     'apps.core.throttling.PublicEndpointRateLimitMiddleware',
+    'apps.core.throttling.GlobalApiRateLimitMiddleware',
 ]
 
 
@@ -93,6 +94,17 @@ class SSEAwareConditionalGetMiddleware(ConditionalGetMiddleware):
             return response
         return super().process_response(request, response)
 
+def _env_int(name, default):
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+        return value if value > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
 # Security Headers (CSP, HSTS, X-Frame-Options, Cookies)
 SECURE_BROWSER_XSS_FILTER = True
 SECURE_CONTENT_TYPE_NOSNIFF = True
@@ -103,8 +115,9 @@ SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_HTTPONLY = True
 CSRF_COOKIE_SAMESITE = 'Lax'
-DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv('DATA_UPLOAD_MAX_MEMORY_SIZE', str(2 * 1024 * 1024)))
-FILE_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv('FILE_UPLOAD_MAX_MEMORY_SIZE', str(2 * 1024 * 1024)))
+MAX_BODY_BYTES = _env_int('MAX_BODY_BYTES', 1024 * 1024)
+DATA_UPLOAD_MAX_MEMORY_SIZE = _env_int('DATA_UPLOAD_MAX_MEMORY_SIZE', MAX_BODY_BYTES)
+FILE_UPLOAD_MAX_MEMORY_SIZE = _env_int('FILE_UPLOAD_MAX_MEMORY_SIZE', MAX_BODY_BYTES)
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
     SECURE_HSTS_SECONDS = 63072000
@@ -240,9 +253,14 @@ DATABASES = {
 }
 
 # CORS — production defaults strictly to the deployed Vercel origin (never localhost)
-_default_prod_cors_origins = [
-    'https://code-sentinel-seven.vercel.app',
-]
+_DEFAULT_ALLOWED_ORIGIN = 'https://code-sentinel-seven.vercel.app'
+ALLOWED_ORIGIN = os.getenv('ALLOWED_ORIGIN', _DEFAULT_ALLOWED_ORIGIN).strip() or _DEFAULT_ALLOWED_ORIGIN
+if not DEBUG and '*' in ALLOWED_ORIGIN:
+    logging.getLogger('codesentinel.security').warning(
+        'Wildcard ALLOWED_ORIGIN is disallowed when DEBUG=False and was reset to the default origin.'
+    )
+    ALLOWED_ORIGIN = _DEFAULT_ALLOWED_ORIGIN
+_default_prod_cors_origins = [ALLOWED_ORIGIN]
 _cors_origins_env = os.getenv('CORS_ALLOWED_ORIGINS', '').strip()
 if _cors_origins_env:
     CORS_ALLOW_ALL_ORIGINS = False
@@ -253,18 +271,36 @@ if _cors_origins_env:
             logging.getLogger('codesentinel.security').warning(
                 'Wildcard entries in CORS_ALLOWED_ORIGINS are disallowed when DEBUG=False and were stripped.'
             )
-        CORS_ALLOWED_ORIGINS = _safe_cors or list(_default_prod_cors_origins)
+        if not _safe_cors:
+            _safe_cors = list(_default_prod_cors_origins)
+        elif ALLOWED_ORIGIN != _DEFAULT_ALLOWED_ORIGIN and ALLOWED_ORIGIN not in _safe_cors:
+            _safe_cors.append(ALLOWED_ORIGIN)
+        CORS_ALLOWED_ORIGINS = _safe_cors
     else:
         if '*' in _parsed_cors:
             CORS_ALLOW_ALL_ORIGINS = True
         CORS_ALLOWED_ORIGINS = [o for o in _parsed_cors if '*' not in o]
+        if ALLOWED_ORIGIN != _DEFAULT_ALLOWED_ORIGIN and '*' not in ALLOWED_ORIGIN and (
+            ALLOWED_ORIGIN not in CORS_ALLOWED_ORIGINS
+        ):
+            CORS_ALLOWED_ORIGINS.append(ALLOWED_ORIGIN)
 elif DEBUG:
     CORS_ALLOW_ALL_ORIGINS = True
 else:
     CORS_ALLOW_ALL_ORIGINS = False
     CORS_ALLOWED_ORIGINS = list(_default_prod_cors_origins)
 CORS_ALLOW_CREDENTIALS = True
-CORS_EXPOSE_HEADERS = ['Server-Timing', 'X-Response-Time-Ms', 'X-Cache-Status', 'X-Request-ID', 'Retry-After', 'ETag']
+CORS_EXPOSE_HEADERS = [
+    'Server-Timing',
+    'X-Response-Time-Ms',
+    'X-Cache-Status',
+    'X-Request-ID',
+    'Retry-After',
+    'ETag',
+    'X-RateLimit-Limit',
+    'X-RateLimit-Remaining',
+    'X-RateLimit-Reset',
+]
 if not CORS_ALLOW_ALL_ORIGINS:
     CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
 
@@ -300,6 +336,16 @@ REST_FRAMEWORK = {
 
 # Redis and Caching
 REDIS_URL = os.getenv('REDIS_URL', 'redis://localhost:6379/0')
+UPSTASH_REDIS_REST_URL = os.getenv('UPSTASH_REDIS_REST_URL', '')
+UPSTASH_REDIS_REST_TOKEN = os.getenv('UPSTASH_REDIS_REST_TOKEN', '')
+
+# Sliding-window rate-limit tiers
+RL_GLOBAL_PER_MIN = _env_int('RL_GLOBAL_PER_MIN', 100)
+RL_AUTH_PER_MIN = _env_int('RL_AUTH_PER_MIN', 5)
+RL_EXPENSIVE_PER_MIN = _env_int('RL_EXPENSIVE_PER_MIN', 8)
+RL_PUBLIC_PER_MIN = _env_int('RL_PUBLIC_PER_MIN', 60)
+RL_WEBHOOK_PER_MIN = _env_int('RL_WEBHOOK_PER_MIN', 30)
+RL_EXPENSIVE_DAILY_PER_USER = _env_int('RL_EXPENSIVE_DAILY_PER_USER', 100)
 
 CACHES = {
     'default': {
@@ -322,6 +368,7 @@ GROQ_API_KEY = os.getenv('GROQ_API_KEY', '')
 # GitHub
 GITHUB_CLIENT_ID = os.getenv('GITHUB_CLIENT_ID', '')
 GITHUB_CLIENT_SECRET = os.getenv('GITHUB_CLIENT_SECRET', '')
+GITHUB_WEBHOOK_SECRET = os.getenv('GITHUB_WEBHOOK_SECRET', '')
 
 # Encryption
 FIELD_ENCRYPTION_KEY = os.getenv('FIELD_ENCRYPTION_KEY', '')
