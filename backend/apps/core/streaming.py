@@ -20,7 +20,6 @@ import queue
 import threading
 import time
 from django.http import JsonResponse, StreamingHttpResponse
-from apps.security_scan.masking import redact_line_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +160,7 @@ def format_sse(event_name, payload):
         safe_payload = make_json_safe(payload)
         data = json.dumps(safe_payload, allow_nan=False, default=str)
     except Exception as exc:
-        logger.error("Failed to serialize SSE payload (%s): %s", type(exc).__name__, redact_line_secrets(str(exc)))
+        logger.error('Failed to serialize SSE payload (%s)', type(exc).__name__)
         fallback = json.dumps({'error': 'Failed to serialize scan result', 'code': 'SERIALIZATION_ERROR'})
         return f"event: error\ndata: {fallback}\n\n"
     return f"event: {event_name}\ndata: {data}\n\n"
@@ -227,11 +226,7 @@ def sse_job_response(
         try:
             worker_fn(emit)
         except Exception as exc:
-            logger.error(
-                "SSE worker crashed (%s): %s",
-                type(exc).__name__,
-                redact_line_secrets(str(exc)),
-            )
+            logger.error('SSE worker crashed (%s)', type(exc).__name__)
             emit('error', {
                 'error': 'Internal server error while running scan.',
                 'code': 'INTERNAL_ERROR',
@@ -292,11 +287,7 @@ def sse_job_response(
             logger.info("SSE client disconnected before stream completed")
             raise
         except Exception as exc:
-            logger.error(
-                "SSE generator error (%s): %s",
-                type(exc).__name__,
-                redact_line_secrets(str(exc)),
-            )
+            logger.error('SSE generator error (%s)', type(exc).__name__)
             if not streamed_terminal:
                 streamed_terminal = True
                 yield format_sse('error', {
