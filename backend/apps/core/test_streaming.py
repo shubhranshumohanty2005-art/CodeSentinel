@@ -392,3 +392,105 @@ class StreamingAndJobRecoveryTests(TestCase):
                 self.assertEqual(frames[-1][0], 'result', f'{url} / {case_name}')
                 report = frames[-1][1]['report']
                 self.assertIn('aiStatus', report, url)
+
+    def test_sse_max_duration_emits_timeout_error_and_releases_slot(self):
+        import threading
+        from apps.core.streaming import reset_local_stream_counts, sse_job_response
+
+        reset_local_stream_counts()
+        release = threading.Event()
+
+        def hanging_worker(emit):
+            release.wait(timeout=2.0)
+            emit('result', {'ok': True})
+
+        with patch('apps.core.redis_client.get_redis', return_value=None):
+            resp = sse_job_response(
+                hanging_worker,
+                heartbeat_seconds=0.05,
+                uid='stream-timeout-user',
+                max_duration_seconds=0.1,
+                max_concurrent_per_user=1,
+            )
+            self.assertEqual(resp.status_code, 200)
+            frames, _ = _parse_sse_stream(resp)
+        release.set()
+
+        self.assertEqual(frames[-1][0], 'error')
+        self.assertEqual(frames[-1][1]['code'], 'STREAM_TIMEOUT')
+        self.assertEqual(frames[-1][1]['status_code'], 504)
+
+    def test_sse_per_user_concurrent_stream_cap_enforced_via_redis(self):
+        import threading
+        from apps.core.streaming import reset_local_stream_counts, sse_job_response
+
+        reset_local_stream_counts()
+        counts = {}
+        lock = threading.Lock()
+
+        class _CounterRedis:
+            def incr(self, k):
+                with lock:
+                    counts[k] = counts.get(k, 0) + 1
+                    return counts[k]
+
+            def decr(self, k):
+                with lock:
+                    counts[k] = counts.get(k, 0) - 1
+                    return counts[k]
+
+            def expire(self, k, ttl):
+                return True
+
+            def delete(self, k):
+                with lock:
+                    counts.pop(k, None)
+
+        fake_r = _CounterRedis()
+        gate = threading.Event()
+
+        def held_worker(emit):
+            gate.wait(timeout=2.0)
+            emit('result', {'ok': True})
+
+        with patch('apps.core.redis_client.get_redis', return_value=fake_r):
+            r1 = sse_job_response(held_worker, heartbeat_seconds=0.1, uid='user-sse-cap', max_concurrent_per_user=2)
+            r2 = sse_job_response(held_worker, heartbeat_seconds=0.1, uid='user-sse-cap', max_concurrent_per_user=2)
+            r3 = sse_job_response(held_worker, heartbeat_seconds=0.1, uid='user-sse-cap', max_concurrent_per_user=2)
+            r_other = sse_job_response(held_worker, heartbeat_seconds=0.1, uid='user-other', max_concurrent_per_user=2)
+
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r3.status_code, 429)
+            self.assertEqual(json.loads(r3.content)['code'], 'CONCURRENT_STREAM_LIMIT')
+            self.assertIn('Retry-After', r3)
+            self.assertEqual(r_other.status_code, 200)
+
+            gate.set()
+            _parse_sse_stream(r1)
+            _parse_sse_stream(r2)
+            _parse_sse_stream(r_other)
+
+            # Slot released after completion -> user can stream again
+            r4 = sse_job_response(
+                lambda emit: emit('result', {'ok': True}),
+                heartbeat_seconds=0.1,
+                uid='user-sse-cap',
+                max_concurrent_per_user=2,
+            )
+            self.assertEqual(r4.status_code, 200)
+            _parse_sse_stream(r4)
+
+    def test_gunicorn_config_hardening_limits(self):
+        import pathlib
+        import runpy
+
+        conf_path = pathlib.Path(__file__).resolve().parents[2] / 'gunicorn.conf.py'
+        cfg = runpy.run_path(str(conf_path))
+        self.assertLessEqual(cfg['timeout'], 90)
+        self.assertGreaterEqual(cfg['keepalive'], 1)
+        self.assertGreaterEqual(cfg['max_requests'], 100)
+        self.assertGreaterEqual(cfg['max_requests_jitter'], 10)
+        self.assertLessEqual(cfg['limit_request_line'], 4094)
+        self.assertLessEqual(cfg['limit_request_fields'], 100)
+        self.assertLessEqual(cfg['limit_request_field_size'], 8190)

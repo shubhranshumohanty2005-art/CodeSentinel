@@ -5,19 +5,123 @@ Guarantees:
 - JSON-safe serialization (sets, tuples, datetimes, dataclasses normalized)
 - At least and at most one terminal event (`result` or `error`)
 - 10s keep-alive heartbeats (`: keep-alive`) so proxies do not close idle streams
+- Hard max stream duration (`SSE_MAX_DURATION_SECONDS`, default 85s < Gunicorn 90s timeout)
+- Per-user concurrent stream cap (`SSE_MAX_CONCURRENT_PER_USER`, default 2) backed by Redis
 - Reverse-proxy buffering disabled (`X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`)
 """
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime
+import hashlib
 import json
 import logging
 import math
+import os
 import queue
 import threading
-from django.http import StreamingHttpResponse
+import time
+from django.http import JsonResponse, StreamingHttpResponse
 from apps.security_scan.masking import redact_line_secrets
 
 logger = logging.getLogger(__name__)
+
+_local_stream_lock = threading.Lock()
+_local_stream_counts: dict[str, int] = {}
+
+
+def get_max_stream_duration(override: float | None = None) -> float:
+    """Return hard max SSE stream duration in seconds (default 85s, clamped 0.05..120s)."""
+    if override is not None:
+        return max(0.05, min(120.0, float(override)))
+    try:
+        raw = float(os.getenv('SSE_MAX_DURATION_SECONDS', '85.0'))
+        if not math.isfinite(raw):
+            return 85.0
+        return max(1.0, min(120.0, raw))
+    except (TypeError, ValueError):
+        return 85.0
+
+
+def get_max_concurrent_streams_per_user(override: int | None = None) -> int:
+    """Return max simultaneous SSE streams per authenticated user (default 2)."""
+    if override is not None:
+        return max(1, int(override))
+    try:
+        return max(1, int(os.getenv('SSE_MAX_CONCURRENT_PER_USER', '2')))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _stream_slot_key(uid: str) -> str:
+    digest = hashlib.sha256(str(uid).encode('utf-8')).hexdigest()[:16]
+    return f'sse_active:u:{digest}'
+
+
+def _acquire_stream_slot(uid: str | None, max_concurrent: int, ttl_seconds: int) -> tuple[bool, str]:
+    """
+    Acquire a concurrent SSE stream slot for `uid`.
+    Uses atomic Redis INCR/DECR with TTL safety net; falls back to a bounded
+    in-process counter if Redis is unavailable (never bricks streams on cache hiccup).
+    """
+    if not uid:
+        return True, 'unscoped'
+    key = _stream_slot_key(uid)
+    try:
+        from apps.core.redis_client import get_redis
+        r = get_redis()
+        if r is not None:
+            count = int(r.incr(key))
+            if count == 1:
+                r.expire(key, max(30, int(ttl_seconds)))
+            if count > max_concurrent:
+                try:
+                    new_val = int(r.decr(key))
+                    if new_val <= 0:
+                        r.delete(key)
+                except Exception:
+                    pass
+                return False, 'redis'
+            return True, 'redis'
+    except Exception as exc:
+        logger.warning('SSE slot Redis check failed (using local fallback): %s', type(exc).__name__)
+
+    with _local_stream_lock:
+        current = _local_stream_counts.get(key, 0)
+        if current >= max_concurrent:
+            return False, 'local'
+        _local_stream_counts[key] = current + 1
+    return True, 'local'
+
+
+def _release_stream_slot(uid: str | None, backend: str) -> None:
+    """Release a previously acquired SSE stream slot safely (idempotent guard in caller)."""
+    if not uid or backend == 'unscoped':
+        return
+    key = _stream_slot_key(uid)
+    if backend == 'redis':
+        try:
+            from apps.core.redis_client import get_redis
+            r = get_redis()
+            if r is not None:
+                val = int(r.decr(key))
+                if val <= 0:
+                    r.delete(key)
+                return
+        except Exception as exc:
+            logger.warning('SSE slot Redis release failed: %s', type(exc).__name__)
+        return
+
+    with _local_stream_lock:
+        current = _local_stream_counts.get(key, 0)
+        if current <= 1:
+            _local_stream_counts.pop(key, None)
+        else:
+            _local_stream_counts[key] = current - 1
+
+
+def reset_local_stream_counts() -> None:
+    """Clear in-process SSE concurrent stream counters (intended for tests)."""
+    with _local_stream_lock:
+        _local_stream_counts.clear()
 
 
 def make_json_safe(value):
@@ -63,18 +167,52 @@ def format_sse(event_name, payload):
     return f"event: {event_name}\ndata: {data}\n\n"
 
 
-def sse_job_response(worker_fn, heartbeat_seconds=10.0):
+def sse_job_response(
+    worker_fn,
+    heartbeat_seconds=10.0,
+    *,
+    uid=None,
+    max_duration_seconds=None,
+    max_concurrent_per_user=None,
+):
     """
     Run `worker_fn(emit)` in a background thread and stream SSE frames.
 
     Always emits a single terminal `result` or `error` event even if the worker
-    raises unexpectedly or exits cleanly without calling `emit('result', ...)`.
-    Emits `: keep-alive` comments every `heartbeat_seconds` (default 10s).
+    raises unexpectedly, exceeds `max_duration_seconds`, or exits without calling
+    `emit('result', ...)`. Enforces a per-user concurrent stream cap when `uid` is provided.
     """
+    max_duration = get_max_stream_duration(max_duration_seconds)
+    max_concurrent = get_max_concurrent_streams_per_user(max_concurrent_per_user)
+    slot_ttl = int(math.ceil(max_duration)) + 30
+
+    acquired, slot_backend = _acquire_stream_slot(uid, max_concurrent, slot_ttl)
+    if not acquired:
+        resp = JsonResponse(
+            {
+                'error': 'Too many concurrent streams. Please wait for an active scan to finish.',
+                'code': 'CONCURRENT_STREAM_LIMIT',
+                'retryAfter': 10,
+            },
+            status=429,
+        )
+        resp['Retry-After'] = '10'
+        return resp
+
     q = queue.Queue()
     done_sentinel = object()
     terminal_lock = threading.Lock()
     terminal_emitted = False
+    slot_lock = threading.Lock()
+    slot_released = False
+
+    def _release_once():
+        nonlocal slot_released
+        with slot_lock:
+            if slot_released:
+                return
+            slot_released = True
+        _release_stream_slot(uid, slot_backend)
 
     def emit(event_name, payload):
         nonlocal terminal_emitted
@@ -110,17 +248,38 @@ def sse_job_response(worker_fn, heartbeat_seconds=10.0):
                     'status_code': 500,
                 })
             q.put(done_sentinel)
+            _release_once()
 
     thread = threading.Thread(target=_run, daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        _release_once()
+        raise
+
+    deadline = time.monotonic() + max_duration
 
     def event_stream():
         streamed_terminal = False
         try:
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if not streamed_terminal:
+                        streamed_terminal = True
+                        logger.warning('SSE stream hit max duration (%.1fs)', max_duration)
+                        yield format_sse('error', {
+                            'error': 'Stream timed out before the scan completed.',
+                            'code': 'STREAM_TIMEOUT',
+                            'status_code': 504,
+                        })
+                    break
+                wait_timeout = min(heartbeat_seconds, remaining)
                 try:
-                    item = q.get(timeout=heartbeat_seconds)
+                    item = q.get(timeout=wait_timeout)
                 except queue.Empty:
+                    if time.monotonic() >= deadline:
+                        continue
                     yield ": keep-alive\n\n"
                     continue
                 if item is done_sentinel:
@@ -146,6 +305,7 @@ def sse_job_response(worker_fn, heartbeat_seconds=10.0):
                     'status_code': 500,
                 })
         finally:
+            _release_once()
             if not streamed_terminal:
                 logger.debug("SSE generator closed without yielding a terminal event")
 

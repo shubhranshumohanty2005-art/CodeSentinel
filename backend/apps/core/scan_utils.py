@@ -536,7 +536,7 @@ def execute_analysis_request(
                 })
                 emit('error', err_payload)
 
-        return sse_job_response(_worker)
+        return sse_job_response(_worker, uid=uid)
 
     db.update_job_status(repo_id, job_id, 'queued', 0, start_message, uid=uid)
 
