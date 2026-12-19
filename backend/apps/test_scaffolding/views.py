@@ -6,6 +6,7 @@ from rest_framework.response import Response
 from apps.core import firestore_client as db
 from apps.core import metrics
 from apps.core.exceptions import sanitize_domain_response, sanitize_error_payload
+from apps.core.rate_limit import apply_rate_limit_headers, enforce_rate_limit
 from apps.core.streaming import sse_job_response, wants_stream
 from apps.core.throttling import (
     AIGenerationDailyThrottle,
@@ -27,6 +28,8 @@ from apps.core.view_helpers import error_payload_from_exception, handle_domain_e
 from . import services
 
 logger = logging.getLogger(__name__)
+
+_INTERNAL_ERROR_PAYLOAD = {'error': 'An internal server error occurred.', 'code': 'INTERNAL_ERROR'}
 
 _GENERATE_ALLOWED_FIELDS = frozenset({
     'repo',
@@ -51,74 +54,93 @@ def generate_tests_view(request):
     POST /api/test-scaffolding/generate/
     Body: { "repo": "owner/name", "file_path": "src/utils.py", "function_name?": "my_func", "ai_consent": true }
     """
-    uid = getattr(request, 'user_id', None)
-    if not uid:
-        return Response({'error': 'Not authenticated'}, status=401)
-
     try:
-        data = reject_unknown_fields(request.data, _GENERATE_ALLOWED_FIELDS, allow_empty=False)
-        require_ai_consent(data)
-        owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
-        file_path = sanitize_repo_path(data.get('file_path', ''), 'file_path')
-        function_name = validate_function_name(data.get('function_name'))
-    except ConsentRequiredError as exc:
-        return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
-    except InputValidationError as exc:
-        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+        uid = getattr(request, 'user_id', None)
+        if not uid:
+            return Response({'error': 'Not authenticated'}, status=401)
 
-    token = db.get_github_token(uid)
-    if not token:
-        return Response(
-            {
-                'error': 'GitHub token not found. Please sign out and sign in again to re-authorize.',
-                'code': 'GITHUB_TOKEN_MISSING',
-                'reconnect': True,
-            },
-            status=401,
-        )
+        rl_result = enforce_rate_limit(request, 'EXPENSIVE', key_prefix='test_scaffold_generate', user_id=uid)
+        if not rl_result.allowed:
+            return rl_result.error_response
 
-    job_id = f'test_{uuid.uuid4().hex[:8]}'
+        try:
+            data = reject_unknown_fields(request.data, _GENERATE_ALLOWED_FIELDS, allow_empty=False)
+            require_ai_consent(data)
+            owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
+            file_path = sanitize_repo_path(data.get('file_path', ''), 'file_path')
+            function_name = validate_function_name(data.get('function_name'))
+        except ConsentRequiredError as exc:
+            response = Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+        except InputValidationError as exc:
+            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
-    if wants_stream(request):
-        def _worker(emit):
-            emit('progress', {
-                'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting test generation...',
-            })
-            try:
-                result = services.generate_tests(
-                    token, owner, repo_name, file_path, repo_id, function_name, None,
-                    progress_cb=lambda pct, st, msg: emit('progress', {
-                        'job_id': job_id, 'status': st, 'percent': pct, 'message': msg,
-                    }),
-                    uid=uid,
-                )
-                metrics.increment('analyses')
-                emit('result', {'result': result, 'job_id': job_id})
-            except Exception as exc:
-                payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
-                safe_payload = sanitize_error_payload(payload, status_code)
-                logger.error(f'Test generation failed (status={status_code}): {exc}')
-                emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
+        token = db.get_github_token(uid)
+        if not token:
+            response = Response(
+                {
+                    'error': 'GitHub token not found. Please sign out and sign in again to re-authorize.',
+                    'code': 'GITHUB_TOKEN_MISSING',
+                    'reconnect': True,
+                },
+                status=401,
+            )
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
-        return sse_job_response(_worker)
+        job_id = f'test_{uuid.uuid4().hex[:8]}'
 
-    db.update_job_status(repo_id, job_id, 'queued', 0, 'Starting test generation...', uid=uid)
+        if wants_stream(request):
+            def _worker(emit):
+                emit('progress', {
+                    'job_id': job_id, 'status': 'queued', 'percent': 0, 'message': 'Starting test generation...',
+                })
+                try:
+                    result = services.generate_tests(
+                        token, owner, repo_name, file_path, repo_id, function_name, None,
+                        progress_cb=lambda pct, st, msg: emit('progress', {
+                            'job_id': job_id, 'status': st, 'percent': pct, 'message': msg,
+                        }),
+                        uid=uid,
+                    )
+                    metrics.increment('analyses')
+                    emit('result', {'result': result, 'job_id': job_id})
+                except Exception as exc:
+                    payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
+                    safe_payload = sanitize_error_payload(payload, status_code)
+                    logger.error(f'Test generation failed (status={status_code}): {exc}')
+                    emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
 
-    try:
-        result = services.generate_tests(
-            token, owner, repo_name, file_path, repo_id, function_name, job_id, uid=uid
-        )
-        metrics.increment('analyses')
-        return Response({'result': result, 'job_id': job_id})
-    except Exception as e:
-        resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='generate_tests'))
-        safe_msg = (
-            resp.data.get('error', 'Test generation failed.')
-            if isinstance(resp.data, dict)
-            else 'Test generation failed.'
-        )
-        db.update_job_status(repo_id, job_id, 'error', 0, str(safe_msg), uid=uid)
-        return resp
+            response = sse_job_response(_worker)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        db.update_job_status(repo_id, job_id, 'queued', 0, 'Starting test generation...', uid=uid)
+
+        try:
+            result = services.generate_tests(
+                token, owner, repo_name, file_path, repo_id, function_name, job_id, uid=uid
+            )
+            metrics.increment('analyses')
+            response = Response({'result': result, 'job_id': job_id})
+            apply_rate_limit_headers(response, rl_result)
+            return response
+        except Exception as e:
+            resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='generate_tests'))
+            safe_msg = (
+                resp.data.get('error', 'Test generation failed.')
+                if isinstance(resp.data, dict)
+                else 'Test generation failed.'
+            )
+            db.update_job_status(repo_id, job_id, 'error', 0, str(safe_msg), uid=uid)
+            apply_rate_limit_headers(resp, rl_result)
+            return resp
+    except Exception:
+        logger.exception('Unexpected error in generate_tests_view')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
 
 
 @api_view(['POST'])
@@ -127,48 +149,64 @@ def commit_test_view(request):
     POST /api/test-scaffolding/commit/
     Body: { "repo": "owner/name", "test_path": "tests/test_utils.py", "content": "...", "message": "..." }
     """
-    uid = getattr(request, 'user_id', None)
-    if not uid:
-        return Response({'error': 'Not authenticated'}, status=401)
-
     try:
-        data = reject_unknown_fields(request.data, _COMMIT_ALLOWED_FIELDS, allow_empty=False)
-        owner, repo_name, _ = parse_repo_full_name(data.get('repo', ''))
-        test_path = sanitize_repo_path(data.get('test_path', ''), 'test_path')
-        content = parse_string(
-            data.get('content'),
-            'content',
-            min_len=1,
-            max_len=1_000_000,
-            strip=False,
-            allow_newlines=True,
-        )
-        message = parse_string(
-            data.get('message'),
-            'message',
-            min_len=1,
-            max_len=1000,
-            strip=True,
-            allow_none=True,
-            default='test: add generated unit tests',
-            allow_newlines=True,
-        )
-    except InputValidationError as exc:
-        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+        uid = getattr(request, 'user_id', None)
+        if not uid:
+            return Response({'error': 'Not authenticated'}, status=401)
 
-    token = db.get_github_token(uid)
-    if not token:
-        return Response(
-            {
-                'error': 'GitHub token not found. Please reconnect GitHub.',
-                'code': 'GITHUB_TOKEN_MISSING',
-                'reconnect': True,
-            },
-            status=401,
-        )
+        rl_result = enforce_rate_limit(request, 'EXPENSIVE', key_prefix='test_scaffold_commit', user_id=uid)
+        if not rl_result.allowed:
+            return rl_result.error_response
 
-    try:
-        result = services.commit_test_to_github(token, owner, repo_name, test_path, content, message)
-        return Response({'message': 'Test file committed successfully', 'result': result})
-    except Exception as e:
-        return sanitize_domain_response(handle_domain_exception(e, uid=uid, context='commit_test'))
+        try:
+            data = reject_unknown_fields(request.data, _COMMIT_ALLOWED_FIELDS, allow_empty=False)
+            owner, repo_name, _ = parse_repo_full_name(data.get('repo', ''))
+            test_path = sanitize_repo_path(data.get('test_path', ''), 'test_path')
+            content = parse_string(
+                data.get('content'),
+                'content',
+                min_len=1,
+                max_len=1_000_000,
+                strip=False,
+                allow_newlines=True,
+            )
+            message = parse_string(
+                data.get('message'),
+                'message',
+                min_len=1,
+                max_len=1000,
+                strip=True,
+                allow_none=True,
+                default='test: add generated unit tests',
+                allow_newlines=True,
+            )
+        except InputValidationError as exc:
+            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        token = db.get_github_token(uid)
+        if not token:
+            response = Response(
+                {
+                    'error': 'GitHub token not found. Please reconnect GitHub.',
+                    'code': 'GITHUB_TOKEN_MISSING',
+                    'reconnect': True,
+                },
+                status=401,
+            )
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        try:
+            result = services.commit_test_to_github(token, owner, repo_name, test_path, content, message)
+            response = Response({'message': 'Test file committed successfully', 'result': result})
+            apply_rate_limit_headers(response, rl_result)
+            return response
+        except Exception as e:
+            response = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='commit_test'))
+            apply_rate_limit_headers(response, rl_result)
+            return response
+    except Exception:
+        logger.exception('Unexpected error in commit_test_view')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)

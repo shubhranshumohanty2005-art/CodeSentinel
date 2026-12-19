@@ -2,6 +2,7 @@
 Core views — session creation, user profile, and health check.
 """
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import re
@@ -12,6 +13,7 @@ from django.http import HttpResponse, JsonResponse
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from . import firestore_client as db
+from apps.core.rate_limit import apply_rate_limit_headers, enforce_rate_limit
 from .validation import (
     InputValidationError,
     parse_enum,
@@ -23,6 +25,8 @@ from .validation import (
 
 logger = logging.getLogger(__name__)
 
+_INTERNAL_ERROR_PAYLOAD = {'error': 'An internal server error occurred.', 'code': 'INTERNAL_ERROR'}
+
 
 def health_check(request):
     """
@@ -31,62 +35,78 @@ def health_check(request):
     Lightweight liveness check with zero DB/Redis/Firebase work by default.
     Pass ?deep=true to verify Redis and Firebase connectivity.
     """
-    if request.method not in ('GET', 'HEAD'):
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
+    try:
+        deep = request.GET.get('deep', 'false').lower() == 'true'
+        rl_result = enforce_rate_limit(
+            request,
+            'PUBLIC',
+            key_prefix='health_deep' if deep else 'health',
+            limit_override=15 if deep else None,
+        )
+        if not rl_result.allowed:
+            return rl_result.error_response
 
-    deep = request.GET.get('deep', 'false').lower() == 'true'
-    checks = {}
+        if request.method not in ('GET', 'HEAD'):
+            response = JsonResponse({'error': 'Method not allowed'}, status=405)
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
-    if deep:
-        from apps.core.redis_client import get_redis
+        checks = {}
 
-        try:
-            start = time.perf_counter()
-            r = get_redis()
-            if r:
-                r.ping()
-                checks['redis'] = {'status': 'ok', 'latency_ms': round((time.perf_counter() - start) * 1000, 1)}
-            else:
-                checks['redis'] = {'status': 'unavailable'}
-        except Exception as e:
-            logger.warning(f"Health check — Redis unreachable: {e}")
-            checks['redis'] = {
-                'status': 'error',
-                'message': str(e) if settings.DEBUG else 'Connectivity check failed.',
-            }
+        if deep:
+            from apps.core.redis_client import get_redis
 
-        try:
-            from apps.core.firebase_auth import _get_firebase_app, get_firebase_diagnostics
-            start = time.perf_counter()
-            app = _get_firebase_app()
-            latency_ms = round((time.perf_counter() - start) * 1000, 1)
-            diag = get_firebase_diagnostics()
-            if app:
-                checks['firebase'] = {
-                    'status': 'ok',
-                    'latency_ms': latency_ms,
-                    'project_id': diag.get('project_id'),
-                    'credential_source': diag.get('credential_source'),
-                    'private_key_id': diag.get('private_key_id'),
+            try:
+                start = time.perf_counter()
+                r = get_redis()
+                if r:
+                    r.ping()
+                    checks['redis'] = {'status': 'ok', 'latency_ms': round((time.perf_counter() - start) * 1000, 1)}
+                else:
+                    checks['redis'] = {'status': 'unavailable'}
+            except Exception as e:
+                logger.warning(f"Health check — Redis unreachable: {e}")
+                checks['redis'] = {
+                    'status': 'error',
+                    'message': str(e) if settings.DEBUG else 'Connectivity check failed.',
                 }
-            else:
-                checks['firebase'] = {'status': 'not_configured'}
-        except Exception as e:
-            logger.warning(f"Health check — Firebase error: {e}")
-            checks['firebase'] = {
-                'status': 'error',
-                'message': str(e) if settings.DEBUG else 'Connectivity check failed.',
-            }
 
-    all_ok = all(c.get('status') in ('ok', 'not_configured') for c in checks.values())
-    response = JsonResponse({
-        'status': 'healthy' if all_ok else 'degraded',
-        'service': 'codesentinel-backend',
-        'timestamp': datetime.now(timezone.utc).isoformat(),
-        'checks': checks,
-    })
-    response['Cache-Control'] = 'no-store'
-    return response
+            try:
+                from apps.core.firebase_auth import _get_firebase_app, get_firebase_diagnostics
+                start = time.perf_counter()
+                app = _get_firebase_app()
+                latency_ms = round((time.perf_counter() - start) * 1000, 1)
+                diag = get_firebase_diagnostics()
+                if app:
+                    checks['firebase'] = {
+                        'status': 'ok',
+                        'latency_ms': latency_ms,
+                        'project_id': diag.get('project_id'),
+                        'credential_source': diag.get('credential_source'),
+                        'private_key_id': diag.get('private_key_id'),
+                    }
+                else:
+                    checks['firebase'] = {'status': 'not_configured'}
+            except Exception as e:
+                logger.warning(f"Health check — Firebase error: {e}")
+                checks['firebase'] = {
+                    'status': 'error',
+                    'message': str(e) if settings.DEBUG else 'Connectivity check failed.',
+                }
+
+        all_ok = all(c.get('status') in ('ok', 'not_configured') for c in checks.values())
+        response = JsonResponse({
+            'status': 'healthy' if all_ok else 'degraded',
+            'service': 'codesentinel-backend',
+            'timestamp': datetime.now(timezone.utc).isoformat(),
+            'checks': checks,
+        })
+        response['Cache-Control'] = 'no-store'
+        apply_rate_limit_headers(response, rl_result)
+        return response
+    except Exception:
+        logger.exception('Unexpected error in health_check')
+        return JsonResponse(_INTERNAL_ERROR_PAYLOAD, status=500)
 
 
 @api_view(['POST'])
@@ -101,85 +121,116 @@ def create_session(request):
     Body: { "firebase_token": "...", "github_token": "...", "github_login": "...", "oauth_scope"?: "..." }
     """
     try:
-        data = reject_unknown_fields(
-            request.data,
-            {'firebase_token', 'github_token', 'github_login', 'oauth_scope'},
-            allow_empty=False,
-        )
-        raw_fb_token = data.get('firebase_token')
-        if not raw_fb_token:
-            raise InputValidationError('firebase_token is required')
-        firebase_token = parse_string(raw_fb_token, 'firebase_token', min_len=1, max_len=8192, strip=True)
-        if any(ch.isspace() for ch in firebase_token):
-            raise InputValidationError('firebase_token must not contain whitespace')
+        try:
+            raw_payload = request.data if isinstance(request.data, dict) else {}
+        except Exception:
+            raw_payload = {}
 
-        raw_gh_token = data.get('github_token')
-        github_token = ''
-        if raw_gh_token is not None:
-            github_token = parse_string(raw_gh_token, 'github_token', min_len=0, max_len=512, strip=True)
-            if github_token and any(ch.isspace() for ch in github_token):
-                raise InputValidationError('github_token must not contain whitespace')
+        extra_key = None
+        raw_fb_for_key = raw_payload.get('firebase_token')
+        raw_login_for_key = raw_payload.get('github_login')
+        if isinstance(raw_fb_for_key, str) and raw_fb_for_key.strip():
+            extra_key = hashlib.sha256(raw_fb_for_key.strip().encode('utf-8')).hexdigest()[:16]
+        elif isinstance(raw_login_for_key, str) and raw_login_for_key.strip():
+            extra_key = hashlib.sha256(raw_login_for_key.strip().lower().encode('utf-8')).hexdigest()[:16]
 
-        raw_gh_login = data.get('github_login')
-        github_login = ''
-        if raw_gh_login is not None:
-            github_login = parse_string(raw_gh_login, 'github_login', min_len=0, max_len=255, strip=True)
+        rl_result = enforce_rate_limit(request, 'AUTH', key_prefix='auth_session', extra_key=extra_key)
+        if not rl_result.allowed:
+            return rl_result.error_response
 
-        raw_scope = data.get('oauth_scope')
-        oauth_scope = None
-        if raw_scope is not None and raw_scope != '':
-            oauth_scope = parse_enum(raw_scope, 'oauth_scope', ('public_repo', 'repo'))
-    except InputValidationError:
-        return Response({'error': 'Invalid session request payload.', 'code': 'INVALID_INPUT'}, status=400)
+        try:
+            data = reject_unknown_fields(
+                request.data,
+                {'firebase_token', 'github_token', 'github_login', 'oauth_scope'},
+                allow_empty=False,
+            )
+            raw_fb_token = data.get('firebase_token')
+            if not raw_fb_token:
+                raise InputValidationError('firebase_token is required')
+            firebase_token = parse_string(raw_fb_token, 'firebase_token', min_len=1, max_len=8192, strip=True)
+            if any(ch.isspace() for ch in firebase_token):
+                raise InputValidationError('firebase_token must not contain whitespace')
 
-    # Verify the Firebase ID token using the shared cached verifier
-    try:
-        from apps.core.firebase_auth import _classify_token_error, verify_firebase_token
-        decoded = verify_firebase_token(firebase_token)
-        if decoded is None:
-            if settings.DEBUG:
-                uid = 'dev-user'
+            raw_gh_token = data.get('github_token')
+            github_token = ''
+            if raw_gh_token is not None:
+                github_token = parse_string(raw_gh_token, 'github_token', min_len=0, max_len=512, strip=True)
+                if github_token and any(ch.isspace() for ch in github_token):
+                    raise InputValidationError('github_token must not contain whitespace')
+
+            raw_gh_login = data.get('github_login')
+            github_login = ''
+            if raw_gh_login is not None:
+                github_login = parse_string(raw_gh_login, 'github_login', min_len=0, max_len=255, strip=True)
+
+            raw_scope = data.get('oauth_scope')
+            oauth_scope = None
+            if raw_scope is not None and raw_scope != '':
+                oauth_scope = parse_enum(raw_scope, 'oauth_scope', ('public_repo', 'repo'))
+        except InputValidationError:
+            response = Response({'error': 'Invalid session request payload.', 'code': 'INVALID_INPUT'}, status=400)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        # Verify the Firebase ID token using the shared cached verifier
+        try:
+            from apps.core.firebase_auth import _classify_token_error, verify_firebase_token
+            decoded = verify_firebase_token(firebase_token)
+            if decoded is None:
+                if settings.DEBUG:
+                    uid = 'dev-user'
+                else:
+                    response = Response(
+                        {'error': 'Authentication service unavailable', 'code': 'AUTH_UNAVAILABLE'},
+                        status=503,
+                    )
+                    apply_rate_limit_headers(response, rl_result)
+                    return response
             else:
-                return Response(
-                    {'error': 'Authentication service unavailable', 'code': 'AUTH_UNAVAILABLE'},
-                    status=503,
-                )
-        else:
-            uid = decoded.get('uid') if isinstance(decoded, dict) else None
-            if not isinstance(uid, str) or not uid.strip():
-                return Response({'error': 'Invalid Firebase token', 'code': 'AUTH_TOKEN_INVALID'}, status=401)
-    except Exception as e:
-        status_code, code, message = _classify_token_error(e)
-        logger.warning(f"Token verification failed in session creation (code={code}): {e}")
-        return Response({'error': message, 'code': code}, status=status_code)
+                uid = decoded.get('uid') if isinstance(decoded, dict) else None
+                if not isinstance(uid, str) or not uid.strip():
+                    response = Response({'error': 'Invalid Firebase token', 'code': 'AUTH_TOKEN_INVALID'}, status=401)
+                    apply_rate_limit_headers(response, rl_result)
+                    return response
+        except Exception as e:
+            status_code, code, message = _classify_token_error(e)
+            logger.warning(f"Token verification failed in session creation (code={code}): {e}")
+            response = Response({'error': message, 'code': code}, status=status_code)
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
-    existing_user = db.get_user(uid)
+        existing_user = db.get_user(uid)
 
-    # Encrypt and store GitHub token
-    encrypted_token = db.encrypt_github_token(github_token) if github_token else ''
+        # Encrypt and store GitHub token
+        encrypted_token = db.encrypt_github_token(github_token) if github_token else ''
 
-    user_data = {
-        'githubLogin': github_login,
-        'githubTokenEncrypted': encrypted_token,
-    }
-    if oauth_scope:
-        user_data['oauthScope'] = oauth_scope
+        user_data = {
+            'githubLogin': github_login,
+            'githubTokenEncrypted': encrypted_token,
+        }
+        if oauth_scope:
+            user_data['oauthScope'] = oauth_scope
 
-    db.create_or_update_user(uid, user_data)
+        db.create_or_update_user(uid, user_data)
 
-    if not existing_user:
-        from apps.core import metrics
-        metrics.increment('signups')
+        if not existing_user:
+            from apps.core import metrics
+            metrics.increment('signups')
 
-    if github_token:
-        from apps.github_integration.services import warm_repos_cache_async
-        warm_repos_cache_async(uid, token=github_token)
+        if github_token:
+            from apps.github_integration.services import warm_repos_cache_async
+            warm_repos_cache_async(uid, token=github_token)
 
-    return Response({
-        'uid': uid,
-        'githubLogin': github_login,
-        'message': 'Session created successfully',
-    })
+        response = Response({
+            'uid': uid,
+            'githubLogin': github_login,
+            'message': 'Session created successfully',
+        })
+        apply_rate_limit_headers(response, rl_result)
+        return response
+    except Exception:
+        logger.exception('Unexpected error in create_session')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
 
 
 @api_view(['GET'])
@@ -190,21 +241,33 @@ def get_current_user(request):
     Returns the current user's profile from Firestore.
     Requires a valid Firebase ID token in the Authorization header.
     """
-    uid = getattr(request, 'user_id', None)
-    if not uid:
-        return Response({'error': 'Not authenticated'}, status=401)
+    try:
+        uid = getattr(request, 'user_id', None)
+        if not uid:
+            return Response({'error': 'Not authenticated'}, status=401)
 
-    user = db.get_user(uid)
-    if not user:
-        return Response({'error': 'User not found'}, status=404)
+        rl_result = enforce_rate_limit(request, 'GLOBAL', key_prefix='auth_me', user_id=uid)
+        if not rl_result.allowed:
+            return rl_result.error_response
 
-    # Don't return the encrypted token
-    user.pop('githubTokenEncrypted', None)
+        user = db.get_user(uid)
+        if not user:
+            response = Response({'error': 'User not found'}, status=404)
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
-    return Response({
-        'uid': uid,
-        **user,
-    })
+        # Don't return the encrypted token
+        user.pop('githubTokenEncrypted', None)
+
+        response = Response({
+            'uid': uid,
+            **user,
+        })
+        apply_rate_limit_headers(response, rl_result)
+        return response
+    except Exception:
+        logger.exception('Unexpected error in get_current_user')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
 
 
 def public_status(request):
@@ -213,27 +276,38 @@ def public_status(request):
 
     Public lightweight service status + aggregate anonymous daily usage counts (zero PII).
     """
-    if request.method not in ('GET', 'HEAD'):
-        return JsonResponse({'error': 'Method not allowed'}, status=405)
+    try:
+        rl_result = enforce_rate_limit(request, 'PUBLIC', key_prefix='status')
+        if not rl_result.allowed:
+            return rl_result.error_response
 
-    from apps.ai.ai_client import get_ai_guard_status
-    from apps.core import metrics
-    from apps.core.usage import get_usage_status_summary
+        if request.method not in ('GET', 'HEAD'):
+            response = JsonResponse({'error': 'Method not allowed'}, status=405)
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
-    resp = JsonResponse({
-        'status': 'operational',
-        'service': 'codesentinel-backend',
-        'version': getattr(settings, 'APP_VERSION', '1.4.1'),
-        'timestamp': datetime.now(timezone.utc).isoformat(),
-        'ai': get_ai_guard_status(),
-        'metrics': {
-            'signups_today': metrics.get_daily_count('signups'),
-            'analyses_today': metrics.get_daily_count('analyses'),
-        },
-        'usage': get_usage_status_summary(),
-    })
-    resp['Cache-Control'] = 'public, max-age=30'
-    return resp
+        from apps.ai.ai_client import get_ai_guard_status
+        from apps.core import metrics
+        from apps.core.usage import get_usage_status_summary
+
+        resp = JsonResponse({
+            'status': 'operational',
+            'service': 'codesentinel-backend',
+            'version': getattr(settings, 'APP_VERSION', '1.4.1'),
+            'timestamp': datetime.now(timezone.utc).isoformat(),
+            'ai': get_ai_guard_status(),
+            'metrics': {
+                'signups_today': metrics.get_daily_count('signups'),
+                'analyses_today': metrics.get_daily_count('analyses'),
+            },
+            'usage': get_usage_status_summary(),
+        })
+        resp['Cache-Control'] = 'public, max-age=30'
+        apply_rate_limit_headers(resp, rl_result)
+        return resp
+    except Exception:
+        logger.exception('Unexpected error in public_status')
+        return JsonResponse(_INTERNAL_ERROR_PAYLOAD, status=500)
 
 
 @api_view(['GET'])
@@ -244,22 +318,36 @@ def get_job_status_view(request, repo_id, job_id):
     Return job progress strictly scoped to the authenticated caller `uid`.
     Returns 404 when not found or owned by another user.
     """
-    uid = getattr(request, 'user_id', None)
-    if not uid:
-        return Response({'error': 'Not authenticated'}, status=401)
-
     try:
-        clean_repo_id = validate_repo_id(repo_id)
-        clean_job_id = validate_job_id(job_id)
-    except InputValidationError:
-        return Response({'error': 'Invalid repository or job identifier.', 'code': 'INVALID_INPUT'}, status=400)
+        uid = getattr(request, 'user_id', None)
+        if not uid:
+            return Response({'error': 'Not authenticated'}, status=401)
 
-    from apps.core.scan_utils import get_job_record
-    job = get_job_record(uid, clean_repo_id, clean_job_id) or db.get_job_status(uid, clean_repo_id, clean_job_id)
-    if not job:
-        return Response({'error': 'Job not found'}, status=404)
+        rl_result = enforce_rate_limit(request, 'GLOBAL', key_prefix='job_status', user_id=uid)
+        if not rl_result.allowed:
+            return rl_result.error_response
 
-    return Response({'job': job})
+        try:
+            clean_repo_id = validate_repo_id(repo_id)
+            clean_job_id = validate_job_id(job_id)
+        except InputValidationError:
+            response = Response({'error': 'Invalid repository or job identifier.', 'code': 'INVALID_INPUT'}, status=400)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        from apps.core.scan_utils import get_job_record
+        job = get_job_record(uid, clean_repo_id, clean_job_id) or db.get_job_status(uid, clean_repo_id, clean_job_id)
+        if not job:
+            response = Response({'error': 'Job not found'}, status=404)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        response = Response({'job': job})
+        apply_rate_limit_headers(response, rl_result)
+        return response
+    except Exception:
+        logger.exception('Unexpected error in get_job_status_view')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
 
 
 _MAX_CSP_REPORT_BYTES = 16384
@@ -289,42 +377,61 @@ def csp_report_view(request):
     (`application/csp-report`) and Reporting API v1 (`application/reports+json`).
     Logs sanitized directives/origins only (never query strings, bodies, or tokens).
     """
-    if request.method != 'POST':
-        return JsonResponse({'error': True, 'message': 'Method not allowed.', 'status_code': 405}, status=405)
-
-    raw_body = request.body or b''
-    if len(raw_body) > _MAX_CSP_REPORT_BYTES:
-        return JsonResponse(
-            {'error': True, 'code': 'PAYLOAD_TOO_LARGE', 'message': 'CSP report exceeds size limit.'},
-            status=413,
-        )
-
     try:
-        payload = json.loads(raw_body.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return JsonResponse({'error': True, 'code': 'INVALID_INPUT', 'message': 'Invalid CSP report JSON.'}, status=400)
+        rl_result = enforce_rate_limit(request, 'PUBLIC', key_prefix='csp_report', limit_override=30)
+        if not rl_result.allowed:
+            return rl_result.error_response
 
-    reports = []
-    if isinstance(payload, dict):
-        if isinstance(payload.get('csp-report'), dict):
-            reports.append(payload['csp-report'])
-        elif isinstance(payload.get('body'), dict):
-            reports.append(payload['body'])
-        else:
-            reports.append(payload)
-    elif isinstance(payload, list):
-        for item in payload[:10]:
-            if isinstance(item, dict):
-                reports.append(item.get('body') if isinstance(item.get('body'), dict) else item)
+        if request.method != 'POST':
+            response = JsonResponse({'error': True, 'message': 'Method not allowed.', 'status_code': 405}, status=405)
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
-    for entry in reports[:10]:
-        raw_directive = (
-            entry.get('effective-directive')
-            or entry.get('effectiveDirective')
-            or entry.get('violated-directive')
-        )
-        directive = _clean_csp_value(raw_directive)
-        blocked = _clean_csp_value(entry.get('blocked-uri') or entry.get('blockedURL'), is_url=True)
-        logger.warning('CSP violation recorded directive=%s blocked=%s', directive, blocked)
+        raw_body = request.body or b''
+        if len(raw_body) > _MAX_CSP_REPORT_BYTES:
+            response = JsonResponse(
+                {'error': True, 'code': 'PAYLOAD_TOO_LARGE', 'message': 'CSP report exceeds size limit.'},
+                status=413,
+            )
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
-    return HttpResponse(status=204)
+        try:
+            payload = json.loads(raw_body.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            response = JsonResponse(
+                {'error': True, 'code': 'INVALID_INPUT', 'message': 'Invalid CSP report JSON.'},
+                status=400,
+            )
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        reports = []
+        if isinstance(payload, dict):
+            if isinstance(payload.get('csp-report'), dict):
+                reports.append(payload['csp-report'])
+            elif isinstance(payload.get('body'), dict):
+                reports.append(payload['body'])
+            else:
+                reports.append(payload)
+        elif isinstance(payload, list):
+            for item in payload[:10]:
+                if isinstance(item, dict):
+                    reports.append(item.get('body') if isinstance(item.get('body'), dict) else item)
+
+        for entry in reports[:10]:
+            raw_directive = (
+                entry.get('effective-directive')
+                or entry.get('effectiveDirective')
+                or entry.get('violated-directive')
+            )
+            directive = _clean_csp_value(raw_directive)
+            blocked = _clean_csp_value(entry.get('blocked-uri') or entry.get('blockedURL'), is_url=True)
+            logger.warning('CSP violation recorded directive=%s blocked=%s', directive, blocked)
+
+        response = HttpResponse(status=204)
+        apply_rate_limit_headers(response, rl_result)
+        return response
+    except Exception:
+        logger.exception('Unexpected error in csp_report_view')
+        return JsonResponse(_INTERNAL_ERROR_PAYLOAD, status=500)
