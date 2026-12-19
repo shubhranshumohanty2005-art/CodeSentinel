@@ -25,7 +25,12 @@ from apps.core.validation import (
     sanitize_repo_path,
     validate_git_ref,
 )
-from apps.core.view_helpers import error_payload_from_exception, handle_domain_exception
+from apps.core.view_helpers import (
+    error_payload_from_exception,
+    get_request_id,
+    handle_domain_exception,
+    safe_error_response,
+)
 from . import services
 
 logger = logging.getLogger(__name__)
@@ -79,11 +84,25 @@ def generate_docs_view(request):
             base_ref = validate_git_ref(raw_base if raw_base not in (None, '') else 'main~10', 'base_ref')
             head_ref = validate_git_ref(raw_head if raw_head not in (None, '') else 'main', 'head_ref')
         except ConsentRequiredError as exc:
-            response = Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='CONSENT_REQUIRED',
+                default_message='Explicit AI processing consent is required.',
+                status_code=400,
+                context='generate_docs',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository, mode, or git reference.',
+                status_code=400,
+                context='generate_docs',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
@@ -122,10 +141,19 @@ def generate_docs_view(request):
                     metrics.increment('analyses')
                     emit('result', {'result': result, 'job_id': job_id})
                 except Exception as exc:
+                    req_id = get_request_id(request)
                     payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
                     safe_payload = sanitize_error_payload(payload, status_code)
-                    logger.error(f'Docs generation failed (status={status_code}): {exc}')
-                    emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
+                    logger.error(
+                        'Docs generation failed (status=%s, type=%s, request_id=%s)',
+                        status_code,
+                        type(exc).__name__,
+                        req_id,
+                    )
+                    emit(
+                        'error',
+                        {**safe_payload, 'status_code': status_code, 'job_id': job_id, 'request_id': req_id},
+                    )
 
             response = sse_job_response(_worker, uid=uid)
             apply_rate_limit_headers(response, rl_result)
@@ -147,7 +175,9 @@ def generate_docs_view(request):
             apply_rate_limit_headers(response, rl_result)
             return response
         except Exception as e:
-            resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='generate_docs'))
+            resp = sanitize_domain_response(
+                handle_domain_exception(e, uid=uid, context='generate_docs', request=request)
+            )
             safe_msg = (
                 resp.data.get('error', 'Docs generation failed.')
                 if isinstance(resp.data, dict)
@@ -200,7 +230,14 @@ def commit_docs_view(request):
                 allow_newlines=True,
             )
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository, file path, content, or commit message.',
+                status_code=400,
+                context='commit_docs',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
@@ -223,7 +260,9 @@ def commit_docs_view(request):
             apply_rate_limit_headers(response, rl_result)
             return response
         except Exception as e:
-            response = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='commit_docs'))
+            response = sanitize_domain_response(
+                handle_domain_exception(e, uid=uid, context='commit_docs', request=request)
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
     except Exception:

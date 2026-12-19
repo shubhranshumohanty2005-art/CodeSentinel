@@ -10,6 +10,7 @@ import time
 import tracemalloc
 import unittest
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlparse
 
 import requests
 
@@ -508,7 +509,8 @@ class AnalyzerBehaviorTests(unittest.TestCase):
         ]
 
         def fake_get(url, timeout=4.0, headers=None, **_kw):
-            if 'pypi.org' in url:
+            hostname = (urlparse(url).hostname or '').lower()
+            if hostname == 'pypi.org' or hostname.endswith('.pypi.org'):
                 return _make_mock_response({
                     'info': {'version': '0.27.0', 'license': 'BSD-3-Clause'},
                     'releases': {'0.27.0': [{'upload_time_iso_8601': _iso_days_ago(20)}]},
@@ -551,7 +553,8 @@ class AnalyzerBehaviorTests(unittest.TestCase):
         recent_date = _iso_days_ago(30)
 
         def fake_get(url, timeout=4.0, headers=None, **_kw):
-            if 'registry.npmjs.org' in url:
+            hostname = (urlparse(url).hostname or '').lower()
+            if hostname == 'registry.npmjs.org':
                 return _make_mock_response({
                     'dist-tags': {'latest': '1.0.0'},
                     'time': {'1.0.0': recent_date},

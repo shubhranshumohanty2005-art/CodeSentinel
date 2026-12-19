@@ -517,7 +517,7 @@ class SecurityScanApiTests(TestCase):
             self.assertEqual(no_push.status_code, 403)
             self.assertEqual(
                 no_push.json()['error'],
-                'You do not have write access to post comments on this repository.',
+                'Insufficient GitHub permissions for this repository.',
             )
             mock_post.assert_not_called()
 
@@ -538,7 +538,7 @@ class SecurityScanApiTests(TestCase):
             self.assertEqual(gh_404.status_code, 403)
             self.assertEqual(
                 gh_404.json()['error'],
-                'You do not have write access to post comments on this repository.',
+                'Insufficient GitHub permissions for this repository.',
             )
 
             # 3) Write access granted -> 200 posts ONLY markdownReport

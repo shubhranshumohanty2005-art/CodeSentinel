@@ -1,6 +1,53 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../hooks/useAuth';
+import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../../utils/markdownSafety';
+
+const DEFAULT_GITHUB_APPROVAL_URL = 'https://github.com/settings/applications';
+const APP_SETTINGS_PATH_RE = /^\/settings\/connections\/applications\/([A-Za-z0-9._-]+)$/;
+const ORG_SSO_PATH_RE = /^\/orgs\/([A-Za-z0-9._-]+)\/sso$/;
+const AUTH_REQ_RE = /^[A-Za-z0-9._~+/-]+=*$/;
+
+function sanitizeApprovalUrl(rawUrl) {
+  const transformed = safeMarkdownUrlTransform(rawUrl);
+  if (!isExternalHttpUrl(transformed)) return DEFAULT_GITHUB_APPROVAL_URL;
+
+  let parsed;
+  try {
+    parsed = new URL(transformed);
+  } catch {
+    return DEFAULT_GITHUB_APPROVAL_URL;
+  }
+
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+    return DEFAULT_GITHUB_APPROVAL_URL;
+  }
+
+  if (parsed.hostname.toLowerCase() !== 'github.com') {
+    return DEFAULT_GITHUB_APPROVAL_URL;
+  }
+
+  if (parsed.pathname === '/settings/applications') {
+    return DEFAULT_GITHUB_APPROVAL_URL;
+  }
+
+  const appMatch = APP_SETTINGS_PATH_RE.exec(parsed.pathname);
+  if (appMatch) {
+    return `https://github.com/settings/connections/applications/${encodeURIComponent(appMatch[1])}`;
+  }
+
+  const ssoMatch = ORG_SSO_PATH_RE.exec(parsed.pathname);
+  if (ssoMatch) {
+    const base = `https://github.com/orgs/${encodeURIComponent(ssoMatch[1])}/sso`;
+    const authReq = parsed.searchParams.get('authorization_request');
+    if (authReq && AUTH_REQ_RE.test(authReq)) {
+      return `${base}?authorization_request=${encodeURIComponent(authReq)}`;
+    }
+    return base;
+  }
+
+  return DEFAULT_GITHUB_APPROVAL_URL;
+}
 
 function formatRetryAfter(seconds) {
   const total = Number(seconds);
@@ -46,13 +93,9 @@ export default function ErrorNotice({ error, onRetry, compact = false }) {
   const formattedRetry =
     isRateLimit || errObj.status === 503 ? formatRetryAfter(retryAfterSec) : null;
 
-  const rawApprovalUrl = errObj.approvalUrl || errObj.approval_url;
-  const safeApprovalUrl =
-    typeof rawApprovalUrl === 'string' && rawApprovalUrl.startsWith('https://')
-      ? rawApprovalUrl
-      : 'https://github.com/settings/applications';
+  const safeApprovalUrl = sanitizeApprovalUrl(errObj.approvalUrl || errObj.approval_url);
 
-  let baseMessage = errObj.message;
+  let baseMessage = typeof errObj.message === 'string' ? errObj.message : '';
   if (!baseMessage || /^Request failed \(\d+\)$/i.test(baseMessage)) {
     if (isReconnect) {
       baseMessage = 'Your GitHub session expired or was revoked. Please reconnect GitHub.';

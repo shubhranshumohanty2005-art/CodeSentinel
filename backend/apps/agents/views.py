@@ -22,7 +22,12 @@ from apps.core.validation import (
     require_ai_consent,
     validate_repo_id,
 )
-from apps.core.view_helpers import error_payload_from_exception, handle_domain_exception
+from apps.core.view_helpers import (
+    error_payload_from_exception,
+    get_request_id,
+    handle_domain_exception,
+    safe_error_response,
+)
 from . import repo_health_agent
 
 logger = logging.getLogger(__name__)
@@ -63,11 +68,25 @@ def run_health_agent_view(request):
             require_ai_consent(data)
             owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
         except ConsentRequiredError as exc:
-            response = Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='CONSENT_REQUIRED',
+                default_message='Explicit AI processing consent is required.',
+                status_code=400,
+                context='run_health_agent',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository name or request payload.',
+                status_code=400,
+                context='run_health_agent',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
@@ -102,10 +121,19 @@ def run_health_agent_view(request):
                     metrics.increment('analyses')
                     emit('result', {'report': report, 'job_id': job_id})
                 except Exception as exc:
+                    req_id = get_request_id(request)
                     payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
                     safe_payload = sanitize_error_payload(payload, status_code)
-                    logger.error(f'Health agent failed (status={status_code}): {exc}')
-                    emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
+                    logger.error(
+                        'Health agent failed (status=%s, type=%s, request_id=%s)',
+                        status_code,
+                        type(exc).__name__,
+                        req_id,
+                    )
+                    emit(
+                        'error',
+                        {**safe_payload, 'status_code': status_code, 'job_id': job_id, 'request_id': req_id},
+                    )
 
             response = sse_job_response(_worker, uid=uid)
             apply_rate_limit_headers(response, rl_result)
@@ -120,7 +148,9 @@ def run_health_agent_view(request):
             apply_rate_limit_headers(response, rl_result)
             return response
         except Exception as e:
-            resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='run_health_agent'))
+            resp = sanitize_domain_response(
+                handle_domain_exception(e, uid=uid, context='run_health_agent', request=request)
+            )
             safe_msg = (
                 resp.data.get('error', 'Health agent failed.')
                 if isinstance(resp.data, dict)
@@ -149,7 +179,14 @@ def get_health_report_view(request, repo_id):
         try:
             clean_repo_id = validate_repo_id(repo_id)
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository ID.',
+                status_code=400,
+                context='get_health_report',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
