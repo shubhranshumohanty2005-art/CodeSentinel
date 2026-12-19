@@ -1514,13 +1514,13 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
         self.assertEqual(nat_blocked.status_code, 429)
         self.assertTrue(int(nat_blocked['Retry-After']) >= 1)
 
-        # 2. Same token replayed > 10 times from one IP hits 429 with Retry-After on attempt 11
+        # 2. Same token replayed > RL_AUTH_PER_MIN (5) times from one IP hits 429 with Retry-After on attempt 6
         PublicEndpointRateLimitMiddleware.clear_fallback_history()
         replay_ip = '198.51.100.11'
         with self.settings(DEBUG=False), \
              patch('apps.core.throttling.time.time', return_value=1700000010.0), \
              patch('apps.core.firebase_auth.verify_firebase_token', return_value=None):
-            for idx in range(10):
+            for idx in range(5):
                 resp = client.post(
                     '/api/auth/session/',
                     data=_json.dumps({'firebase_token': 'replayed-token-secret-xyz'}),
@@ -1536,13 +1536,14 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
             )
         self.assertEqual(blocked.status_code, 429)
         self.assertTrue(int(blocked['Retry-After']) >= 1)
+        self.assertEqual(blocked['X-RateLimit-Limit'], '5')
 
-        # 3. Token-less requests keep strict 10/min IP-only limit
+        # 3. Token-less requests keep strict RL_AUTH_PER_MIN (5/min) IP-only limit
         anon_ip = '198.51.100.12'
         with self.settings(DEBUG=False), \
              patch('apps.core.throttling.time.time', return_value=1700000010.0), \
              patch('apps.core.firebase_auth.verify_firebase_token', return_value=None):
-            for _idx in range(10):
+            for _idx in range(5):
                 resp = client.post(
                     '/api/auth/session/',
                     data=_json.dumps({}),
@@ -1567,6 +1568,7 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
         client = Client()
         fail_ip = '198.51.100.13'
         with self.settings(DEBUG=False), \
+             patch.dict('os.environ', {'RL_AUTH_PER_MIN': '10'}), \
              patch('apps.core.throttling.time.time', return_value=1700000010.0), \
              patch('apps.core.firebase_auth.verify_firebase_token', return_value=None), \
              patch('apps.core.throttling.default_cache.add', side_effect=ConnectionError('redis down')):
@@ -1653,7 +1655,7 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
              patch('apps.core.throttling.time.time', return_value=1700000200.0), \
              patch('apps.core.firebase_auth.verify_firebase_token', return_value=None):
             statuses = []
-            for idx in range(11):
+            for idx in range(6):
                 c = Client()
                 r = c.post(
                     '/api/auth/session/',
@@ -1666,9 +1668,9 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
                 )
                 statuses.append((r.status_code, r.get('Retry-After')))
 
-        self.assertTrue(all(s in (400, 401, 503) for s, _ in statuses[:10]), statuses)
-        self.assertEqual(statuses[10][0], 429)
-        self.assertIsNotNone(statuses[10][1])
+        self.assertTrue(all(s in (400, 401, 503) for s, _ in statuses[:5]), statuses)
+        self.assertEqual(statuses[5][0], 429)
+        self.assertIsNotNone(statuses[5][1])
 
         # Scenario B: Right-most XFF minus NUM_PROXIES without CF headers
         PublicEndpointRateLimitMiddleware.clear_fallback_history()
@@ -1676,7 +1678,7 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
              patch('apps.core.throttling.time.time', return_value=1700000300.0), \
              patch('apps.core.firebase_auth.verify_firebase_token', return_value=None):
             xff_statuses = []
-            for idx in range(11):
+            for idx in range(6):
                 c = Client()
                 r = c.post(
                     '/api/auth/session/',
@@ -1687,9 +1689,9 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
                 )
                 xff_statuses.append((r.status_code, r.get('Retry-After')))
 
-        self.assertTrue(all(s in (400, 401, 503) for s, _ in xff_statuses[:10]), xff_statuses)
-        self.assertEqual(xff_statuses[10][0], 429)
-        self.assertIsNotNone(xff_statuses[10][1])
+        self.assertTrue(all(s in (400, 401, 503) for s, _ in xff_statuses[:5]), xff_statuses)
+        self.assertEqual(xff_statuses[5][0], 429)
+        self.assertIsNotNone(xff_statuses[5][1])
 
     def test_ip_burst_throttle_shares_key_across_rotating_proxy_hops(self):
         from django.test import RequestFactory

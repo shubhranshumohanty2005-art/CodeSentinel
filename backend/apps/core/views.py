@@ -32,19 +32,22 @@ def health_check(request):
     """
     GET /api/health (or /api/health/)
 
-    Lightweight liveness check with zero DB/Redis/Firebase work by default.
-    Pass ?deep=true to verify Redis and Firebase connectivity.
+    Lightweight liveness check with zero DB/Redis/Firebase work by default
+    (PublicEndpointRateLimitMiddleware enforces HEALTH_RATE_LIMIT via cache).
+    Pass ?deep=true to verify Redis and Firebase connectivity (stricter 15/min cap).
     """
     try:
         deep = request.GET.get('deep', 'false').lower() == 'true'
-        rl_result = enforce_rate_limit(
-            request,
-            'PUBLIC',
-            key_prefix='health_deep' if deep else 'health',
-            limit_override=15 if deep else None,
-        )
-        if not rl_result.allowed:
-            return rl_result.error_response
+        rl_result = None
+        if deep:
+            rl_result = enforce_rate_limit(
+                request,
+                'PUBLIC',
+                key_prefix='health_deep',
+                limit_override=15,
+            )
+            if not rl_result.allowed:
+                return rl_result.error_response
 
         if request.method not in ('GET', 'HEAD'):
             response = JsonResponse({'error': 'Method not allowed'}, status=405)

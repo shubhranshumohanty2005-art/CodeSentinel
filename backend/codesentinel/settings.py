@@ -377,6 +377,7 @@ LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'UTC'
 USE_TZ = True
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+TEST_RUNNER = 'codesentinel.test_runner.CodeSentinelTestRunner'
 
 _log_format = os.getenv('LOG_FORMAT', 'simple' if DEBUG else 'json').lower()
 _default_formatter = 'json' if _log_format == 'json' else 'simple'

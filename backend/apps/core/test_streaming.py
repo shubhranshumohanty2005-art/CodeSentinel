@@ -332,13 +332,30 @@ class StreamingAndJobRecoveryTests(TestCase):
             ('noncode_only', 'diff --git a/README.md b/README.md\n+++ b/README.md\n@@ -1 +1 @@\n+hello\n'),
         )
         endpoints = (
-            ('/api/security-scan/?stream=true', 'apps.security_scan.services.generate_json'),
-            ('/api/coverage-gaps/?stream=true', 'apps.coverage_gap.services.generate_json'),
-            ('/api/breaking-changes/?stream=true', 'apps.breaking_change.services.generate_json'),
+            (
+                '/api/security-scan/?stream=true',
+                'apps.security_scan.services.generate_json',
+                'apps.security_scan.views.enforce_rate_limit',
+            ),
+            (
+                '/api/coverage-gaps/?stream=true',
+                'apps.coverage_gap.services.generate_json',
+                'apps.coverage_gap.views.enforce_rate_limit',
+            ),
+            (
+                '/api/breaking-changes/?stream=true',
+                'apps.breaking_change.services.generate_json',
+                'apps.breaking_change.views.enforce_rate_limit',
+            ),
+        )
+        from apps.core.rate_limit import RateLimitResult
+        _allowed_rl = RateLimitResult(
+            allowed=True, limit=8, remaining=7, reset=2000000000, retry_after=0, tier='EXPENSIVE', backend='test'
         )
         for case_name, diff_text in diff_cases:
-            for url, ai_target in endpoints:
+            for url, ai_target, rl_target in endpoints:
                 with self.settings(DEBUG=False), \
+                     patch(rl_target, return_value=_allowed_rl), \
                      patch('apps.core.firebase_auth.verify_firebase_token', side_effect=self._fake_verify), \
                      patch('apps.core.throttling.AIGenerationHourlyThrottle.allow_request', return_value=True), \
                      patch('apps.core.throttling.AIGenerationDailyThrottle.allow_request', return_value=True), \
