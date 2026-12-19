@@ -25,6 +25,8 @@ from apps.ai.guardrails import (
     sanitize_ai_json_strings,
     sanitize_prompt_text,
 )
+from apps.core.http_safety import get_outbound_timeout
+from apps.core.in_flight import build_safe_call_key, deduped_cached_call
 from apps.core.redis_client import get_redis
 from apps.core.timing import timed
 from apps.core.usage import get_protective_max_tokens, is_protective_mode, record_ai_call
@@ -37,8 +39,23 @@ from apps.github_integration.url_safety import (
 logger = logging.getLogger(__name__)
 
 # Short per-provider timeout so slow/hung providers fail fast to fallback
-PROVIDER_TIMEOUT = float(os.getenv("AI_PROVIDER_TIMEOUT", "10.0"))
+PROVIDER_TIMEOUT = get_outbound_timeout("AI_PROVIDER_TIMEOUT", 10.0)
 CIRCUIT_OPEN_SECONDS = int(os.getenv("AI_CIRCUIT_OPEN_SECONDS", "60"))
+
+
+def get_chain_timeout() -> float:
+    """Return the overall AI fallback chain deadline in seconds (bounded [1.0, 60.0])."""
+    return get_outbound_timeout("AI_CHAIN_TIMEOUT", 25.0)
+
+
+def get_ai_cache_ttl() -> int:
+    """Return short-TTL Redis cache duration in seconds for opt-in cached AI calls (0 disables)."""
+    raw = os.getenv("AI_CACHE_TTL", "45")
+    try:
+        ttl = int(str(raw).strip())
+    except ValueError:
+        ttl = 45
+    return min(300, max(0, ttl))
 
 
 class AIRateLimitError(RuntimeError):
@@ -473,23 +490,12 @@ def _supports_max_tokens(fn):
         return False
 
 
-def generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None):  # NOSONAR
-    """
-    Generate AI response with kill-switch, global daily budget, bounded concurrency,
-    secret redaction, input/output caps, automatic fallback chain, short timeout,
-    circuit breaker, and protective token caps.
-
-    Tries NVIDIA NIM -> Gemini -> Groq in order.
-    Returns a dict: { "content": str, "provider": str }
-    """
+def _prepare_ai_request(prompt, system=None, max_tokens=None):
+    """Validate, redact secrets, cap input length, and compute effective output token cap."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("Prompt must be a non-empty string")
     if system is not None and not isinstance(system, str):
         raise ValueError("System prompt must be a string")
-
-    _check_kill_switch()
-    _consume_daily_budget()
-    record_ai_call(uid=uid)
 
     safe_prompt = sanitize_prompt_text(prompt, max_chars=MAX_PROMPT_CHARS, redact_secrets=True)
     safe_system = (
@@ -511,6 +517,14 @@ def generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None):  
     if protective:
         logger.info("AI protective mode active (>=95% daily quota); capping max_tokens=%d", effective_cap)
 
+    return safe_prompt, safe_system, effective_cap
+
+
+def _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap):
+    """Execute the AI fallback chain with budget guard, concurrency limit, and chain deadline."""
+    _consume_daily_budget()
+    record_ai_call(uid=uid)
+
     errors = []
     rate_limited_count = 0
     _this_module = sys.modules[__name__]
@@ -519,9 +533,16 @@ def generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None):  
     healthy = [(n, fn) for n, fn in all_providers if not _is_circuit_open(n)]
     # If every circuit is open, try all providers anyway to allow recovery
     providers = healthy if healthy else all_providers
+    chain_timeout = get_chain_timeout()
+    chain_deadline = time.monotonic() + chain_timeout
 
     with _ai_concurrency_guard():
-        for provider_name, provider_fn in providers:
+        for idx, (provider_name, provider_fn) in enumerate(providers):
+            if idx > 0 and time.monotonic() >= chain_deadline:
+                msg = f"AI chain deadline exceeded ({chain_timeout:.1f}s); aborting fallback before {provider_name}"
+                logger.warning(msg)
+                errors.append(msg)
+                break
             try:
                 logger.info(f"Trying AI provider: {provider_name}")
                 start = time.time()
@@ -569,19 +590,8 @@ def generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None):  
     raise RuntimeError(f"All AI providers failed: {error_summary}")
 
 
-def generate_json(prompt, system=None, uid=None, max_tokens=None):
-    """
-    Convenience wrapper that requests JSON output, strictly parses a JSON object,
-    and redacts any secrets before returning.
-
-    Returns: dict with 'data' (parsed JSON dict), 'provider' (str)
-    """
-    gen_kwargs = {"system": system, "json_mode": True}
-    if uid is not None:
-        gen_kwargs["uid"] = uid
-    if max_tokens is not None:
-        gen_kwargs["max_tokens"] = max_tokens
-    result = generate(prompt, **gen_kwargs)
+def _parse_json_result(result):
+    """Strictly parse and secret-redact a JSON object from an AI provider response dict."""
     content = result.get("content") or ""
     try:
         data = json.loads(content)
@@ -603,3 +613,100 @@ def generate_json(prompt, system=None, uid=None, max_tokens=None):
         "data": sanitize_ai_json_strings(data),
         "provider": result["provider"],
     }
+
+
+def _execute_generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None, use_cache=False, cache_ttl=None):
+    safe_prompt, safe_system, effective_cap = _prepare_ai_request(prompt, system=system, max_tokens=max_tokens)
+    _check_kill_switch()
+
+    ttl = get_ai_cache_ttl() if cache_ttl is None else max(0, int(cache_ttl))
+    if use_cache and ttl > 0:
+        cache_key = build_safe_call_key(
+            'ai_resp',
+            uid or 'anon',
+            bool(json_mode),
+            effective_cap,
+            safe_system or '',
+            safe_prompt,
+        )
+        return deduped_cached_call(
+            cache_key,
+            ttl,
+            lambda: _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap),
+        )
+
+    return _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap)
+
+
+def generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None, use_cache=False):  # NOSONAR
+    """
+    Generate AI response with kill-switch, global daily budget, bounded concurrency,
+    secret redaction, input/output caps, automatic fallback chain, short timeout,
+    overall chain deadline, circuit breaker, and protective token caps.
+
+    Tries NVIDIA NIM -> Gemini -> Groq in order.
+    Returns a dict: { "content": str, "provider": str }
+    """
+    return _execute_generate(
+        prompt,
+        system=system,
+        json_mode=json_mode,
+        uid=uid,
+        max_tokens=max_tokens,
+        use_cache=use_cache,
+    )
+
+
+def generate_cached(prompt, system=None, json_mode=False, uid=None, max_tokens=None, ttl_seconds=None):
+    """Opt-in cached & singleflight-deduplicated wrapper around ``generate()``."""
+    return _execute_generate(
+        prompt,
+        system=system,
+        json_mode=json_mode,
+        uid=uid,
+        max_tokens=max_tokens,
+        use_cache=True,
+        cache_ttl=ttl_seconds,
+    )
+
+
+def generate_json(prompt, system=None, uid=None, max_tokens=None):
+    """
+    Convenience wrapper that requests JSON output, strictly parses a JSON object,
+    and redacts any secrets before returning.
+
+    Returns: dict with 'data' (parsed JSON dict), 'provider' (str)
+    """
+    gen_kwargs = {"system": system, "json_mode": True}
+    if uid is not None:
+        gen_kwargs["uid"] = uid
+    if max_tokens is not None:
+        gen_kwargs["max_tokens"] = max_tokens
+    result = generate(prompt, **gen_kwargs)
+    return _parse_json_result(result)
+
+
+def generate_json_cached(prompt, system=None, uid=None, max_tokens=None, ttl_seconds=None):
+    """
+    Opt-in cached & singleflight-deduplicated wrapper for structured JSON AI responses.
+
+    Caches only after secret redaction and strict JSON object validation, so malformed
+    outputs and upstream errors are never cached.
+    """
+    safe_prompt, safe_system, effective_cap = _prepare_ai_request(prompt, system=system, max_tokens=max_tokens)
+    _check_kill_switch()
+
+    ttl = get_ai_cache_ttl() if ttl_seconds is None else max(0, int(ttl_seconds))
+    cache_key = build_safe_call_key(
+        'ai_json',
+        uid or 'anon',
+        effective_cap,
+        safe_system or '',
+        safe_prompt,
+    )
+
+    def _invoke():
+        raw_result = _run_provider_chain(safe_prompt, safe_system, True, uid, effective_cap)
+        return _parse_json_result(raw_result)
+
+    return deduped_cached_call(cache_key, ttl, _invoke)

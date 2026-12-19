@@ -14,6 +14,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from django.conf import settings
+from apps.core.http_safety import ResponseTooLargeError, get_outbound_timeout, read_bounded_json
 from apps.core.redis_client import get_redis, cache_get_json, cache_set_json
 from apps.core.timing import timed
 from apps.github_integration.url_safety import (
@@ -29,6 +30,23 @@ logger = logging.getLogger(__name__)
 
 GITHUB_API_BASE = "https://api.github.com"
 CACHE_TTL = 60  # seconds
+DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB
+
+
+def get_github_request_timeout() -> float:
+    """Return bounded GitHub outbound HTTP timeout in seconds ([1.0, 60.0])."""
+    return get_outbound_timeout('GITHUB_REQUEST_TIMEOUT', 15.0)
+
+
+def get_max_response_bytes() -> int:
+    """Return the maximum permitted GitHub JSON response size in bytes."""
+    raw = os.getenv('GITHUB_MAX_RESPONSE_BYTES')
+    if raw is not None and raw.strip() != '':
+        try:
+            return max(1024, int(raw.strip()))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_RESPONSE_BYTES
 
 
 class GitHubAPIError(Exception):
@@ -201,11 +219,15 @@ def _cached_get(url, token, params=None):
         "Accept": "application/vnd.github.v3+json",
     }
     session = get_session()
+    timeout = get_github_request_timeout()
     with timed('github_api', desc=url.replace(GITHUB_API_BASE, '')):
-        response = session.get(url, headers=headers, params=params, timeout=30, allow_redirects=False)
+        response = session.get(url, headers=headers, params=params, timeout=timeout, allow_redirects=False)
     ensure_no_redirect_response(response)
     _raise_github_error(response)
-    data = response.json()
+    try:
+        data = read_bounded_json(response, max_bytes=get_max_response_bytes())
+    except ResponseTooLargeError as exc:
+        raise GitHubAPIError(str(exc), status_code=502, code='GITHUB_RESPONSE_TOO_LARGE') from exc
 
     cache_set_json(key, data, CACHE_TTL)
     return data
@@ -222,9 +244,10 @@ def _github_request(method, url, token, data=None, headers_extra=None):
         headers.update(headers_extra)
 
     session = get_session()
+    timeout = get_github_request_timeout()
     with timed('github_api', desc=f"{method} {url.replace(GITHUB_API_BASE, '')}"):
         response = session.request(
-            method, url, headers=headers, json=data, timeout=30, allow_redirects=False
+            method, url, headers=headers, json=data, timeout=timeout, allow_redirects=False
         )
     ensure_no_redirect_response(response)
     _raise_github_error(response)
@@ -253,8 +276,9 @@ def list_user_repos_page(token, page=1, per_page=100, etag=None):
 
     params = {"per_page": per_page, "sort": "updated", "page": page}
     session = get_session()
+    timeout = get_github_request_timeout()
     with timed('github_api', desc=f"/user/repos?page={page}"):
-        response = session.get(url, headers=headers, params=params, timeout=15, allow_redirects=False)
+        response = session.get(url, headers=headers, params=params, timeout=timeout, allow_redirects=False)
 
     ensure_no_redirect_response(response, allow_304=True)
     if response.status_code == 304:
@@ -335,8 +359,9 @@ def get_pr_diff(token, owner, repo, pr_number, max_bytes=2 * 1024 * 1024):
         "Accept": "application/vnd.github.v3.diff",
     }
     session = get_session()
+    timeout = get_github_request_timeout()
     with timed('github_api', desc=f"/repos/{clean_owner}/{clean_repo}/pulls/{num} diff"):
-        response = session.get(url, headers=headers, timeout=30, stream=True, allow_redirects=False)
+        response = session.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=False)
         try:
             ensure_no_redirect_response(response)
             _raise_github_error(response)
