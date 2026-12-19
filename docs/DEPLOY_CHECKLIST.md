@@ -96,17 +96,42 @@ Trigger a **Redeploy** on Vercel after adding or changing any `VITE_*` variable,
 
 ---
 
-## 5. Vercel Firewall Rate-Limit Rule
+## 5. Edge Protection — Cloudflare in Front of Render (Recommended)
 
-**Click-path:** `Vercel Dashboard → Project → Firewall → Add Rule → Rate Limit`
+> **Why Option (b) Instead of a Vercel `/api/*` Rewrite:**
+> CodeSentinel's React SPA calls `https://codesentinel-1-w52d.onrender.com/api/*` directly, so a Vercel Firewall rule on `/api/*` does **not** see backend traffic. Proxying `/api/*` through Vercel Hobby rewrites introduces tight edge timeouts and origin-transfer caps that interrupt/buffer long-running **Server-Sent Events (`text/event-stream`)** scans. Render already sits behind Cloudflare (`Server: cloudflare`, `CF-RAY`), so placing your own **Cloudflare Free** zone in front of Render protects `/api/*` at the edge without breaking SSE.
 
-Suggested rule configuration:
-- **Condition:** `Request Path` **starts with** `/api/` *(and/or add a rule for `/login` if protecting the SPA entry point from automated scraping)*
-- **Rate Limit:** `100` requests per `60s` per **IP** (Fixed or Sliding Window)
-- **Action:** `Deny` (returns `429 Too Many Requests`)
-- Click **Save** and **Publish Changes**.
+### 5a. Cloudflare Free Setup (Custom API Subdomain)
+1. Add your domain to **Cloudflare** (Free plan) and create a **Proxied** (orange cloud) `CNAME` record:
+   - **Name:** `api` (e.g., `api.yourdomain.com`)
+   - **Target:** `codesentinel-1-w52d.onrender.com`
+   - **Proxy status:** `Proxied` (orange cloud ON)
+2. In **SSL/TLS → Overview**, set mode to **Full (strict)**.
+3. In **Render Dashboard → `CodeSentinel-1` → Settings → Custom Domains**, add `api.yourdomain.com` and verify TLS.
+4. Set **`VITE_API_BASE_URL=https://api.yourdomain.com/api`** on Vercel and update **`ALLOWED_ORIGIN`** / **`CORS_ALLOWED_ORIGINS`** on Render if needed (browser `Origin` stays `https://code-sentinel-seven.vercel.app`).
 
-> **Important Routing Note:** Because CodeSentinel's React SPA calls `https://codesentinel-1-w52d.onrender.com/api/*` directly, **production API traffic bypasses Vercel Firewall**. Apply matching edge protection on the Render / Cloudflare side for `/api/*` in addition to the Django/Upstash middleware in `backend/apps/core/rate_limit.py`.
+### 5b. Cloudflare Free Rate-Limit Rule (1 Free Rule)
+**Click-path:** `Cloudflare Dashboard → Security → WAF → Rate limiting rules → Create rule`
+- **Rule name:** `API Flood Protection`
+- **When incoming requests match:** `URI Path` **starts with** `/api/`
+- **With the same characteristics:** `IP`
+- **When rate exceeds:** `100` requests per `10 seconds`
+- **Then take action:** `Block` (returns HTTP `429 Too Many Requests`, or choose `Managed Challenge` for browser traffic)
+- **Duration:** `10 seconds` (or `60 seconds` to cool down sustained floods)
+- Click **Deploy**.
+
+### 5c. Proxy-Hop Count (`THROTTLE_TRUSTED_PROXIES`) & Direct-Origin Protection
+- **Default Render URL (`https://codesentinel-1-w52d.onrender.com`):** Client → Render Cloudflare Edge → Render LB → Gunicorn = **`THROTTLE_TRUSTED_PROXIES=3`** (already set in `render.yaml`).
+- **Extra Cloudflare Free Custom Domain in front of Render:** adds 1 proxied hop — update **`THROTTLE_TRUSTED_PROXIES=4`** on Render so `get_client_ip()` resolves the real client IP via `CF-Connecting-IP` (when `CF-RAY` is present) or right-indexed `X-Forwarded-For` (`chain[-4]`).
+- **Origin-only traffic:** Render Free does not support source-IP firewalling on `*.onrender.com`. To prevent bypassing your Cloudflare WAF rule, add a Cloudflare **Transform Rule → Modify Request Header** injecting a random shared header (e.g., `X-Origin-Verify: <secret>`), keep the direct `*.onrender.com` URL unadvertised, and validate that header in a lightweight middleware or Cloudflare Worker if you upgrade/enable custom-domain-only routing.
+
+### 5d. GitHub Webhook Configuration
+**Click-path:** `GitHub Repo → Settings → Webhooks → Add webhook`
+- **Payload URL:** `https://codesentinel-1-w52d.onrender.com/api/github/webhook/` *(or `https://api.yourdomain.com/api/github/webhook/` after step 5a)*
+- **Content type:** `application/json`
+- **Secret:** exact same random string stored in Render env var **`GITHUB_WEBHOOK_SECRET`**
+- **Events:** select only the events you need (e.g., `Pull requests`, `Push`).
+- Without `GITHUB_WEBHOOK_SECRET` set on Render, the endpoint fails closed with HTTP `503`.
 
 ---
 

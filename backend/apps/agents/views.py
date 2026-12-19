@@ -107,7 +107,7 @@ def run_health_agent_view(request):
                     logger.error(f'Health agent failed (status={status_code}): {exc}')
                     emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
 
-            response = sse_job_response(_worker)
+            response = sse_job_response(_worker, uid=uid)
             apply_rate_limit_headers(response, rl_result)
             return response
 
