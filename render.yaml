@@ -36,6 +36,12 @@ services:
         value: "30"
       - key: RL_EXPENSIVE_DAILY_PER_USER
         value: "100"
+      - key: RL_EXPENSIVE_GLOBAL_PER_MIN
+        value: "60"
+      - key: RL_ABUSE_ALERT_THRESHOLD
+        value: "20"
+      - key: RL_ABUSE_ALERT_WINDOW_SECONDS
+        value: "600"
       - key: MAX_BODY_BYTES
         value: "1048576"
       - key: GUNICORN_WORKERS

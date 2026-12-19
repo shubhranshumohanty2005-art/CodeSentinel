@@ -76,6 +76,38 @@ On `/dashboard` or any analyzer repo selector (`RepoSelect`), wait for repositor
 
 ---
 
+## Automated Authenticated Smoke Test (`scripts/smoke-test.js`)
+
+Run this zero-dependency Node 20+ script after deploying backend changes to verify `/api/auth/me/`, cheap read/validation probes across all 5 core tools (no false `429`/`5xx`), and optional SSE completion + 3-stream concurrency capping (`429 CONCURRENT_STREAM_LIMIT`):
+
+### 1. Get a Short-Lived Firebase ID Token (Never Commit or Share It)
+1. Sign in at `https://code-sentinel-seven.vercel.app/login`.
+2. Open DevTools (`F12`) → **Network**, filter by `codesentinel-1-w52d.onrender.com`, and reload `/dashboard`.
+3. Click any authenticated API request (e.g. `GET /api/repos`) → **Headers** → copy the token value after `Authorization: Bearer `.
+   *(Firebase ID tokens expire after ~1 hour; treat it like a password and close the terminal when done.)*
+
+### 2. Run the Script
+```bash
+# PowerShell (Windows)
+$env:TEST_AUTH_TOKEN="<paste-firebase-id-token>"
+node scripts/smoke-test.js
+
+# Optional: include SSE completion + 3-concurrent-stream cap check
+$env:SMOKE_TEST_REPO="owner/repo"
+node scripts/smoke-test.js
+
+# Bash / macOS / Linux
+TEST_AUTH_TOKEN="<paste-firebase-id-token>" node scripts/smoke-test.js
+```
+
+To verify GitHub webhook HMAC enforcement after setting `GITHUB_WEBHOOK_SECRET` on Render:
+```bash
+node scripts/setup-webhook.js                          # generates secret + prints GitHub settings
+GITHUB_WEBHOOK_SECRET="<secret>" node scripts/test-webhook.js
+```
+
+---
+
 ## Emergency Rollback Quick Reference
 
 If a production regression is isolated to PR #23 (`c3c4a5e`), revert only the offending merge/commit on a new branch:

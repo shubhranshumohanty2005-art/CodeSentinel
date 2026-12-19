@@ -451,3 +451,139 @@ class ClientIpAndMiddlewareAndSettingsTests(TestCase):
         self.assertEqual(cfg_override['FILE_UPLOAD_MAX_MEMORY_SIZE'], 524288)
         self.assertEqual(cfg_override['ALLOWED_ORIGIN'], 'https://code-sentinel-seven.vercel.app')
         self.assertNotIn('https://*.evil.example', cfg_override['CORS_ALLOWED_ORIGINS'])
+
+
+class RateLimitMonitoringAndCircuitBreakerTests(TestCase):
+    """Verify global expensive circuit breaker, UTC daily cap reset, abuse alerts, and reconnect."""
+
+    def setUp(self):
+        reset_local_state()
+        self.fake_redis = FakeRedisClient()
+        self.rf = RequestFactory()
+
+    def _clean_rl_env(self):
+        return {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+
+    def test_global_expensive_circuit_breaker_blocks_distributed_ips_with_503(self):
+        env = {**self._clean_rl_env(), 'RL_EXPENSIVE_PER_MIN': '10', 'RL_EXPENSIVE_GLOBAL_PER_MIN': '3'}
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
+            for idx in range(3):
+                req = self.rf.post('/api/pr-review/analyze/', REMOTE_ADDR=f'203.0.113.{idx + 1}')
+                res = enforce_rate_limit(req, 'EXPENSIVE', 'pr_review_analyze', user_id=f'dist-u-{idx}')
+                self.assertTrue(res.allowed)
+
+            req4 = self.rf.post('/api/pr-review/analyze/', REMOTE_ADDR='203.0.113.99')
+            with self.assertLogs('apps.core.rate_limit', level='WARNING') as cm:
+                blocked = enforce_rate_limit(req4, 'EXPENSIVE', 'pr_review_analyze', user_id='dist-u-99')
+
+        self.assertFalse(blocked.allowed)
+        self.assertEqual(blocked.error_response.status_code, 503)
+        self.assertIn('Retry-After', blocked.error_response)
+        self.assertTrue(any(getattr(r, 'event', None) == 'expensive_circuit_breaker_open' for r in cm.records))
+
+    def test_daily_user_cap_resets_at_utc_midnight_and_blocks_ip_rotation(self):
+        from datetime import datetime, timezone
+
+        env = {**self._clean_rl_env(), 'RL_EXPENSIVE_PER_MIN': '20', 'RL_EXPENSIVE_DAILY_PER_USER': '2'}
+        before_midnight = datetime(2026, 12, 19, 23, 59, 0, tzinfo=timezone.utc).timestamp()
+        after_midnight = datetime(2026, 12, 20, 0, 0, 5, tzinfo=timezone.utc).timestamp()
+
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis):
+            with patch('apps.core.rate_limit.time.time', return_value=before_midnight):
+                r1 = enforce_rate_limit(
+                    self.rf.post('/api/pr-review/analyze/', REMOTE_ADDR='198.51.100.1'),
+                    'EXPENSIVE', 'pr_review', user_id='rotate-user',
+                )
+                r2 = enforce_rate_limit(
+                    self.rf.post('/api/docs/generate/', REMOTE_ADDR='198.51.100.2'),
+                    'EXPENSIVE', 'docs', user_id='rotate-user',
+                )
+                r3 = enforce_rate_limit(
+                    self.rf.post('/api/bug-triage/analyze/', REMOTE_ADDR='198.51.100.3'),
+                    'EXPENSIVE', 'triage', user_id='rotate-user',
+                )
+                self.assertTrue(r1.allowed)
+                self.assertTrue(r2.allowed)
+                self.assertFalse(r3.allowed)
+                self.assertEqual(r3.error_response.status_code, 429)
+                self.assertEqual(r3.retry_after, 60)
+
+            # Immediately after UTC midnight, quota resets cleanly
+            with patch('apps.core.rate_limit.time.time', return_value=after_midnight):
+                r_next_day = enforce_rate_limit(
+                    self.rf.post('/api/pr-review/analyze/', REMOTE_ADDR='198.51.100.4'),
+                    'EXPENSIVE', 'pr_review', user_id='rotate-user',
+                )
+                self.assertTrue(r_next_day.allowed)
+
+    def test_repeated_429_triggers_structured_abuse_alert(self):
+        env = {
+            **self._clean_rl_env(),
+            'RL_AUTH_PER_MIN': '1',
+            'RL_ABUSE_ALERT_THRESHOLD': '20',
+            'RL_ABUSE_ALERT_WINDOW_SECONDS': '600',
+        }
+        req = self.rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.200')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700001000.0):
+            # 1 allowed + 20 blocked (no alert yet)
+            self.assertTrue(enforce_rate_limit(req, 'AUTH', 'login').allowed)
+            for _ in range(20):
+                self.assertFalse(enforce_rate_limit(req, 'AUTH', 'login').allowed)
+
+            # 21st 429 in window triggers structured abuse alert without leaking raw IP
+            with self.assertLogs('apps.core.rate_limit', level='WARNING') as cm:
+                self.assertFalse(enforce_rate_limit(req, 'AUTH', 'login').allowed)
+
+        abuse_logs = [r for r in cm.records if getattr(r, 'event', None) == 'rate_limit_abuse_detected']
+        self.assertEqual(len(abuse_logs), 1)
+        self.assertEqual(abuse_logs[0].actor_type, 'ip')
+        self.assertEqual(abuse_logs[0].count, 21)
+        self.assertNotIn('198.51.100.200', abuse_logs[0].getMessage())
+
+    def test_structured_fail_open_and_fail_closed_logs(self):
+        req = self.rf.get('/api/status', REMOTE_ADDR='198.51.100.210')
+        with patch.dict(os.environ, self._clean_rl_env(), clear=True), \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('down')):
+            with self.assertLogs('apps.core.rate_limit', level='WARNING') as cm_open:
+                res_open = enforce_rate_limit(req, 'PUBLIC', 'status')
+            with self.assertLogs('apps.core.rate_limit', level='ERROR') as cm_closed:
+                res_closed = enforce_rate_limit(req, 'AUTH', 'login')
+
+        self.assertTrue(res_open.allowed)
+        self.assertEqual(res_closed.error_response.status_code, 503)
+        self.assertTrue(any(getattr(r, 'event', None) == 'rate_limit_fail_open' for r in cm_open.records))
+        self.assertTrue(any(getattr(r, 'event', None) == 'rate_limit_fail_closed' for r in cm_closed.records))
+
+    def test_cold_start_redis_reconnect_after_cooldown(self):
+        from apps.core import redis_client
+
+        redis_client.reset_redis_client()
+        try:
+            # Simulate transient Render cold-start Redis drop
+            with patch.object(redis_client, '_FAIL_OPEN_COOLDOWN_SEC', 1):
+                redis_client._trip_fail_open(ConnectionError('sleeping'))
+            with patch('apps.core.rate_limit.time.time', return_value=1700002000.0):
+                res_down = enforce_rate_limit(
+                    self.rf.get('/api/status', REMOTE_ADDR='198.51.100.220'), 'PUBLIC', 'status'
+                )
+                self.assertEqual(res_down.backend, 'fail_open')
+
+            # After cooldown expires, get_redis() reconnects cleanly and rate limiting resumes on Redis
+            redis_client._redis_down_until = 0.0
+            with patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+                 patch('apps.core.rate_limit.time.time', return_value=1700002010.0):
+                res_up = enforce_rate_limit(
+                    self.rf.get('/api/status', REMOTE_ADDR='198.51.100.220'), 'PUBLIC', 'status'
+                )
+                self.assertTrue(res_up.allowed)
+                self.assertEqual(res_up.backend, 'redis')
+        finally:
+            redis_client.reset_redis_client()
