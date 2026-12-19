@@ -168,28 +168,38 @@ const formatHeaders = (headers) => {
   return parts.length > 0 ? parts.join(', ') : '(none)'
 }
 
-const runBurst = async ({ tier, endpoint, count, makeRequest, expect429 = true }) => {
+const runBurst = async ({ tier, endpoint, count, makeRequest, expect429 = true, concurrency = 1 }) => {
   const counts = {}
   let first429 = null
   let sample429Headers = null
   let lastHeaders = {}
   let lastError = null
+  let nextIndex = 1
+  let completed = 0
 
-  for (let i = 1; i <= count; i += 1) {
-    const spec = makeRequest(i)
-    const res = await sendRequest(spec)
-    const key = String(res.status)
-    counts[key] = (counts[key] || 0) + 1
-    lastHeaders = res.headers
+  const workerCount = Math.max(1, Math.min(count, Math.floor(concurrency) || 1))
+  const runWorker = async () => {
+    while (nextIndex <= count) {
+      const i = nextIndex
+      nextIndex += 1
+      const spec = makeRequest(i)
+      const res = await sendRequest(spec)
+      completed += 1
+      const key = String(res.status)
+      counts[key] = (counts[key] || 0) + 1
+      lastHeaders = res.headers
 
-    if (res.status === 429 && first429 === null) {
-      first429 = i
-      sample429Headers = res.headers
-    }
-    if (res.error) {
-      lastError = res.error
+      if (res.status === 429 && first429 === null) {
+        first429 = completed
+        sample429Headers = res.headers
+      }
+      if (res.error) {
+        lastError = res.error
+      }
     }
   }
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
 
   const passed = expect429 ? first429 !== null : true
   let note = expect429 ? (first429 !== null ? 'PASS' : 'NO-429') : 'OK'
@@ -314,12 +324,17 @@ const main = async () => {
   const results = []
   let assertionFailures = 0
 
-  // 1. PUBLIC — GET /api/status (burst RL_PUBLIC_PER_MIN + 5)
-  console.log(`\n[1/4] PUBLIC burst: GET /api/status (${limits.public + 5} reqs)...`)
+  // 1. PUBLIC — GET /api/status (burst RL_PUBLIC_PER_MIN + 10 with bounded concurrency=10)
+  const publicBurstCount = limits.public + 10
+  const publicConcurrency = 10
+  console.log(
+    `\n[1/4] PUBLIC burst: GET /api/status (${publicBurstCount} reqs, concurrency=${publicConcurrency})...`,
+  )
   const publicRes = await runBurst({
     tier: 'PUBLIC',
     endpoint: 'GET /api/status',
-    count: limits.public + 5,
+    count: publicBurstCount,
+    concurrency: publicConcurrency,
     makeRequest: () => ({
       url: `${baseUrl}/api/status`,
       method: 'GET',
