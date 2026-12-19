@@ -18,7 +18,7 @@
 | `gh` CLI (authenticated) | Yes | Account `shubhranshumohanty2005-art` (scopes: `gist`, `read:org`, `read:packages`, `repo`, `workflow`) |
 | `RENDER_API_KEY` / `RENDER_SERVICE_ID` | No | Missing from process, User, Machine env, and `.env` |
 | `UPTIMEROBOT_API_KEY` | No | Missing from process, User, Machine env, and `.env` |
-| `gcloud` CLI (GCP API-keys admin) | No | Not installed on host (`C:\Program Files*`, `%LOCALAPPDATA%`) |
+| `gcloud` CLI (GCP API-keys admin) | Yes | Google Cloud SDK `596.0.1` installed; authenticated as `shubhranshumohanty2005@gmail.com` on project `devlog-ai-a07cf` |
 | `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ZONE_ID` | No | Missing; API also runs on Render's default `onrender.com` hostname |
 | `backend/firebase-service-account.json` | Yes | Gitignored local file matching live backend `private_key_id` prefix `2954cd55` |
 | `VITE_FIREBASE_API_KEY` (public Web SDK key) | Yes | Present in `frontend/.env.production` and `.env` |
@@ -30,9 +30,9 @@
 
 | Track | Status | Evidence |
 | --- | --- | --- |
-| **Track 1 — Webhook secret (Render + GitHub)** | `blocked` | `gh api repos/shubhranshumohanty2005-art/CodeSentinel/hooks` confirmed `0` webhooks exist. Live `POST /api/github/webhook/` returns `503` (fail-closed, no secret set). Did not create GitHub webhook without first setting `GITHUB_WEBHOOK_SECRET` on Render. |
-| **Track 2 — 5-min uptime monitoring (no 3rd-party account)** | `done` | Added `.github/workflows/uptime.yml` (cron `*/5 * * * *` + `workflow_dispatch`, checks `/api/health?deep=true` with `20s` timeout & `2` retries for `"healthy"`, opens/updates issue labeled `outage` on `2` consecutive failed runs, auto-closes on recovery). Existing 3 UptimeRobot monitors remain live at `https://stats.uptimerobot.com/hn7iVIOolF`. |
-| **Track 3 — GCP Web API key restriction + Alert `#1`** | `blocked` | `gcloud` CLI is not installed. Read-only Identity Toolkit probe confirmed the key is not yet HTTP-referrer-restricted (`vercel` and `evil` referers both returned `400 INVALID_CUSTOM_TOKEN`). GitHub Secret Scanning Alert `#1` was **kept `open`** (not dismissed). |
+| **Track 1 — Webhook secret (Render + GitHub)** | `blocked` | `0` GitHub webhooks exist; live `POST /api/github/webhook/` returns `503` (fail-closed, no secret set). `RENDER_API_KEY` missing from env/`.env.ops` and Chrome remote debugging (`DevToolsActivePort`) unavailable for `https://dashboard.render.com`. Did not create GitHub webhook without setting secret on Render first. |
+| **Track 2 — 5-min uptime monitoring (no 3rd-party account)** | `done` | Added `.github/workflows/uptime.yml` (PR `#54`, merged `cf03f36`, cron `*/5 * * * *` + `workflow_dispatch`, checks `/api/health?deep=true` with `20s` timeout & `2` retries for `"healthy"`, opens/updates `outage` issue on `2` consecutive failed runs, auto-closes on recovery). Verified `workflow_dispatch` run `50496784862` passed (`success`). Existing 3 UptimeRobot monitors remain live at `https://stats.uptimerobot.com/hn7iVIOolF`. |
+| **Track 3 — GCP Web API key restriction + Alert `#1`** | `done` | Enabled `apikeys.googleapis.com`, backed up prior restrictions (without `keyString`) to gitignored `.env.ops-gcp-rollback.json`, and restricted key `projects/871560129948/locations/global/keys/db8f94dc-6595-4635-80b8-207d547c4d3a` to referrers `https://code-sentinel-seven.vercel.app/*` & `http://localhost:5173/*` and APIs `identitytoolkit.googleapis.com`, `securetoken.googleapis.com`, `firebasedatabase.googleapis.com` (`--no-check-existing-usage`). Verified Vercel & localhost accepted (`400 INVALID_CUSTOM_TOKEN`), `evil.example` blocked (`403 PERMISSION_DENIED` on Identity Toolkit and `securetoken`), live `signInWithCustomToken` `200`, direct Firestore API call blocked (`403 PERMISSION_DENIED`). Dismissed GitHub Secret Scanning Alert `#1` (`used_in_tests`); **`0` open secret scanning alerts**. |
 | **Track 4 — Cloudflare edge rate-limit rule** | `skipped` | No `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ZONE_ID`, and the backend uses Render's shared `codesentinel-1-w52d.onrender.com` origin (`Server: cloudflare`, `CF-RAY` present, `x-render-origin-server: gunicorn`) rather than a user-owned Cloudflare-proxied zone. |
 | **Step 5 — Live health, rate-limit & authenticated smoke tests** | `done` | `/api/health?deep=true` `200 healthy`; `scripts/test-rate-limit.js --allow-prod --assert` passed all checks; `scripts/smoke-test.js` passed all 6 auth/tool validation probes (SSE returned expected `401 GITHUB_TOKEN_MISSING` for synthetic `smoke-test-bot` with no GitHub token); test user cleaned up. |
 
@@ -82,30 +82,37 @@ Custom token signed in-memory with `backend/firebase-service-account.json`, exch
 - Firestore `users/smoke-test-bot` `GET` -> `HTTP 404` (nothing persisted)
 - RTDB `job_status/smoke-test-bot` `GET` -> `HTTP 200`, `empty=true`
 
-### 3.4 Firebase Web API Key Referrer Probe (Read-Only)
+### 3.4 Firebase Web API Key Referrer & API Restriction Verification
 
-Sent an intentionally invalid token (`"probe-invalid"`) to `accounts:signInWithCustomToken`:
-- `Origin/Referer: https://code-sentinel-seven.vercel.app` -> `HTTP 400 INVALID_CUSTOM_TOKEN`
-- `Origin/Referer: https://evil.example` -> `HTTP 400 INVALID_CUSTOM_TOKEN` (not yet blocked by referrer restriction)
+Key restricted: `projects/871560129948/locations/global/keys/db8f94dc-6595-4635-80b8-207d547c4d3a` (`Browser key (auto created by Firebase)`):
+- Allowed referrers: `https://code-sentinel-seven.vercel.app/*`, `http://localhost:5173/*`
+- Allowed API targets: `identitytoolkit.googleapis.com`, `securetoken.googleapis.com`, `firebasedatabase.googleapis.com`
+- Pre-change backup (without `keyString`): gitignored `.env.ops-gcp-rollback.json`
 
-GitHub Secret Scanning Alert `#1` remains **`open`** (`google_api_key`, created `2026-09-30`) until restrictions are applied and verified.
+Post-restriction probes:
+- Identity Toolkit `Referer: https://code-sentinel-seven.vercel.app/` -> `HTTP 400 INVALID_CUSTOM_TOKEN` (accepted, not referrer-blocked)
+- Identity Toolkit `Referer: http://localhost:5173/` -> `HTTP 400 INVALID_CUSTOM_TOKEN` (accepted, not referrer-blocked)
+- Identity Toolkit `Referer: https://evil.example/` -> `HTTP 403 PERMISSION_DENIED` (`ACCESS_DENIED`, blocked)
+- Token Service (`securetoken`) `Referer: https://evil.example/` -> `HTTP 403 ACCESS_DENIED` (blocked)
+- Live `signInWithCustomToken` (`Referer: https://code-sentinel-seven.vercel.app/`) -> `HTTP 200` (`key-check-bot` deleted via `accounts:delete` -> `HTTP 200`)
+- Direct Firestore REST probe (`Referer: https://code-sentinel-seven.vercel.app/`) -> `HTTP 403 PERMISSION_DENIED` (blocked by API allowlist)
+- Vercel `/login` -> `HTTP 200`, entry chunk `/assets/index-DXEYFMTm.js` -> `HTTP 200`
+
+GitHub Secret Scanning Alert `#1` was resolved as `used_in_tests` at `2026-12-19T14:11:16Z`; open secret scanning alerts count: **`0`**.
 
 ---
 
-## 4. Credentials Needed to Automate Remaining Tracks
+## 4. Remaining Blocked Track
 
-| Track | Missing Credential / Tool | Where to Create (Minimum Scopes) |
+| Track | Missing Credential / Access | Exact Action Needed |
 | --- | --- | --- |
-| Track 1 (Webhook) | `RENDER_API_KEY` and `RENDER_SERVICE_ID` | Render Dashboard -> **Account Settings** -> **API Keys** -> Create API key. Service ID (`srv-...`) is in the URL of service `CodeSentinel-1`. |
-| Track 2 (UptimeRobot) | `UPTIMEROBOT_API_KEY` | UptimeRobot Dashboard -> **Integrations & API** -> **API** -> **Main API Key** (or monitor-specific API key). |
-| Track 3 (GCP key restriction) | `gcloud` CLI + authenticated account | Install Google Cloud SDK (`winget install Google.CloudSDK`), run `gcloud auth login` and `gcloud config set project devlog-ai-a07cf` with an account holding `roles/serviceusage.apiKeysAdmin` (or restrict manually per `docs/FIREBASE_KEY_RESTRICTION.md`). |
+| Track 1 (Webhook) | `RENDER_API_KEY` (and optional `RENDER_SERVICE_ID`) or Chrome remote debugging | Either add `RENDER_API_KEY` to gitignored `.env.ops` (Render Dashboard -> **Account Settings** -> **API Keys** -> Create API key named `codesentinel-ops`), or enable Chrome remote debugging (`chrome://inspect/#remote-debugging`) while signed in to `https://dashboard.render.com`. |
 
 ---
 
 ## 5. Rollback Commands Reference
 
-Once Tracks 1–3 are run:
-- **GitHub Webhook:** `gh api -X DELETE repos/shubhranshumohanty2005-art/CodeSentinel/hooks/<hook_id>`
-- **Render env var:** Remove or update `GITHUB_WEBHOOK_SECRET` via `PUT /v1/services/<serviceId>/env-vars` in Render Dashboard or API, then redeploy.
-- **UptimeRobot monitor:** `POST https://api.uptimerobot.com/v2/deleteMonitor` with `api_key` and `id=<monitor_id>`.
-- **GCP API key:** Restore saved pre-change JSON restrictions via `gcloud services api-keys update <key_name> --project devlog-ai-a07cf --allowed-referrers=... --api-target=...` (always back up `gcloud services api-keys describe` to a gitignored file before updating).
+- **GCP API key (rollback file saved at `.env.ops-gcp-rollback.json`, gitignored):** Restore prior `apiTargets` / unrestricted `browserKeyRestrictions` using `gcloud services api-keys update projects/871560129948/locations/global/keys/db8f94dc-6595-4635-80b8-207d547c4d3a --project=devlog-ai-a07cf --clear-restrictions` (or re-apply the exact `apiTargets` array from `.env.ops-gcp-rollback.json`).
+- **GitHub Uptime workflow:** Disable or revert `.github/workflows/uptime.yml` (PR `#54`, commit `cf03f36`).
+- **GitHub Webhook (after Track 1):** `gh api -X DELETE repos/shubhranshumohanty2005-art/CodeSentinel/hooks/<hook_id>`
+- **Render env var (after Track 1):** Remove or update `GITHUB_WEBHOOK_SECRET` via `PUT /v1/services/<serviceId>/env-vars` in Render Dashboard or API, then redeploy.
