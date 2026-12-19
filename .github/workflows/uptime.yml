@@ -1,0 +1,179 @@
+name: Uptime Check
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  actions: read
+
+concurrency:
+  group: uptime-check
+  cancel-in-progress: false
+
+jobs:
+  uptime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check backend deep health (20s timeout, 2 retries)
+        id: check
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://codesentinel-1-w52d.onrender.com' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import time
+          import urllib.request
+          from datetime import datetime, timezone
+
+          HEALTH_URL = os.environ["BACKEND_URL"].rstrip("/") + "/api/health?deep=true"
+          RUN_URL = os.environ["RUN_URL"]
+          TIMEOUT_SECONDS = 20
+          MAX_RETRIES = 2  # 3 total attempts
+          RETRY_DELAY_SECONDS = 5
+          USER_AGENT = "CodeSentinel-UptimeCheck/1.0"
+
+          passed = False
+          detail = ""
+          attempts_used = 0
+
+          for attempt in range(1, MAX_RETRIES + 2):
+              attempts_used = attempt
+              try:
+                  req = urllib.request.Request(
+                      HEALTH_URL,
+                      method="GET",
+                      headers={
+                          "User-Agent": USER_AGENT,
+                          "Accept": "application/json",
+                          "Cache-Control": "no-cache",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+                      status = resp.getcode()
+                      body = resp.read().decode("utf-8", errors="replace")
+                  if status == 200 and '"healthy"' in body:
+                      passed = True
+                      detail = f"HTTP {status}; body contains \"healthy\" (attempt {attempt}/{MAX_RETRIES + 1})"
+                      print(f"[PASS] {detail}")
+                      break
+                  detail = f"HTTP {status}; missing \"healthy\" in response body"
+                  print(f"[WARN] Attempt {attempt}/{MAX_RETRIES + 1}: {detail}")
+              except Exception as exc:
+                  detail = f"{type(exc).__name__}: {exc}"
+                  print(f"[WARN] Attempt {attempt}/{MAX_RETRIES + 1}: {detail}")
+              if attempt <= MAX_RETRIES:
+                  time.sleep(RETRY_DELAY_SECONDS)
+
+          checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+          status_label = "UP" if passed else "DOWN"
+          report = "\n".join([
+              f"### Uptime Check: {status_label}",
+              "",
+              f"- **Endpoint:** `{HEALTH_URL}`",
+              f"- **Checked at:** {checked_at}",
+              f"- **Attempts used:** {attempts_used}/{MAX_RETRIES + 1}",
+              f"- **Details:** `{detail}`",
+              f"- **Workflow run:** {RUN_URL}",
+              "",
+          ])
+
+          with open("/tmp/uptime-report.md", "w", encoding="utf-8") as fh:
+              fh.write(report)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(report)
+
+          output_path = os.environ.get("GITHUB_OUTPUT")
+          if output_path:
+              with open(output_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"passed={'true' if passed else 'false'}\n")
+          PY
+
+      - name: Manage outage issue (open on 2 consecutive failures, close on recovery)
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PASSED: ${{ steps.check.outputs.passed }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          OUTAGE_TITLE="Outage: CodeSentinel /api/health?deep=true failing"
+          LABEL_NAME="outage"
+
+          if ! gh api "repos/${REPO}/labels/${LABEL_NAME}" >/dev/null 2>&1; then
+            gh label create "$LABEL_NAME" \
+              --repo "$REPO" \
+              --color "b60205" \
+              --description "Automated 5-minute uptime outage alert" || true
+          fi
+
+          ISSUE_NUMBER=$(gh issue list \
+            --repo "$REPO" \
+            --state open \
+            --label "$LABEL_NAME" \
+            --limit 50 \
+            --json number,title | python3 -c '
+          import json, sys
+          target = sys.argv[1]
+          issues = json.load(sys.stdin)
+          matches = [str(i["number"]) for i in issues if i.get("title") == target]
+          print(matches[0] if matches else "")
+          ' "$OUTAGE_TITLE")
+
+          if [ "$PASSED" = "true" ]; then
+            if [ -n "$ISSUE_NUMBER" ]; then
+              echo "Closing recovered outage issue #$ISSUE_NUMBER"
+              gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body-file /tmp/uptime-report.md
+              gh issue close "$ISSUE_NUMBER" --repo "$REPO" --reason completed
+            else
+              echo "Service healthy and no open outage issue."
+            fi
+            exit 0
+          fi
+
+          PREV_CONCLUSION=$(gh run list \
+            --repo "$REPO" \
+            --workflow "uptime.yml" \
+            --status completed \
+            --limit 5 \
+            --json databaseId,conclusion | python3 -c '
+          import json, sys
+          current_id = str(sys.argv[1])
+          runs = [r for r in json.load(sys.stdin) if str(r.get("databaseId")) != current_id]
+          print(runs[0].get("conclusion", "") if runs else "")
+          ' "$CURRENT_RUN_ID")
+
+          echo "Previous completed uptime run conclusion: ${PREV_CONCLUSION:-none}"
+
+          if [ "$PREV_CONCLUSION" = "failure" ]; then
+            if [ ! -f /tmp/uptime-report.md ]; then
+              echo "Uptime check failed before report generation." > /tmp/uptime-report.md
+            fi
+            if [ -n "$ISSUE_NUMBER" ]; then
+              echo "Updating existing open outage issue #$ISSUE_NUMBER"
+              gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body-file /tmp/uptime-report.md
+            else
+              echo "Opening outage issue after 2 consecutive failures"
+              gh issue create \
+                --repo "$REPO" \
+                --title "$OUTAGE_TITLE" \
+                --label "$LABEL_NAME" \
+                --body-file /tmp/uptime-report.md
+            fi
+          else
+            echo "First failure (previous run was '${PREV_CONCLUSION:-none}'); waiting for 2nd consecutive failure before opening issue."
+          fi
+
+      - name: Fail job if health check failed
+        if: ${{ steps.check.outputs.passed != 'true' }}
+        run: |
+          echo "::error::Uptime check failed. See step summary for details."
+          exit 1
