@@ -37,7 +37,7 @@ async function sendWebhook(url, body, signature, eventName, deliveryId) {
 }
 
 async function main() {
-  const baseUrl = (process.argv[2] || process.env.BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
+  const rawTarget = (process.argv[2] || process.env.BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
   const secret = (process.env.GITHUB_WEBHOOK_SECRET || process.env.WEBHOOK_SECRET || '').trim();
 
   if (!secret) {
@@ -46,7 +46,9 @@ async function main() {
     process.exit(1);
   }
 
-  const webhookUrl = `${baseUrl}/api/github/webhook/`;
+  const webhookUrl = rawTarget.endsWith('/api/github/webhook')
+    ? `${rawTarget}/`
+    : `${rawTarget}/api/github/webhook/`;
   const payload = JSON.stringify({ zen: 'Keep it logically awesome.', hook_id: 1 });
   const validSig = 'sha256=' + crypto.createHmac('sha256', secret).update(payload, 'utf8').digest('hex');
   const invalidSig = 'sha256=' + '0'.repeat(64);

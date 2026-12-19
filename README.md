@@ -213,6 +213,39 @@ codesentinel/
 └── .github/workflows/ci.yml    # CI/CD pipeline
 ```
 
+## Security Hardening & Rate Limiting
+
+CodeSentinel protects all 35 Django/DRF API endpoints with tiered sliding-window rate limiting backed by Upstash Redis (`REDIS_URL` TLS pool or optional `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` HTTPS pipeline), trusted-proxy client-IP resolution (`THROTTLE_TRUSTED_PROXIES`), bounded Gunicorn limits (`timeout=90`, slow-loris header caps), SSE max duration (`85s`) + per-user concurrency caps (`2`), a global `EXPENSIVE` circuit breaker, and constant-time HMAC-SHA256 GitHub webhook verification.
+
+| Tier | Default Limit | Env Var | Store Failure Policy | Scope |
+| --- | --- | --- | --- | --- |
+| `GLOBAL` | `100/min` | `RL_GLOBAL_PER_MIN` | Fail-open (logged) | All `/api/*` reads & non-dedicated routes |
+| `AUTH` | `5/min` | `RL_AUTH_PER_MIN` | Fail-closed (`503`) | `/api/auth/session/`, `/api/auth/data/*` (keeps `40/min` shared-NAT ceiling) |
+| `EXPENSIVE` | `8/min` + `100/day` UTC | `RL_EXPENSIVE_PER_MIN`, `RL_EXPENSIVE_DAILY_PER_USER` | Fail-closed (`503`) | AI, scan, and GitHub-write routes (`RL_EXPENSIVE_GLOBAL_PER_MIN=60` global circuit breaker) |
+| `PUBLIC` | `60/min` (`15/min` deep health, `30/min` CSP) | `RL_PUBLIC_PER_MIN` | Fail-open (logged) | `/api/health`, `/api/status`, `/api/csp-report` |
+| `WEBHOOK` | `30/min` | `RL_WEBHOOK_PER_MIN` | Fail-open (logged); secret fails closed (`503`) | `POST /api/github/webhook/` (`X-Hub-Signature-256`) |
+
+Additional hardening env vars: `MAX_BODY_BYTES` (`1048576`), `ALLOWED_ORIGIN` (`https://code-sentinel-seven.vercel.app`), `THROTTLE_TRUSTED_PROXIES` (`3` on Render; `4` with an extra Cloudflare proxy hop), `RL_ABUSE_ALERT_THRESHOLD` (`20` / `10 min`), `RL_ABUSE_ALERT_WINDOW_SECONDS` (`600`), `GITHUB_WEBHOOK_SECRET`, `AI_CHAIN_TIMEOUT` (`25.0`), `GITHUB_REQUEST_TIMEOUT` (`15.0`).
+
+### Verification Scripts (Node 20+, Zero Dependencies)
+
+```bash
+# 1. Rate-limit burst test (refuses prod hosts without --allow-prod)
+node scripts/test-rate-limit.js http://localhost:8000 --assert
+
+# 2. Authenticated smoke test (reads, 5 tool probes, optional SSE + 3-stream cap)
+TEST_AUTH_TOKEN="<firebase-id-token>" SMOKE_TEST_REPO="owner/repo" node scripts/smoke-test.js https://codesentinel-1-w52d.onrender.com
+
+# 3. GitHub webhook setup & HMAC-SHA256 verification (202 valid / 401 invalid)
+node scripts/setup-webhook.js
+GITHUB_WEBHOOK_SECRET="<secret>" node scripts/test-webhook.js https://codesentinel-1-w52d.onrender.com/api/github/webhook/
+
+# 4. Safe light load test (20 concurrent, 30s, /api/status + /api/health only, auto-stops > 5% 5xx/net errors)
+node scripts/load-test.js https://codesentinel-1-w52d.onrender.com
+```
+
+See [docs/HARDENING_PLAN.md](docs/HARDENING_PLAN.md), [docs/DEPLOY_CHECKLIST.md](docs/DEPLOY_CHECKLIST.md), and [docs/SMOKE_TEST.md](docs/SMOKE_TEST.md) for full details.
+
 ## Community, Security & Documentation
 
 - [Contributing Guide](CONTRIBUTING.md) — Local Docker setup, checks, adding scanners, and cutting releases
