@@ -1,0 +1,46 @@
+name: Finish Webhook Setup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: finish-webhook
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify required repository secrets are set
+        env:
+          HAS_RENDER_API_KEY: ${{ secrets.RENDER_API_KEY != '' }}
+          HAS_GH_ADMIN_TOKEN: ${{ secrets.GH_ADMIN_TOKEN != '' }}
+        run: |
+          if [ "$HAS_RENDER_API_KEY" != "true" ]; then
+            echo "::error::Missing repository secret RENDER_API_KEY."
+            exit 1
+          fi
+          if [ "$HAS_GH_ADMIN_TOKEN" != "true" ]; then
+            echo "::error::Missing repository secret GH_ADMIN_TOKEN (repo admin scope for webhooks)."
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run scripts/finish-webhook.js
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          GH_TOKEN: ${{ secrets.GH_ADMIN_TOKEN }}
+          GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
+        run: |
+          node scripts/finish-webhook.js
