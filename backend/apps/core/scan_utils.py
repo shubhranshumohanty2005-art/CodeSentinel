@@ -32,7 +32,12 @@ from apps.core.validation import (
     reject_unknown_fields,
     require_ai_consent,
 )
-from apps.core.view_helpers import error_payload_from_exception, handle_domain_exception
+from apps.core.view_helpers import (
+    error_payload_from_exception,
+    get_request_id,
+    handle_domain_exception,
+    safe_error_response,
+)
 from apps.security_scan.masking import redact_line_secrets
 
 logger = logging.getLogger(__name__)
@@ -60,6 +65,23 @@ _STRIP_SECRET_KEYS = frozenset({
     'apiKey',
     'api_key',
 })
+
+
+_DAILY_LIMIT_MESSAGES = {
+    'SECURITY_SCAN_DAILY_LIMIT_EXCEEDED': 'Daily security scan limit reached.',
+    'DEP_HEALTH_DAILY_LIMIT_EXCEEDED': 'Daily dependency health limit reached.',
+    'COVERAGE_GAP_DAILY_LIMIT_EXCEEDED': 'Daily coverage gap limit reached.',
+    'BREAKING_CHANGE_DAILY_LIMIT_EXCEEDED': 'Daily breaking change limit reached.',
+}
+
+
+def _daily_limit_message(exc: 'DailyScanRateLimitError') -> str:
+    safe_retry = max(1, int(getattr(exc, 'retry_after', 60)))
+    base = _DAILY_LIMIT_MESSAGES.get(
+        getattr(exc, 'code', ''),
+        'Daily analysis limit reached.',
+    )
+    return f'{base} Please try again in {safe_retry} seconds (after UTC midnight).'
 
 
 class DailyScanRateLimitError(RuntimeError):
@@ -308,8 +330,9 @@ def run_optional_ai_summary(
         }
     except Exception as exc:
         logger.warning(
-            f"{context_label} AI summary unavailable: "
-            f"{type(exc).__name__}: {redact_line_secrets(str(exc))}"
+            '%s AI summary unavailable: %s',
+            context_label,
+            type(exc).__name__,
         )
         return {
             'aiSummary': None,
@@ -407,6 +430,7 @@ def execute_analysis_request(
     if not require_pr_number:
         default_fields = {'repo', 'branch', 'include_ai', 'ai_consent', 'ai_consent_version', 'ai_consent_at'}
 
+    req_id = get_request_id(request)
     try:
         data = reject_unknown_fields(
             request.data if request.data is not None else {},
@@ -422,9 +446,28 @@ def execute_analysis_request(
         pr_number = parse_positive_int(data.get('pr_number'), 'pr_number') if require_pr_number else None
         branch = None if require_pr_number else validate_optional_branch(data.get('branch'))
     except ConsentRequiredError as exc:
-        return Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
+        return safe_error_response(
+            exc,
+            request=request,
+            code='CONSENT_REQUIRED',
+            default_message='Explicit AI processing consent is required.',
+            status_code=400,
+            context=context_name,
+        )
     except InputValidationError as exc:
-        return Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+        hint = (
+            'Invalid repository or PR number.'
+            if require_pr_number
+            else 'Invalid repository or branch.'
+        )
+        return safe_error_response(
+            exc,
+            request=request,
+            code='INVALID_INPUT',
+            default_message=hint,
+            status_code=400,
+            context=context_name,
+        )
 
     token = db.get_github_token(uid)
     if not token:
@@ -506,12 +549,14 @@ def execute_analysis_request(
                 metrics.increment('analyses')
                 emit('result', {'report': safe_report, 'job_id': job_id})
             except DailyScanRateLimitError as exc:
+                safe_msg = _daily_limit_message(exc)
                 err_payload = {
-                    'error': str(exc),
+                    'error': safe_msg,
                     'code': exc.code,
-                    'retry_after': exc.retry_after,
+                    'retry_after': int(exc.retry_after),
                     'status_code': 429,
                     'job_id': job_id,
+                    'request_id': req_id,
                 }
                 save_job_record(uid, repo_id, job_id, {
                     'status': 'error',
@@ -522,13 +567,18 @@ def execute_analysis_request(
             except Exception as exc:
                 payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
                 logger.error(
-                    "%s failed (status=%s, type=%s): %s",
+                    '%s failed (status=%s, type=%s, request_id=%s)',
                     context_name,
                     status_code,
                     type(exc).__name__,
-                    redact_line_secrets(str(exc)),
+                    req_id,
                 )
-                err_payload = {**payload, 'status_code': status_code, 'job_id': job_id}
+                err_payload = {
+                    **payload,
+                    'status_code': status_code,
+                    'job_id': job_id,
+                    'request_id': req_id,
+                }
                 save_job_record(uid, repo_id, job_id, {
                     'status': 'error',
                     'percent': 0,
@@ -552,27 +602,39 @@ def execute_analysis_request(
         metrics.increment('analyses')
         return Response({'report': safe_report, 'job_id': job_id})
     except DailyScanRateLimitError as exc:
+        safe_retry = max(1, int(exc.retry_after))
+        safe_msg = _daily_limit_message(exc)
         save_job_record(uid, repo_id, job_id, {
             'status': 'error',
             'percent': 0,
-            'error': str(exc),
+            'error': safe_msg,
             'code': exc.code,
-            'retry_after': exc.retry_after,
+            'retry_after': safe_retry,
             'status_code': 429,
+            'request_id': req_id,
         })
-        db.update_job_status(repo_id, job_id, 'error', 0, str(exc), uid=uid)
-        return Response(
-            {'error': str(exc), 'code': exc.code, 'retry_after': exc.retry_after},
+        db.update_job_status(repo_id, job_id, 'error', 0, safe_msg, uid=uid)
+        resp = Response(
+            {
+                'error': safe_msg,
+                'code': exc.code,
+                'retry_after': safe_retry,
+                'request_id': req_id,
+            },
             status=429,
-            headers={'Retry-After': str(exc.retry_after)},
+            headers={'Retry-After': str(safe_retry)},
         )
+        resp['X-Request-ID'] = req_id
+        return resp
     except Exception as exc:
         payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
+        safe_msg = payload.get('error', 'An internal server error occurred.')
         save_job_record(uid, repo_id, job_id, {
             'status': 'error',
             'percent': 0,
             **payload,
             'status_code': status_code,
+            'request_id': req_id,
         })
-        db.update_job_status(repo_id, job_id, 'error', 0, redact_line_secrets(str(exc)), uid=uid)
-        return handle_domain_exception(exc, uid=uid, context=context_name)
+        db.update_job_status(repo_id, job_id, 'error', 0, safe_msg, uid=uid)
+        return handle_domain_exception(exc, uid=uid, context=context_name, request=request)

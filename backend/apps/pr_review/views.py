@@ -23,7 +23,12 @@ from apps.core.validation import (
     require_ai_consent,
     validate_repo_id,
 )
-from apps.core.view_helpers import error_payload_from_exception, handle_domain_exception
+from apps.core.view_helpers import (
+    error_payload_from_exception,
+    get_request_id,
+    handle_domain_exception,
+    safe_error_response,
+)
 from . import services
 
 logger = logging.getLogger(__name__)
@@ -68,11 +73,25 @@ def analyze_pr_view(request):
             owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
             pr_number = parse_positive_int(data.get('pr_number'), 'pr_number')
         except ConsentRequiredError as exc:
-            response = Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='CONSENT_REQUIRED',
+                default_message='Explicit AI processing consent is required.',
+                status_code=400,
+                context='analyze_pr',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository or PR number.',
+                status_code=400,
+                context='analyze_pr',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
@@ -108,10 +127,19 @@ def analyze_pr_view(request):
                     metrics.increment('analyses')
                     emit('result', {'report': report, 'job_id': job_id})
                 except Exception as exc:
+                    req_id = get_request_id(request)
                     payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
                     safe_payload = sanitize_error_payload(payload, status_code)
-                    logger.error(f'PR review failed (status={status_code}): {exc}')
-                    emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
+                    logger.error(
+                        'PR review failed (status=%s, type=%s, request_id=%s)',
+                        status_code,
+                        type(exc).__name__,
+                        req_id,
+                    )
+                    emit(
+                        'error',
+                        {**safe_payload, 'status_code': status_code, 'job_id': job_id, 'request_id': req_id},
+                    )
 
             response = sse_job_response(_worker, uid=uid)
             apply_rate_limit_headers(response, rl_result)
@@ -128,7 +156,9 @@ def analyze_pr_view(request):
             apply_rate_limit_headers(response, rl_result)
             return response
         except Exception as e:
-            resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='analyze_pr'))
+            resp = sanitize_domain_response(
+                handle_domain_exception(e, uid=uid, context='analyze_pr', request=request)
+            )
             safe_msg = (
                 resp.data.get('error', 'PR review failed.')
                 if isinstance(resp.data, dict)
@@ -162,7 +192,14 @@ def post_to_github_view(request):
             owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
             pr_number = parse_positive_int(data.get('pr_number'), 'pr_number')
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository or PR number.',
+                status_code=400,
+                context='post_to_github',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
@@ -191,7 +228,9 @@ def post_to_github_view(request):
             apply_rate_limit_headers(response, rl_result)
             return response
         except Exception as e:
-            response = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='post_to_github'))
+            response = sanitize_domain_response(
+                handle_domain_exception(e, uid=uid, context='post_to_github', request=request)
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
     except Exception:
@@ -215,7 +254,14 @@ def get_report_view(request, repo_id, pr_number):
             clean_repo_id = validate_repo_id(repo_id)
             clean_pr = parse_positive_int(pr_number, 'pr_number')
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository ID or PR number.',
+                status_code=400,
+                context='pr_review.get_report',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
