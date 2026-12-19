@@ -11,7 +11,7 @@ from apps.core.validation import (
     parse_repo_full_name,
     reject_unknown_fields,
 )
-from apps.core.view_helpers import handle_domain_exception
+from apps.core.view_helpers import handle_domain_exception, safe_error_response
 from . import services
 
 logger = logging.getLogger(__name__)
@@ -58,7 +58,7 @@ def list_repos(request):
             apply_rate_limit_headers(response, rl_result)
             return response
         except Exception as e:
-            response = handle_domain_exception(e, uid=uid, context='list_repos')
+            response = handle_domain_exception(e, uid=uid, context='list_repos', request=request)
             apply_rate_limit_headers(response, rl_result)
             return response
     except Exception:
@@ -83,7 +83,14 @@ def connect_repo(request):
             repo_id = parse_positive_int(data.get('repo_id'), 'repo_id', max_value=10_000_000_000)
             owner, repo_name, _ = parse_repo_full_name(data.get('full_name'))
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository ID or repository name.',
+                status_code=400,
+                context='connect_repo',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
@@ -114,7 +121,14 @@ def disconnect_repo(request):
             data = reject_unknown_fields(request.data, {'repo_id'}, allow_empty=False)
             repo_id = parse_positive_int(data.get('repo_id'), 'repo_id', max_value=10_000_000_000)
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository ID.',
+                status_code=400,
+                context='disconnect_repo',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 

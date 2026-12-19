@@ -11,6 +11,7 @@ from apps.core.scan_utils import (
 )
 from apps.core.throttling import IPBurstRateThrottle
 from apps.core.validation import InputValidationError, validate_repo_id
+from apps.core.view_helpers import safe_error_response
 from . import services
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,14 @@ def get_report_view(request, repo_id):
         try:
             clean_repo_id = validate_repo_id(repo_id)
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository ID.',
+                status_code=400,
+                context='dep_health.get_report',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 

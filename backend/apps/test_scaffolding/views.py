@@ -24,7 +24,12 @@ from apps.core.validation import (
     sanitize_repo_path,
     validate_function_name,
 )
-from apps.core.view_helpers import error_payload_from_exception, handle_domain_exception
+from apps.core.view_helpers import (
+    error_payload_from_exception,
+    get_request_id,
+    handle_domain_exception,
+    safe_error_response,
+)
 from . import services
 
 logger = logging.getLogger(__name__)
@@ -70,11 +75,25 @@ def generate_tests_view(request):
             file_path = sanitize_repo_path(data.get('file_path', ''), 'file_path')
             function_name = validate_function_name(data.get('function_name'))
         except ConsentRequiredError as exc:
-            response = Response({'error': str(exc), 'code': 'CONSENT_REQUIRED'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='CONSENT_REQUIRED',
+                default_message='Explicit AI processing consent is required.',
+                status_code=400,
+                context='generate_tests',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository, file path, or function name.',
+                status_code=400,
+                context='generate_tests',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
@@ -109,10 +128,19 @@ def generate_tests_view(request):
                     metrics.increment('analyses')
                     emit('result', {'result': result, 'job_id': job_id})
                 except Exception as exc:
+                    req_id = get_request_id(request)
                     payload, status_code, _ = error_payload_from_exception(exc, uid=uid)
                     safe_payload = sanitize_error_payload(payload, status_code)
-                    logger.error(f'Test generation failed (status={status_code}): {exc}')
-                    emit('error', {**safe_payload, 'status_code': status_code, 'job_id': job_id})
+                    logger.error(
+                        'Test generation failed (status=%s, type=%s, request_id=%s)',
+                        status_code,
+                        type(exc).__name__,
+                        req_id,
+                    )
+                    emit(
+                        'error',
+                        {**safe_payload, 'status_code': status_code, 'job_id': job_id, 'request_id': req_id},
+                    )
 
             response = sse_job_response(_worker, uid=uid)
             apply_rate_limit_headers(response, rl_result)
@@ -129,7 +157,9 @@ def generate_tests_view(request):
             apply_rate_limit_headers(response, rl_result)
             return response
         except Exception as e:
-            resp = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='generate_tests'))
+            resp = sanitize_domain_response(
+                handle_domain_exception(e, uid=uid, context='generate_tests', request=request)
+            )
             safe_msg = (
                 resp.data.get('error', 'Test generation failed.')
                 if isinstance(resp.data, dict)
@@ -181,7 +211,14 @@ def commit_test_view(request):
                 allow_newlines=True,
             )
         except InputValidationError as exc:
-            response = Response({'error': str(exc), 'code': 'INVALID_INPUT'}, status=400)
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository, test path, content, or commit message.',
+                status_code=400,
+                context='commit_test',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
@@ -204,7 +241,9 @@ def commit_test_view(request):
             apply_rate_limit_headers(response, rl_result)
             return response
         except Exception as e:
-            response = sanitize_domain_response(handle_domain_exception(e, uid=uid, context='commit_test'))
+            response = sanitize_domain_response(
+                handle_domain_exception(e, uid=uid, context='commit_test', request=request)
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
     except Exception:
