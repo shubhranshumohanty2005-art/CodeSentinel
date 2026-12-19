@@ -60,6 +60,25 @@ A standard HTTP monitor only checks status codes; a Keyword monitor also verifie
 
 ---
 
+## 3b. Add a Deep Health Monitor (`/api/health?deep=true`)
+
+In addition to the lightweight liveness checks above, add a deep monitor that verifies **both Redis and Firebase** connectivity every 5 minutes:
+
+1. Click **+ New Monitor**.
+2. **Monitor Type**: `Keyword`
+3. **Friendly Name**: `CodeSentinel Backend Deep Health`
+4. **URL (or IP)**:
+   ```text
+   https://codesentinel-1-w52d.onrender.com/api/health?deep=true
+   ```
+5. **Keyword**: `"healthy"` (**Alert When**: `Keyword Not Exists`)
+6. **Monitoring Interval**: `5 minutes`
+7. **Request Timeout**: `30 seconds`
+8. **Alert Threshold / Consecutive Failures**: under **Alert Contacts / Notifications** (or **Integrations & Team**), configure alerts to trigger after **2 consecutive failures** (or `5–10 minutes` down) so a single Render cold-start blip does not page you. *(This hits `12 req/hour`, comfortably under the `15/min` `health_deep` cap.)*
+9. Click **Create Monitor**.
+
+---
+
 ## 4. Create a Free UptimeRobot Public Status Page
 
 Expose live uptime metrics publicly without adding backend load:

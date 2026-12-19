@@ -14,6 +14,7 @@ Failure policy:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import math
@@ -307,6 +308,67 @@ def apply_rate_limit_headers(response, result: RateLimitResult):
     return response
 
 
+def _seconds_until_utc_midnight(now: float) -> tuple[str, int, int]:
+    """Return `(utc_YYYY-MM-DD, next_midnight_epoch, seconds_remaining)`."""
+    dt = datetime.fromtimestamp(now, tz=timezone.utc)
+    utc_day = dt.strftime('%Y-%m-%d')
+    next_midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    next_epoch = int(next_midnight.timestamp())
+    return utc_day, next_epoch, max(1, next_epoch - int(now))
+
+
+def _record_429_abuse(
+    tier: str,
+    key_prefix: str,
+    client_ip: str,
+    user_id: str | None,
+    now: float,
+) -> None:
+    """
+    Track 429 events per actor (hashed uid when authenticated, else hashed IP) over a
+    rolling window (default 10 min). Emit a structured warning when the actor exceeds
+    RL_ABUSE_ALERT_THRESHOLD (default 20) 429s in that window.
+    """
+    threshold = _get_env_int('RL_ABUSE_ALERT_THRESHOLD', 20)
+    window_s = _get_env_int('RL_ABUSE_ALERT_WINDOW_SECONDS', 600)
+    actor_type = 'user' if user_id else 'ip'
+    actor_raw = str(user_id) if user_id else (client_ip or 'unknown')
+    actor_hash = _hash_component(actor_raw)
+    abuse_key = f'rl:abuse:{actor_type}:{actor_hash}'
+    safe_prefix = _sanitize_key_prefix(key_prefix)
+
+    count = 0
+    try:
+        count = _sliding_window_redis(abuse_key, window_s, now)
+    except Exception:
+        cutoff = now - window_s
+        with _local_lock:
+            hits = [t for t in _local_state.get(abuse_key, []) if t > cutoff]
+            hits.append(now)
+            _local_state[abuse_key] = hits
+            count = len(hits)
+
+    # Alert when crossing the threshold and periodically thereafter to prevent log flooding
+    if count == threshold + 1 or (count > threshold and (count - threshold - 1) % threshold == 0):
+        logger.warning(
+            'Repeated rate-limit abuse detected (actor_type=%s actor_hash=%s count=%d window_s=%d tier=%s)',
+            actor_type,
+            actor_hash,
+            count,
+            window_s,
+            tier,
+            extra={
+                'event': 'rate_limit_abuse_detected',
+                'actor_type': actor_type,
+                'actor_hash': actor_hash,
+                'count': count,
+                'window_seconds': window_s,
+                'tier': tier,
+                'prefix': safe_prefix,
+            },
+        )
+
+
 def _handle_backend_failure(
     config: TierConfig,
     effective_limit: int,
@@ -321,6 +383,13 @@ def _handle_backend_failure(
             config.name,
             safe_prefix,
             type(exc).__name__,
+            extra={
+                'event': 'rate_limit_fail_closed',
+                'tier': config.name,
+                'prefix': safe_prefix,
+                'error_type': type(exc).__name__,
+                'status_code': 503,
+            },
         )
         retry_after = 5
         reset = int(math.ceil(now + retry_after))
@@ -348,6 +417,12 @@ def _handle_backend_failure(
         config.name,
         safe_prefix,
         type(exc).__name__,
+        extra={
+            'event': 'rate_limit_fail_open',
+            'tier': config.name,
+            'prefix': safe_prefix,
+            'error_type': type(exc).__name__,
+        },
     )
     reset = int(math.ceil(now + config.window_seconds))
     return RateLimitResult(
@@ -403,6 +478,7 @@ def enforce_rate_limit(
         return _handle_backend_failure(config, effective_limit, key_prefix, now, exc)
 
     if not allowed:
+        _record_429_abuse(config.name, key_prefix, client_ip, effective_uid, now)
         err_resp = rate_limit_response(
             retry_after=retry_after,
             limit=effective_limit,
@@ -421,30 +497,75 @@ def enforce_rate_limit(
         )
 
     if config.name == 'EXPENSIVE' and effective_uid and config.daily_user_limit:
-        daily_key = f'rl:expensive_daily:u:{_hash_component(str(effective_uid))}'
+        utc_day, next_midnight_epoch, secs_to_midnight = _seconds_until_utc_midnight(now)
+        # Keyed strictly by UTC date + hashed UID (no IP) so IP rotation never bypasses the daily cap
+        daily_key = f'rl:expensive_daily:u:{_hash_component(str(effective_uid))}:{utc_day}'
         daily_limit = config.daily_user_limit
         try:
-            d_allowed, _d_remaining, d_reset, d_retry_after, d_backend = _check_window(
-                daily_key, daily_limit, 86400, now
+            d_allowed, _d_remaining, _d_reset, _d_retry_after, d_backend = _check_window(
+                daily_key, daily_limit, secs_to_midnight + 60, now
             )
         except Exception as exc:
             return _handle_backend_failure(config, daily_limit, f'{key_prefix}:daily', now, exc)
 
         if not d_allowed:
+            _record_429_abuse(config.name, f'{key_prefix}:daily', client_ip, effective_uid, now)
             err_resp = rate_limit_response(
-                retry_after=d_retry_after,
+                retry_after=secs_to_midnight,
                 limit=daily_limit,
                 remaining=0,
-                reset=d_reset,
+                reset=next_midnight_epoch,
             )
             return RateLimitResult(
                 allowed=False,
                 limit=daily_limit,
                 remaining=0,
-                reset=d_reset,
-                retry_after=d_retry_after,
+                reset=next_midnight_epoch,
+                retry_after=secs_to_midnight,
                 tier=config.name,
                 backend=d_backend,
+                error_response=err_resp,
+            )
+
+    if config.name == 'EXPENSIVE':
+        global_cap = _get_env_int('RL_EXPENSIVE_GLOBAL_PER_MIN', 60)
+        try:
+            g_allowed, _g_remaining, g_reset, g_retry_after, g_backend = _check_window(
+                'rl:expensive_global:all', global_cap, 60, now
+            )
+        except Exception as exc:
+            return _handle_backend_failure(config, global_cap, f'{key_prefix}:global_cb', now, exc)
+
+        if not g_allowed:
+            logger.warning(
+                'Global expensive circuit breaker open (limit=%d/min retry_after=%ds)',
+                global_cap,
+                g_retry_after,
+                extra={
+                    'event': 'expensive_circuit_breaker_open',
+                    'tier': 'EXPENSIVE',
+                    'prefix': _sanitize_key_prefix(key_prefix),
+                    'global_limit': global_cap,
+                    'retry_after': g_retry_after,
+                    'status_code': 503,
+                },
+            )
+            err_resp = rate_limit_response(
+                retry_after=g_retry_after,
+                limit=global_cap,
+                remaining=0,
+                reset=g_reset,
+                message='Service temporarily busy — global capacity reached. Please retry shortly.',
+                status_code=503,
+            )
+            return RateLimitResult(
+                allowed=False,
+                limit=global_cap,
+                remaining=0,
+                reset=g_reset,
+                retry_after=g_retry_after,
+                tier=config.name,
+                backend=g_backend,
                 error_response=err_resp,
             )
 
