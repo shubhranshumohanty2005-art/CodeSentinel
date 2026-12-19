@@ -309,6 +309,37 @@ class _PublicEndpointIPThrottle(ResilientRateThrottle):
         return self.cache_format % {'scope': self.scope, 'ident': ident}
 
 
+def _get_health_rate():
+    """Return explicit HEALTH_RATE_LIMIT or align with RL_PUBLIC_PER_MIN (default 60/min)."""
+    explicit = (os.getenv('HEALTH_RATE_LIMIT') or '').strip()
+    if explicit:
+        return explicit
+    raw_public = (os.getenv('RL_PUBLIC_PER_MIN') or '').strip()
+    try:
+        public_limit = int(raw_public)
+        if public_limit > 0:
+            return f'{public_limit}/min'
+    except (TypeError, ValueError):
+        pass
+    return '60/min'
+
+
+def _get_fallback_worker_limit(limit):
+    """
+    Divide per-worker in-memory fallback limit across GUNICORN_WORKERS so total throughput
+    stays near the configured limit when Redis is unreachable. Preserves exact values for
+    small explicit test overrides (<= 4).
+    """
+    if limit <= 4:
+        return max(1, limit)
+    raw_workers = (os.getenv('GUNICORN_WORKERS') or '2').strip()
+    try:
+        workers = max(1, int(raw_workers))
+    except (TypeError, ValueError):
+        workers = 2
+    return max(1, limit // workers)
+
+
 class _AtomicFixedWindowCounter:
     """
     Atomic fixed-window counter backed by cache.add + cache.incr (Redis SET NX / INCR)
@@ -347,10 +378,23 @@ class _AtomicFixedWindowCounter:
             count += 1
             cls._fallback_counters[bucket_key] = (exp, count)
         wait_sec = max(1, int(exp - now))
-        return count <= limit, wait_sec
+        remaining = max(0, limit - count)
+        return count <= limit, wait_sec, limit, remaining, int(exp)
 
     @classmethod
-    def allow(cls, scope, ident, rate_str, default_rate='10/min'):
+    def allow_with_meta(
+        cls,
+        scope,
+        ident,
+        rate_str,
+        default_rate='10/min',
+        *,
+        divide_fallback_by_workers=False,
+    ):
+        """
+        Enforce an atomic fixed-window count via Django's default_cache (add + incr),
+        returning `(allowed, wait_sec, effective_limit, remaining, reset_epoch)`.
+        """
         try:
             num_str, period = (rate_str or default_rate).split('/', 1)
             limit = int(num_str)
@@ -360,12 +404,13 @@ class _AtomicFixedWindowCounter:
             limit = int(num_str)
             duration = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[period[0]]
 
-        if limit <= 0 or duration <= 0:
-            return True, 1
-
         now = time.time()
+        if limit <= 0 or duration <= 0:
+            return True, 1, 0, 0, int(now + 60)
+
         bucket = int(now // duration)
-        wait_sec = max(1, int((bucket + 1) * duration - now))
+        bucket_end = (bucket + 1) * duration
+        wait_sec = max(1, int(bucket_end - now))
         bucket_key = f'throttle:{scope}:{ident}:{bucket}'
 
         try:
@@ -375,10 +420,22 @@ class _AtomicFixedWindowCounter:
             except ValueError:
                 default_cache.add(bucket_key, 0, timeout=duration + 5)
                 count = default_cache.incr(bucket_key)
-            return count <= limit, wait_sec
+            remaining = max(0, limit - count)
+            return count <= limit, wait_sec, limit, remaining, int(bucket_end)
         except Exception as exc:
             logger.debug('Atomic Redis throttle fallback (scope=%s): %s', scope, type(exc).__name__)
-            return cls._fallback_allow(bucket_key, limit, duration, now)
+            fallback_limit = _get_fallback_worker_limit(limit) if divide_fallback_by_workers else limit
+            return cls._fallback_allow(bucket_key, fallback_limit, duration, now)
+
+    @classmethod
+    def allow(cls, scope, ident, rate_str, default_rate='10/min'):
+        allowed, wait_sec, _limit, _remaining, _reset = cls.allow_with_meta(
+            scope,
+            ident,
+            rate_str,
+            default_rate=default_rate,
+        )
+        return allowed, wait_sec
 
 
 def _extract_session_token_hash(request):
@@ -473,7 +530,7 @@ class PublicEndpointRateLimitMiddleware:
         if path == '/api/health':
             if 'deep=true' in request.META.get('QUERY_STRING', '').lower():
                 return 'health_deep', os.getenv('HEALTH_DEEP_RATE_LIMIT', '15/min')
-            return 'health', os.getenv('HEALTH_RATE_LIMIT', '120/min')
+            return 'health', _get_health_rate()
         return None, None
 
     def __call__(self, request):
@@ -526,6 +583,35 @@ class PublicEndpointRateLimitMiddleware:
                     csp_limit, _ = self._parse_rate_limit(rate, '30/min')
                     return self._rate_limit_response(wait_sec, limit=csp_limit, remaining=0)
                 return self.get_response(request)
+
+            if scope == 'health':
+                try:
+                    client_ip = self._get_client_ip(request)
+                    allowed, wait_sec, eff_limit, remaining, reset_epoch = (
+                        _AtomicFixedWindowCounter.allow_with_meta(
+                            'health',
+                            client_ip,
+                            rate,
+                            default_rate='60/min',
+                            divide_fallback_by_workers=True,
+                        )
+                    )
+                    if not allowed:
+                        return self._rate_limit_response(
+                            wait_sec,
+                            limit=eff_limit,
+                            remaining=0,
+                            reset=reset_epoch,
+                        )
+                    response = self.get_response(request)
+                    if eff_limit > 0:
+                        response['X-RateLimit-Limit'] = str(eff_limit)
+                        response['X-RateLimit-Remaining'] = str(remaining)
+                        response['X-RateLimit-Reset'] = str(reset_epoch)
+                    return response
+                except Exception as exc:
+                    logger.warning('Public rate limit check failed open (scope=%s): %s', scope, type(exc).__name__)
+                    return self.get_response(request)
 
             try:
                 throttle = _PublicEndpointIPThrottle(scope, rate)

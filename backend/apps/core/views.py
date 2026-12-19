@@ -68,10 +68,10 @@ def health_check(request):
                 else:
                     checks['redis'] = {'status': 'unavailable'}
             except Exception as e:
-                logger.warning(f"Health check — Redis unreachable: {e}")
+                logger.warning('Health check — Redis unreachable: %s', type(e).__name__)
                 checks['redis'] = {
                     'status': 'error',
-                    'message': str(e) if settings.DEBUG else 'Connectivity check failed.',
+                    'message': 'Connectivity check failed.',
                 }
 
             try:
@@ -91,10 +91,10 @@ def health_check(request):
                 else:
                     checks['firebase'] = {'status': 'not_configured'}
             except Exception as e:
-                logger.warning(f"Health check — Firebase error: {e}")
+                logger.warning('Health check — Firebase error: %s', type(e).__name__)
                 checks['firebase'] = {
                     'status': 'error',
-                    'message': str(e) if settings.DEBUG else 'Connectivity check failed.',
+                    'message': 'Connectivity check failed.',
                 }
 
         all_ok = all(c.get('status') in ('ok', 'not_configured') for c in checks.values())
