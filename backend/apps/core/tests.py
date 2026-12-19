@@ -859,6 +859,9 @@ class SyntheticMultiUserEndToEndIsolationTests(TestCase):
 
         fake_redis = MagicMock()
         fake_redis.delete.side_effect = lambda *keys: sum(1 for k in keys if redis_store.pop(k, None) is not None)
+        fake_pipe = MagicMock()
+        fake_pipe.execute.return_value = [0, 1, 1, True]
+        fake_redis.pipeline.return_value = fake_pipe
 
         with db._gh_token_cache_lock:
             db._gh_token_cache['del-user'] = (time.time() + 60, 'gho_secret')

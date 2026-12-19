@@ -4,7 +4,7 @@ from django.test.runner import DiscoverRunner
 
 def _reset_rate_limit_state():
     from apps.core.rate_limit import reset_local_state
-    from apps.core.redis_client import get_redis
+    from apps.core.redis_client import get_redis, reset_redis_client
     from apps.core.throttling import (
         AIGenerationDailyThrottle,
         AIGenerationHourlyThrottle,
@@ -18,6 +18,7 @@ def _reset_rate_limit_state():
     )
 
     reset_local_state()
+    reset_redis_client()
     PublicEndpointRateLimitMiddleware.clear_fallback_history()
     for cls in (
         ResilientRateThrottle,

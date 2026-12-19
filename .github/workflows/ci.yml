@@ -100,4 +100,4 @@ jobs:
       - name: Install rules test dependencies
         run: npm --prefix infra ci
       - name: Run Firestore & RTDB security rules tests in emulator
-        run: npx --yes firebase-tools emulators:exec --only firestore,database --project demo-codesentinel "node --test --test-force-exit --test-timeout=20000 infra/rules.test.mjs"
+        run: npx --yes firebase-tools@15 emulators:exec --only firestore,database --project demo-codesentinel "node --test --test-force-exit --test-timeout=20000 infra/rules.test.mjs"
