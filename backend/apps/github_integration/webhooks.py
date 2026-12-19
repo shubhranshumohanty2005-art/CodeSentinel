@@ -8,6 +8,45 @@ import hmac
 import re
 
 _SHA256_HEADER_RE = re.compile(r'^sha256=[0-9a-f]{64}$')
+_SAFE_HEADER_VALUE_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+
+
+def _get_header_ci(headers, name: str):
+    """Perform a case-insensitive header lookup on a mapping or HttpHeaders object."""
+    if headers is None:
+        return None
+    if hasattr(headers, 'get'):
+        val = headers.get(name)
+        if val is not None:
+            return val
+    target = name.lower()
+    if hasattr(headers, 'items'):
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == target:
+                return value
+    return None
+
+
+def _sanitize_header_value(raw: object) -> str:
+    """Return a header value strictly matching `[A-Za-z0-9._-]{1,64}`, else `''`."""
+    if not isinstance(raw, str):
+        return ''
+    if not _SAFE_HEADER_VALUE_RE.fullmatch(raw):
+        return ''
+    return raw
+
+
+def extract_webhook_metadata(headers) -> dict[str, str]:
+    """
+    Extract sanitized GitHub webhook `X-GitHub-Event` and `X-GitHub-Delivery` headers.
+
+    Values are bounded to `[A-Za-z0-9._-]{1,64}`. Missing or invalid values are
+    normalized to `''`. Never reads or logs raw request bodies or secrets.
+    """
+    return {
+        'event': _sanitize_header_value(_get_header_ci(headers, 'X-GitHub-Event')),
+        'delivery': _sanitize_header_value(_get_header_ci(headers, 'X-GitHub-Delivery')),
+    }
 
 
 def verify_github_webhook_signature(

@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 PUBLIC_PATHS = frozenset({
     '/api/auth/session',
     '/api/csp-report',
+    '/api/github/webhook',
     '/api/health',
     '/api/status',
 })

@@ -19,6 +19,129 @@ class ConsentRequiredError(InputValidationError):
     """Raised when explicit user AI processing consent is missing or false."""
 
 
+class PayloadTooLargeError(InputValidationError):
+    """Raised when a request payload exceeds the allowed byte limit."""
+
+    def __init__(self, message='Request payload too large', max_bytes=None):
+        super().__init__(message)
+        self.max_bytes = max_bytes
+
+
+_MISSING = object()
+
+
+def validate_payload_size(request, *, category='default', max_bytes=None):
+    """Enforce per-route request payload size limits; returns 413 JsonResponse or None."""
+    from apps.core.http_safety import BODY_LIMITS, enforce_body_size, get_max_body_bytes
+
+    if max_bytes is not None:
+        limit = max_bytes
+    elif category == 'default':
+        limit = get_max_body_bytes()
+    else:
+        limit = BODY_LIMITS.get(category, get_max_body_bytes())
+    return enforce_body_size(request, max_bytes=limit)
+
+
+def _matches_expected_type(value, expected_type):
+    if isinstance(expected_type, tuple):
+        return any(_matches_expected_type(value, t) for t in expected_type)
+    if expected_type is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type is float:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, expected_type)
+
+
+def _format_type_name(expected_type):
+    if isinstance(expected_type, tuple):
+        return ' or '.join(t.__name__ for t in expected_type)
+    return expected_type.__name__
+
+
+def validate_schema(data, schema, *, allow_empty=False, strict=True):
+    """
+    Lightweight Zod-equivalent dict schema validator.
+
+    Each schema entry maps ``field_name`` to a rule dict supporting:
+    ``type``, ``required``, ``allow_none``, ``default``, ``min_len``, ``max_len``,
+    ``min_val``, ``max_val``, ``choices``, and ``validator``.
+    When ``strict=True``, unknown fields are rejected with ``InputValidationError``.
+    """
+    if strict:
+        obj = reject_unknown_fields(data, schema.keys(), allow_empty=allow_empty)
+    else:
+        obj = require_object_body(data, allow_empty=allow_empty)
+
+    validated = {}
+    for field, rules in schema.items():
+        if not isinstance(rules, dict):
+            raise ValueError(f'Schema rule for "{field}" must be a dict')
+        required = bool(rules.get('required', False))
+        allow_none = bool(rules.get('allow_none', False))
+        default = rules.get('default', _MISSING)
+
+        if field not in obj:
+            if required:
+                raise InputValidationError(f'{field} is required')
+            if default is not _MISSING:
+                validated[field] = default
+            continue
+
+        val = obj[field]
+        if val is None:
+            if allow_none:
+                validated[field] = None
+                continue
+            if default is not _MISSING and not required:
+                validated[field] = default
+                continue
+            raise InputValidationError(f'{field} cannot be null')
+
+        expected_type = rules.get('type')
+        if expected_type is not None and not _matches_expected_type(val, expected_type):
+            raise InputValidationError(f'{field} must be of type {_format_type_name(expected_type)}')
+
+        if 'choices' in rules and val not in rules['choices']:
+            opts = ', '.join(repr(c) for c in rules['choices'])
+            raise InputValidationError(f'{field} must be one of: {opts}')
+
+        if ('min_len' in rules or 'max_len' in rules) and hasattr(val, '__len__'):
+            min_len = rules.get('min_len')
+            max_len = rules.get('max_len')
+            length = len(val)
+            if min_len is not None and length < min_len:
+                raise InputValidationError(f'{field} length must be at least {min_len}')
+            if max_len is not None and length > max_len:
+                raise InputValidationError(f'{field} length must be at most {max_len}')
+
+        if ('min_val' in rules or 'max_val' in rules) and isinstance(val, (int, float)) and not isinstance(val, bool):
+            min_val = rules.get('min_val')
+            max_val = rules.get('max_val')
+            if min_val is not None and val < min_val:
+                raise InputValidationError(f'{field} must be at least {min_val}')
+            if max_val is not None and val > max_val:
+                raise InputValidationError(f'{field} must be at most {max_val}')
+
+        validator = rules.get('validator')
+        if callable(validator):
+            try:
+                val = validator(val)
+            except InputValidationError:
+                raise
+            except ValueError as exc:
+                raise InputValidationError(str(exc)) from exc
+
+        validated[field] = val
+
+    if not strict:
+        for key, val in obj.items():
+            if key not in validated:
+                validated[key] = val
+
+    return validated
+
+
 AI_CONSENT_VERSION = '2026-12-04'
 
 

@@ -136,10 +136,52 @@ class _FakePipeline:
         self._ops = []
 
     def delete(self, key):
-        self._ops.append(key)
+        self._ops.append(('delete', key))
+        return self
+
+    def zremrangebyscore(self, key, min_score, max_score):
+        self._ops.append(('zremrangebyscore', key, max_score))
+        return self
+
+    def zadd(self, key, mapping):
+        self._ops.append(('zadd', key, mapping))
+        return self
+
+    def zcard(self, key):
+        self._ops.append(('zcard', key))
+        return self
+
+    def pexpire(self, key, ms):
+        self._ops.append(('pexpire', key, ms))
+        return self
 
     def execute(self):
-        return [1 if self._store.pop(k, None) is not None else 0 for k in self._ops]
+        results = []
+        for op in self._ops:
+            kind = op[0]
+            if kind == 'delete':
+                results.append(1 if self._store.pop(op[1], None) is not None else 0)
+            elif kind == 'zremrangebyscore':
+                z = self._store.setdefault(op[1], {})
+                if isinstance(z, dict):
+                    rm = [m for m, sc in z.items() if sc <= op[2]]
+                    for m in rm:
+                        del z[m]
+                    results.append(len(rm))
+                else:
+                    results.append(0)
+            elif kind == 'zadd':
+                z = self._store.setdefault(op[1], {})
+                if isinstance(z, dict):
+                    z.update(op[2])
+                results.append(len(op[2]))
+            elif kind == 'zcard':
+                z = self._store.get(op[1], {})
+                results.append(len(z) if isinstance(z, dict) else 0)
+            else:
+                results.append(True)
+        self._ops.clear()
+        return results
 
 
 class _FakeRedis:
@@ -156,13 +198,13 @@ class _FakeRedis:
     def delete(self, *keys):
         return sum(1 for k in keys if self._store.pop(k, None) is not None)
 
+    def pipeline(self, transaction=True):
+        return _FakePipeline(self._store)
+
     def scan_iter(self, match='*', count=100):
         for key in list(self._store.keys()):
             if fnmatch.fnmatch(key, match):
                 yield key
-
-    def pipeline(self):
-        return _FakePipeline(self._store)
 
 
 def _build_user_tree(uid, login, encrypted_tok, repo_id, full_name):
