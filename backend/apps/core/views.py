@@ -329,6 +329,7 @@ def public_status(request):
             return response
 
         from apps.ai.ai_client import get_ai_guard_status
+        from apps.ai.provider_quota import get_provider_health_summary
         from apps.core import metrics
         from apps.core.usage import get_usage_status_summary
 
@@ -338,6 +339,7 @@ def public_status(request):
             'version': getattr(settings, 'APP_VERSION', '1.4.1'),
             'timestamp': datetime.now(timezone.utc).isoformat(),
             'ai': get_ai_guard_status(),
+            'providers': get_provider_health_summary(),
             'metrics': {
                 'signups_today': metrics.get_daily_count('signups'),
                 'analyses_today': metrics.get_daily_count('analyses'),

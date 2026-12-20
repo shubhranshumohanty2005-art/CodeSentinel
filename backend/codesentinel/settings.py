@@ -404,6 +404,16 @@ NVIDIA_API_KEY = os.getenv('NVIDIA_API_KEY', '')
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
 GROQ_API_KEY = os.getenv('GROQ_API_KEY', '')
 
+# Per-provider daily AI quota caps
+AI_CAP_NVIDIA_DAILY = _env_int('AI_CAP_NVIDIA_DAILY', 150)
+AI_CAP_GEMINI_DAILY = _env_int('AI_CAP_GEMINI_DAILY', 150)
+AI_CAP_GROQ_DAILY = _env_int('AI_CAP_GROQ_DAILY', 100)
+try:
+    _raw_warning_ratio = float(os.getenv('AI_QUOTA_WARNING_RATIO', '0.8'))
+    AI_QUOTA_WARNING_RATIO = _raw_warning_ratio if 0.0 < _raw_warning_ratio <= 1.0 else 0.8
+except (TypeError, ValueError):
+    AI_QUOTA_WARNING_RATIO = 0.8
+
 # GitHub
 GITHUB_CLIENT_ID = os.getenv('GITHUB_CLIENT_ID', '')
 GITHUB_CLIENT_SECRET = os.getenv('GITHUB_CLIENT_SECRET', '')
