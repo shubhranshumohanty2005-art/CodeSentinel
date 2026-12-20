@@ -463,7 +463,12 @@ def is_clone_banned(client_ip: str | None, user_id: str | None = None) -> bool:
         if client is None:
             return False
         for key in keys:
-            if client.get(key):
+            raw = client.get(key)
+            if isinstance(raw, (bytes, bytearray)) and raw in (b'1', b'true'):
+                return True
+            if isinstance(raw, str) and raw in ('1', 'true'):
+                return True
+            if raw is True or (isinstance(raw, int) and not isinstance(raw, bool) and raw == 1):
                 return True
         return False
     except Exception as exc:
