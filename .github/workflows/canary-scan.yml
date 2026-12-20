@@ -1,0 +1,85 @@
+name: Canary Match Scan
+
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC scan for registered canary markers in external repos
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: canary-scan
+  cancel-in-progress: false
+
+jobs:
+  canary-scan:
+    name: Check External Repositories for Canary Matches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+
+      - name: Run canary search
+        id: scan
+        env:
+          CANARY_STRINGS_JSON: ${{ secrets.CANARY_STRINGS_JSON }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          node scripts/check-canaries.js --report "${RUNNER_TEMP}/canary-report.json"
+
+      - name: Open issue on external canary match
+        if: steps.scan.outputs.has_matches == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPORT_PATH: ${{ runner.temp }}/canary-report.json
+          REPO: ${{ github.repository }}
+        run: |
+          gh label create canary-match \
+            --repo "${REPO}" \
+            --color B60205 \
+            --description "Automated external canary marker match" \
+            --force
+
+          node -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync(process.env.REPORT_PATH, "utf8"));
+            const lines = [
+              "## Automated Canary Match Detected",
+              "",
+              `Detected **${report.totalMatches}** potential external match(es) across ${report.checkedCount} registered marker(s).`,
+              "",
+              "| Marker ID | Repository | Path | Link |",
+              "|-----------|------------|------|------|",
+            ];
+            for (const m of report.matches) {
+              lines.push(`| \`${m.markerId}\` | \`${m.repository}\` | \`${m.path}\` | ${m.htmlUrl} |`);
+            }
+            lines.push(
+              "",
+              "### Next Steps",
+              "- Manually verify whether the match is an authorized fork/mirror or unauthorized copying.",
+              "- Do **not** paste raw canary strings into this public issue.",
+              "- If infringement is confirmed, prepare a notice using `docs/DMCA_TEMPLATE.md`.",
+            );
+            fs.writeFileSync(process.env.RUNNER_TEMP + "/canary-issue.md", lines.join("\n") + "\n", "utf8");
+          '
+
+          TITLE="Canary match detected ($(date -u +%Y-%m-%d))"
+          gh issue create \
+            --repo "${REPO}" \
+            --title "${TITLE}" \
+            --label canary-match \
+            --body-file "${RUNNER_TEMP}/canary-issue.md"
