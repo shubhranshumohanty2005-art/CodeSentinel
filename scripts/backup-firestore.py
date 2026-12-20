@@ -365,7 +365,8 @@ def _print_summary(metadata: dict[str, Any], out_path: str | None = None, size_b
     """Print safe operational metadata only (never document contents or IDs)."""
     counts = metadata['counts']
     mode = 'dry-run' if metadata['dryRun'] else 'export'
-    print(f'[backup] mode={mode} excludeSecrets={metadata["excludeSecrets"]}')
+    redacted_flag = 'yes' if metadata.get('excludeSecrets') else 'no'
+    print(f'[backup] mode={mode} redacted={redacted_flag}')
     print(f'[backup] collections={",".join(metadata["collections"])}')
     for key in sorted(counts):
         print(f'[backup] count {key}={counts[key]}')
