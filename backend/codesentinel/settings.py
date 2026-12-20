@@ -301,6 +301,19 @@ else:
     CORS_ALLOW_ALL_ORIGINS = False
     CORS_ALLOWED_ORIGINS = list(_default_prod_cors_origins)
 CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOW_HEADERS = [
+    'accept',
+    'accept-encoding',
+    'authorization',
+    'content-type',
+    'dnt',
+    'if-none-match',
+    'origin',
+    'user-agent',
+    'x-csrftoken',
+    'x-integrity-token',
+    'x-requested-with',
+]
 CORS_EXPOSE_HEADERS = [
     'Server-Timing',
     'X-Response-Time-Ms',

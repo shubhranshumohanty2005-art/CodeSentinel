@@ -20,7 +20,59 @@ const apiClient = axios.create({
   },
 });
 
-// Attach Firebase ID token to every request
+// Short-lived HMAC-signed client integrity token (kept in memory only, never localStorage)
+let currentIntegrityToken = null;
+let pendingIntegrityPromise = null;
+
+function setIntegrityToken(token) {
+  if (typeof token === 'string' && token.trim()) {
+    currentIntegrityToken = token.trim();
+  }
+}
+
+export function clearIntegrityToken() {
+  currentIntegrityToken = null;
+  pendingIntegrityPromise = null;
+}
+
+function captureIntegrityHeader(headers) {
+  if (!headers) return;
+  const val = typeof headers.get === 'function' ? headers.get('x-integrity-token') : headers['x-integrity-token'];
+  if (val) setIntegrityToken(val);
+}
+
+function isIntegrity403(status, code) {
+  return status === 403 && (code === 'INTEGRITY_TOKEN_REQUIRED' || code === 'INTEGRITY_TOKEN_INVALID');
+}
+
+export async function fetchIntegrityToken(force = false) {
+  if (!force && currentIntegrityToken) {
+    return currentIntegrityToken;
+  }
+  if (pendingIntegrityPromise) {
+    return pendingIntegrityPromise;
+  }
+  pendingIntegrityPromise = (async () => {
+    try {
+      const fbToken = await getIdToken().catch(() => null);
+      if (!fbToken) return null;
+      const res = await apiClient.get('/auth/integrity-token/', {
+        _skipIntegrityRetry: true,
+        headers: { Authorization: `Bearer ${fbToken}` },
+      });
+      const tok = res.data?.integrityToken || res.headers?.['x-integrity-token'];
+      if (tok) setIntegrityToken(tok);
+      return currentIntegrityToken;
+    } catch {
+      return null;
+    } finally {
+      pendingIntegrityPromise = null;
+    }
+  })();
+  return pendingIntegrityPromise;
+}
+
+// Attach Firebase ID token and client integrity token to every request
 apiClient.interceptors.request.use(async (config) => {
   try {
     const token = await getIdToken();
@@ -30,17 +82,29 @@ apiClient.interceptors.request.use(async (config) => {
   } catch (e) {
     console.warn('Failed to get auth token:', e);
   }
+  if (currentIntegrityToken && !config.headers['X-Integrity-Token']) {
+    config.headers['X-Integrity-Token'] = currentIntegrityToken;
+  }
   return config;
 });
 
 // Response error handling with automatic single 401 Firebase ID token refresh + retry
 apiClient.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    captureIntegrityHeader(response.headers);
+    if (response.data?.integrityToken) {
+      setIntegrityToken(response.data.integrityToken);
+    }
+    return response;
+  },
   async (error) => {
     const retriedResponse = await retryWithFreshToken(error, {
       getIdToken,
       replayRequest: (cfg) => apiClient(cfg),
-      onAuthFailed: clearPersistedQueryCache,
+      onAuthFailed: () => {
+        clearIntegrityToken();
+        clearPersistedQueryCache();
+      },
     });
     if (retriedResponse) {
       return retriedResponse;
@@ -48,6 +112,25 @@ apiClient.interceptors.response.use(
 
     const data = error.response?.data || {};
     const status = error.response?.status;
+    captureIntegrityHeader(error.response?.headers);
+
+    if (
+      error.config &&
+      !error.config._skipIntegrityRetry &&
+      !error.config._integrityRetried &&
+      isIntegrity403(status, data.code)
+    ) {
+      const freshIntegrity = await fetchIntegrityToken(true);
+      if (freshIntegrity) {
+        const retryCfg = {
+          ...error.config,
+          _integrityRetried: true,
+          headers: { ...(error.config.headers || {}), 'X-Integrity-Token': freshIntegrity },
+        };
+        return apiClient(retryCfg);
+      }
+    }
+
     const retryAfterHeader = error.response?.headers?.['retry-after'];
     const retryAfter = data.retry_after || (retryAfterHeader ? parseInt(retryAfterHeader, 10) : undefined);
     const message =
@@ -58,6 +141,7 @@ apiClient.interceptors.response.use(
 
     const authExpired = isFirebaseAuth401(status, data.code);
     if (authExpired || data.code === 'GITHUB_TOKEN_EXPIRED' || data.code === 'GITHUB_TOKEN_MISSING') {
+      clearIntegrityToken();
       clearPersistedQueryCache();
     }
 
@@ -117,8 +201,14 @@ function streamPost(path, body, opts = {}) {
     body,
     opts,
     getIdToken,
+    getIntegrityToken: () => fetchIntegrityToken(false),
+    refreshIntegrityToken: () => fetchIntegrityToken(true),
+    onIntegrityToken: setIntegrityToken,
     isFirebaseAuth401,
-    onAuthExpired: clearPersistedQueryCache,
+    onAuthExpired: () => {
+      clearIntegrityToken();
+      clearPersistedQueryCache();
+    },
   });
 }
 

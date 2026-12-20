@@ -280,6 +280,9 @@ export async function executeStreamPost({
   body,
   opts = {},
   getIdToken,
+  getIntegrityToken,
+  refreshIntegrityToken,
+  onIntegrityToken,
   isFirebaseAuth401,
   onAuthExpired,
   fetchFn = fetch,
@@ -294,26 +297,51 @@ export async function executeStreamPost({
   } = opts || {};
 
   const url = `${apiBase}${path}${path.includes('?') ? '&' : '?'}stream=true`;
-  const sendFetch = (tok) =>
+  const sendFetch = (tok, integrityTok) =>
     fetchFn(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream, application/json',
         ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+        ...(integrityTok ? { 'X-Integrity-Token': integrityTok } : {}),
       },
       body: JSON.stringify(body),
     });
 
   let token = typeof getIdToken === 'function' ? await getIdToken(Boolean(refreshToken)).catch(() => null) : null;
-  let response = await sendFetch(token);
+  let integrityToken =
+    typeof getIntegrityToken === 'function' ? await getIntegrityToken().catch(() => null) : null;
+  let response = await sendFetch(token, integrityToken);
+
+  const captureRefreshed = (res) => {
+    const refreshed = res?.headers?.get?.('x-integrity-token');
+    if (refreshed && typeof onIntegrityToken === 'function') {
+      onIntegrityToken(refreshed);
+    }
+  };
+  captureRefreshed(response);
 
   if (response.status === 401 && typeof getIdToken === 'function') {
     const firstErr = await response.clone().json().catch(() => ({}));
     if (typeof isFirebaseAuth401 === 'function' && isFirebaseAuth401(401, firstErr.code)) {
       const freshToken = await getIdToken(true).catch(() => null);
       if (freshToken) {
-        response = await sendFetch(freshToken);
+        token = freshToken;
+        response = await sendFetch(token, integrityToken);
+        captureRefreshed(response);
+      }
+    }
+  }
+
+  if (response.status === 403 && typeof refreshIntegrityToken === 'function') {
+    const firstErr = await response.clone().json().catch(() => ({}));
+    if (firstErr.code === 'INTEGRITY_TOKEN_REQUIRED' || firstErr.code === 'INTEGRITY_TOKEN_INVALID') {
+      const freshIntegrity = await refreshIntegrityToken().catch(() => null);
+      if (freshIntegrity) {
+        integrityToken = freshIntegrity;
+        response = await sendFetch(token, integrityToken);
+        captureRefreshed(response);
       }
     }
   }
