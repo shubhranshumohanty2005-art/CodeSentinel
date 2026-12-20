@@ -30,6 +30,13 @@ from apps.core.in_flight import build_safe_call_key, deduped_cached_call
 from apps.core.redis_client import get_redis
 from apps.core.timing import timed
 from apps.core.usage import get_protective_max_tokens, is_protective_mode, record_ai_call
+from apps.core.watermark import (
+    build_trace_id,
+    check_daily_output_cap,
+    embed_zero_width_watermark,
+    is_watermark_enabled,
+    record_output_chars,
+)
 from apps.github_integration.url_safety import (
     ALLOWED_AI_HOSTS,
     ensure_no_redirect_response,
@@ -523,6 +530,14 @@ def _prepare_ai_request(prompt, system=None, max_tokens=None):
 def _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap):
     """Execute the AI fallback chain with budget guard, concurrency limit, and chain deadline."""
     _consume_daily_budget()
+    if uid:
+        cap_allowed, _used_chars, _char_limit = check_daily_output_cap(uid)
+        if not cap_allowed:
+            raise AIRateLimitError(
+                "Daily AI output quota reached. Please try again tomorrow.",
+                retry_after=3600,
+                code="AI_OUTPUT_CAP_EXCEEDED",
+            )
     record_ai_call(uid=uid)
 
     errors = []
@@ -559,10 +574,16 @@ def _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap)
                 elapsed = time.time() - start
                 logger.info(f"AI provider {provider_name} responded in {elapsed:.2f}s")
                 _reset_circuit(provider_name)
-                return {
+                record_output_chars(uid, len(content))
+                result = {
                     "content": content,
                     "provider": provider_name,
                 }
+                if uid and is_watermark_enabled():
+                    if not json_mode:
+                        result["content"] = embed_zero_width_watermark(content, uid)
+                    result["traceId"] = build_trace_id(uid)
+                return result
             except ValueError as e:
                 logger.info(f"Skipping {provider_name}: {e}")
                 errors.append(f"{provider_name}: not configured")
@@ -609,10 +630,13 @@ def _parse_json_result(result):
     if not isinstance(data, dict):
         raise AIInvalidOutputError("AI provider JSON response must be an object")
 
-    return {
+    parsed_result = {
         "data": sanitize_ai_json_strings(data),
         "provider": result["provider"],
     }
+    if result.get("traceId"):
+        parsed_result["traceId"] = result["traceId"]
+    return parsed_result
 
 
 def _execute_generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None, use_cache=False, cache_ttl=None):

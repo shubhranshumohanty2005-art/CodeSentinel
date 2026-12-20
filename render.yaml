@@ -42,6 +42,20 @@ services:
         value: "20"
       - key: RL_ABUSE_ALERT_WINDOW_SECONDS
         value: "600"
+      - key: RL_BOT_EXPENSIVE_PER_MIN
+        value: "2"
+      - key: REQUIRE_CLIENT_INTEGRITY
+        value: "true"
+      - key: CLIENT_INTEGRITY_TTL_SECONDS
+        value: "900"
+      - key: ENABLE_BOT_HEURISTICS
+        value: "true"
+      - key: ENABLE_OUTPUT_WATERMARK
+        value: "true"
+      - key: HONEYPOT_BAN_SECONDS
+        value: "3600"
+      - key: AI_OUTPUT_DAILY_CHARS_PER_USER
+        value: "200000"
       - key: MAX_BODY_BYTES
         value: "1048576"
       - key: GUNICORN_WORKERS

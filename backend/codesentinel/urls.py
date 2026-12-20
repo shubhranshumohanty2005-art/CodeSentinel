@@ -2,10 +2,17 @@
 CodeSentinel URL Configuration
 """
 from django.urls import path, include
+from apps.core.honeypot_views import honeypot_view
 from apps.core.views import health_check, public_status, get_job_status_view, csp_report_view
 from apps.github_integration.views import list_repos
 
 urlpatterns = [
+    path('api/internal/export', honeypot_view, name='honeypot_internal_export_noslash'),
+    path('api/internal/export/', honeypot_view, name='honeypot_internal_export'),
+    path('api/admin/dump', honeypot_view, name='honeypot_admin_dump_noslash'),
+    path('api/admin/dump/', honeypot_view, name='honeypot_admin_dump'),
+    path('api/internal/config/', honeypot_view, name='honeypot_internal_config'),
+    path('api/debug/env/', honeypot_view, name='honeypot_debug_env'),
     path('api/health', health_check, name='health_check_noslash'),
     path('api/health/', health_check, name='health_check'),
     path('api/csp-report', csp_report_view, name='csp_report_noslash'),
