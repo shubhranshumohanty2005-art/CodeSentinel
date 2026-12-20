@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import { useState, useEffect } from 'react';
 import { subscribeToJobStatus } from '../firebase';
 import { useAuth } from './useAuth';

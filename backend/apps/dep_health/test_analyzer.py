@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 Unit tests and benchmarks for the CodeSentinel repository dependency health analyzer
 and full-file manifest parsing in ``apps.security_scan.deps``.

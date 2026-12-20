@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Docs Generator views — JSON and SSE streaming endpoints."""
 import logging
 import uuid

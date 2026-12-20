@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useConsent } from '../../hooks/useConsent';

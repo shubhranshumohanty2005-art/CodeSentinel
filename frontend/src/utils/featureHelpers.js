@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 /**
  * Client-side helpers for Dependency Health, Coverage Gaps, Breaking Changes,
  * and Test Scaffolding URL prefill:

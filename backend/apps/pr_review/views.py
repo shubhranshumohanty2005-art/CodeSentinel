@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """PR Review views — analyze PRs (JSON or SSE stream) and post comments to GitHub."""
 import logging
 import uuid

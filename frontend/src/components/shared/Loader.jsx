@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 export default function Loader({ text = 'Loading...', size = 'md' }) {
   const sizeClasses = {
     sm: 'w-5 h-5',

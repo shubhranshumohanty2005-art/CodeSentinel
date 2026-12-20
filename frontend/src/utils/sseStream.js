@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 export const DEFAULT_POLL_DELAYS_MS = [2000, 4000];
 export const DEFAULT_MAX_POLL_MS = 60000;
 

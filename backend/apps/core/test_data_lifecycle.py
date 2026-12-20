@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 Synthetic two-user data lifecycle tests covering export and deletion isolation
 across Firestore, Realtime Database, Redis, and in-process caches.

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 export const ACCRETION_DEFAULTS = {
   diskColor: '#d3121f',
   streakColor: '#e9e4df',

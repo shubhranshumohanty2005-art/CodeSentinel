@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 Repo Health Agent — Custom Autonomous Agent with parallel PR/issue processing
 and diff filtering.

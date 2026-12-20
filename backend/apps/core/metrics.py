@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Anonymous aggregate daily usage counters (zero PII) backed by Redis."""
 from datetime import datetime, timezone
 import threading

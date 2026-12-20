@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Strict input validation and schema helpers to prevent IDOR, mass assignment, and injection."""
 import re
 from urllib.parse import urlparse

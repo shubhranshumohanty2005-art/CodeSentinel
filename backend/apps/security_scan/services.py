@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 PR Security Scan service — fetches PR metadata & diff, runs deterministic secret/pattern/dep
 scanners, optionally summarizes sanitized findings via AI, caches per-user by head_sha,

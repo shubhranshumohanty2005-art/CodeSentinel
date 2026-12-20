@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 /**
  * Lightweight PII-scrubbed frontend error reporter.
  * Sends sanitized error payloads to Sentry's ingest envelope endpoint

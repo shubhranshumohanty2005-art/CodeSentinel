@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 /**
  * Legal configuration — single source of truth for policy versions,
  * last-updated dates, and contact details used across all legal pages,
@@ -14,13 +17,13 @@ export const LEGAL_CONFIG = {
   dataLastUpdated: '2026-10-02',
 
   // ── Contact ────────────────────────────────────────────────────
-  contactEmail: '[PLACEHOLDER_CONTACT_EMAIL]',
+  contactEmail: 'shubhranshumohanty2005@gmail.com',
   companyName: 'CodeSentinel',
-  companyLegalName: '[PLACEHOLDER_LEGAL_ENTITY_NAME]',
-  companyAddress: '[PLACEHOLDER_REGISTERED_ADDRESS]',
+  companyLegalName: 'Shubhranshu Mohanty',
+  companyAddress: 'Available on request via the contact email',
   jurisdiction: 'India',
   governingLaw: 'Laws of India',
-  disputeResolution: 'Arbitration under the Arbitration and Conciliation Act, 1996, seated in [PLACEHOLDER_CITY], India',
+  disputeResolution: 'Arbitration under the Arbitration and Conciliation Act, 1996, seated in India',
 
   // ── Data retention ─────────────────────────────────────────────
   accountRetentionDays: 365,

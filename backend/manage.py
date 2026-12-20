@@ -1,4 +1,7 @@
 #!/usr/bin/env python
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Django's command-line utility for administrative tasks."""
 import os
 import sys

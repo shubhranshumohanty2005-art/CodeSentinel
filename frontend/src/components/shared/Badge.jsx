@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 export default function Badge({ type = 'info', children }) {
   const classes = {
     critical: 'badge-critical',

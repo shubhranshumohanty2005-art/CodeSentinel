@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Short-TTL Redis JSON cache and thread-safe singleflight request deduplication."""
 import hashlib
 import json

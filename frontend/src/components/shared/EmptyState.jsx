@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 export default function EmptyState({ icon = '📭', title, message, action }) {
   return (
     <div className="flex flex-col items-center justify-center py-16 text-center">

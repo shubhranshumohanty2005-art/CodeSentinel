@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import { initializeApp } from 'firebase/app';
 import { getAuth, GithubAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
 import { getDatabase, ref, onValue } from 'firebase/database';

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Agents views — Repo Health Agent endpoints (JSON and SSE streaming)."""
 import logging
 import uuid

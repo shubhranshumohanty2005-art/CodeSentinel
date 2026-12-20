@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 /**
  * Render Free cold-start wake-up helper.
  * Render Free sleeps after 15 minutes of idle traffic; the first request can take ~30–60s.

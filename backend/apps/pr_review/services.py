@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 PR Review service — fetches diff, filters/caps payloads, analyzes in parallel
 with AI, caches by (repo, pr_number, head_sha) in Redis, and saves report.

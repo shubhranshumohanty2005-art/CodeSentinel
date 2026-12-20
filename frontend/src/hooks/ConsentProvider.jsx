@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import { useState, useEffect, useCallback } from 'react';
 import LEGAL_CONFIG from '../content/legal/config';
 import { ConsentContext } from './consentContext';

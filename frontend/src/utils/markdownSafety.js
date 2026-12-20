@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 const SAFE_PROTOCOLS = new Set(['https:', 'http:']);
 const SCHEME_PREFIX_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 const MAILTO_RE = /^mailto:[^\s<>]+$/i;

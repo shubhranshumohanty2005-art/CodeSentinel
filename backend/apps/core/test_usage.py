@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Unit and API tests for daily free-tier usage tracking, protective mode, and /api/status."""
 import os
 from types import SimpleNamespace

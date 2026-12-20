@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 Docs & Changelog Generator service with parallel file reads, diff/file filtering,
 Redis caching, and progress callbacks for SSE streaming.

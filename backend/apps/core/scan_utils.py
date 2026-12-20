@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 Shared helpers for CodeSentinel analysis endpoints (dep_health, coverage_gap, breaking_change).
 

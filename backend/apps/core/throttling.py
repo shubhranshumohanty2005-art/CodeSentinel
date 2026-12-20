@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """DRF throttling classes and public-endpoint rate-limit middleware backed by Redis with safe in-memory fallback."""
 import hashlib
 import ipaddress

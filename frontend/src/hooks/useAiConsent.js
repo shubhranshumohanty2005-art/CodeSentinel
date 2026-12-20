@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import { useState, useEffect, useCallback } from 'react';
 import { useAuth } from './useAuth';
 import { readAiConsent, writeAiConsent } from '../utils/aiConsent';

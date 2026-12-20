@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 export default function RiskScoreGauge({ score = 0 }) {
   const getColor = (s) => {
     if (s <= 25) return '#22C55E';
