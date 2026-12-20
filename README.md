@@ -1,7 +1,7 @@
 # 🛡️ CodeSentinel
 
 [![CI](https://github.com/shubhranshumohanty2005-art/CodeSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/shubhranshumohanty2005-art/CodeSentinel/actions/workflows/ci.yml)
-[![License: Proprietary](https://img.shields.io/badge/License-Proprietary%20%E2%80%94%20All%20Rights%20Reserved-red.svg)](LICENSE)
+[![License: Proprietary](https://img.shields.io/badge/License-Proprietary%20%E2%80%94%20All%20Rights%20Reserved-lightgrey.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/shubhranshumohanty2005-art/CodeSentinel)](https://github.com/shubhranshumohanty2005-art/CodeSentinel/releases/latest)
 [![Status](https://img.shields.io/badge/Status-UptimeRobot-3bd671)](https://stats.uptimerobot.com/hn7iVIOolF)
 [![Live App (Vercel)](https://img.shields.io/badge/Vercel-Live%20Demo-000000?logo=vercel)](https://code-sentinel-seven.vercel.app)
