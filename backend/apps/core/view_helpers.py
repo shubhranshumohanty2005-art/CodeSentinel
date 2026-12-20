@@ -28,6 +28,7 @@ _SAFE_ERROR_MESSAGES = {
     'GITHUB_UNPROCESSABLE': 'GitHub rejected the request parameters.',
     'GITHUB_RESPONSE_TOO_LARGE': 'GitHub response exceeded the maximum allowed size.',
     'AI_RATE_LIMITED': 'AI analysis capacity is temporarily exhausted. Please try again shortly.',
+    'AI_ALL_PROVIDERS_CAPPED': 'All AI provider daily caps have been reached. Please try again after UTC midnight.',
     'AI_DAILY_BUDGET_EXCEEDED': 'Daily AI analysis budget reached. Please try again after UTC midnight.',
     'AI_CONCURRENCY_LIMIT': 'Too many AI analyses are running right now. Please try again shortly.',
     'AI_SERVICE_UNAVAILABLE': 'AI analysis is temporarily paused. Please try again later.',
@@ -186,8 +187,14 @@ def error_payload_from_exception(exc, uid=None):
     if isinstance(exc, AIRateLimitError):
         retry_after = _safe_positive_int(getattr(exc, 'retry_after', 60), 60)
         raw_code = getattr(exc, 'code', 'AI_RATE_LIMITED')
-        code = raw_code if raw_code in _AI_RATE_LIMIT_CODES else 'AI_RATE_LIMITED'
         headers = {'Retry-After': str(retry_after)}
+        if raw_code == 'AI_ALL_PROVIDERS_CAPPED' or type(exc).__name__ == 'AllProvidersCappedError':
+            return {
+                'error': _SAFE_ERROR_MESSAGES['AI_ALL_PROVIDERS_CAPPED'],
+                'code': 'AI_ALL_PROVIDERS_CAPPED',
+                'retry_after': retry_after,
+            }, 503, headers
+        code = raw_code if raw_code in _AI_RATE_LIMIT_CODES else 'AI_RATE_LIMITED'
         return {
             'error': _SAFE_ERROR_MESSAGES[code],
             'code': code,

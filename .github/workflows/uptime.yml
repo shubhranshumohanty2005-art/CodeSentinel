@@ -19,69 +19,135 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Check backend deep health (20s timeout, 2 retries)
+      # No third-party marketplace actions used (pure python3 + gh CLI) — zero unpinned action exposure.
+      - name: Check backend health, /api/status, and Vercel frontend (20s timeout, 2 retries)
         id: check
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL || 'https://codesentinel-1-w52d.onrender.com' }}
+          FRONTEND_URL: ${{ vars.FRONTEND_URL || 'https://code-sentinel-seven.vercel.app' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - <<'PY'
+          import json
           import os
           import time
           import urllib.request
           from datetime import datetime, timezone
 
-          HEALTH_URL = os.environ["BACKEND_URL"].rstrip("/") + "/api/health?deep=true"
+          BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
+          FRONTEND_URL = os.environ["FRONTEND_URL"].rstrip("/")
           RUN_URL = os.environ["RUN_URL"]
           TIMEOUT_SECONDS = 20
           MAX_RETRIES = 2  # 3 total attempts
           RETRY_DELAY_SECONDS = 5
           USER_AGENT = "CodeSentinel-UptimeCheck/1.0"
 
-          passed = False
-          detail = ""
-          attempts_used = 0
+          def check_endpoint(name, url, accept, validator):
+              passed = False
+              detail = ""
+              attempts_used = 0
 
-          for attempt in range(1, MAX_RETRIES + 2):
-              attempts_used = attempt
+              for attempt in range(1, MAX_RETRIES + 2):
+                  attempts_used = attempt
+                  try:
+                      req = urllib.request.Request(
+                          url,
+                          method="GET",
+                          headers={
+                              "User-Agent": USER_AGENT,
+                              "Accept": accept,
+                              "Cache-Control": "no-cache",
+                          },
+                      )
+                      with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+                          status = resp.getcode()
+                          body = resp.read().decode("utf-8", errors="replace")
+                      ok, msg = validator(status, body)
+                      if ok:
+                          passed = True
+                          detail = f"{msg} (attempt {attempt}/{MAX_RETRIES + 1})"
+                          print(f"[PASS] {name}: {detail}")
+                          break
+                      detail = msg
+                      print(f"[WARN] {name} attempt {attempt}/{MAX_RETRIES + 1}: {detail}")
+                  except Exception as exc:
+                      detail = f"{type(exc).__name__}: {exc}"
+                      print(f"[WARN] {name} attempt {attempt}/{MAX_RETRIES + 1}: {detail}")
+                  if attempt <= MAX_RETRIES:
+                      time.sleep(RETRY_DELAY_SECONDS)
+
+              return {
+                  "name": name,
+                  "url": url,
+                  "passed": passed,
+                  "attempts": attempts_used,
+                  "detail": detail,
+              }
+
+          def validate_health(status, body):
+              if status == 200 and '"healthy"' in body:
+                  return True, 'HTTP 200; body contains "healthy"'
+              return False, f'HTTP {status}; missing "healthy" in response body'
+
+          def validate_status(status, body):
+              if status != 200:
+                  return False, f"HTTP {status}; expected 200"
               try:
-                  req = urllib.request.Request(
-                      HEALTH_URL,
-                      method="GET",
-                      headers={
-                          "User-Agent": USER_AGENT,
-                          "Accept": "application/json",
-                          "Cache-Control": "no-cache",
-                      },
-                  )
-                  with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
-                      status = resp.getcode()
-                      body = resp.read().decode("utf-8", errors="replace")
-                  if status == 200 and '"healthy"' in body:
-                      passed = True
-                      detail = f"HTTP {status}; body contains \"healthy\" (attempt {attempt}/{MAX_RETRIES + 1})"
-                      print(f"[PASS] {detail}")
-                      break
-                  detail = f"HTTP {status}; missing \"healthy\" in response body"
-                  print(f"[WARN] Attempt {attempt}/{MAX_RETRIES + 1}: {detail}")
-              except Exception as exc:
-                  detail = f"{type(exc).__name__}: {exc}"
-                  print(f"[WARN] Attempt {attempt}/{MAX_RETRIES + 1}: {detail}")
-              if attempt <= MAX_RETRIES:
-                  time.sleep(RETRY_DELAY_SECONDS)
+                  data = json.loads(body)
+              except Exception:
+                  return False, "HTTP 200; invalid JSON response"
+              version = data.get("version") if isinstance(data, dict) else None
+              if isinstance(version, str) and version.strip():
+                  return True, f"HTTP 200; version={version.strip()}"
+              return False, "HTTP 200; missing non-empty version field"
 
+          def validate_frontend(status, _body):
+              if status == 200:
+                  return True, "HTTP 200"
+              return False, f"HTTP {status}; expected 200"
+
+          results = [
+              check_endpoint(
+                  "Backend Deep Health",
+                  f"{BACKEND_URL}/api/health?deep=true",
+                  "application/json",
+                  validate_health,
+              ),
+              check_endpoint(
+                  "Backend Status",
+                  f"{BACKEND_URL}/api/status",
+                  "application/json",
+                  validate_status,
+              ),
+              check_endpoint(
+                  "Frontend (Vercel)",
+                  f"{FRONTEND_URL}",
+                  "text/html,application/xhtml+xml",
+                  validate_frontend,
+              ),
+          ]
+
+          all_passed = all(r["passed"] for r in results)
           checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-          status_label = "UP" if passed else "DOWN"
-          report = "\n".join([
+          status_label = "UP" if all_passed else "DOWN"
+
+          lines = [
               f"### Uptime Check: {status_label}",
               "",
-              f"- **Endpoint:** `{HEALTH_URL}`",
               f"- **Checked at:** {checked_at}",
-              f"- **Attempts used:** {attempts_used}/{MAX_RETRIES + 1}",
-              f"- **Details:** `{detail}`",
               f"- **Workflow run:** {RUN_URL}",
               "",
-          ])
+              "| Check | Endpoint | Result | Attempts | Details |",
+              "| --- | --- | --- | --- | --- |",
+          ]
+          for r in results:
+              icon = "PASS" if r["passed"] else "FAIL"
+              safe_detail = r["detail"].replace("|", "\\|").replace("\n", " ")
+              lines.append(
+                  f"| {r['name']} | `{r['url']}` | {icon} | {r['attempts']}/{MAX_RETRIES + 1} | `{safe_detail}` |"
+              )
+          lines.append("")
+          report = "\n".join(lines)
 
           with open("/tmp/uptime-report.md", "w", encoding="utf-8") as fh:
               fh.write(report)
@@ -94,7 +160,7 @@ jobs:
           output_path = os.environ.get("GITHUB_OUTPUT")
           if output_path:
               with open(output_path, "a", encoding="utf-8") as fh:
-                  fh.write(f"passed={'true' if passed else 'false'}\n")
+                  fh.write(f"passed={'true' if all_passed else 'false'}\n")
           PY
 
       - name: Manage outage issue (open on 2 consecutive failures, close on recovery)

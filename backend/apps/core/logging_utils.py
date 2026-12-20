@@ -38,6 +38,7 @@ class JsonLogFormatter(logging.Formatter):
         for attr in (
             'request_id', 'uid_hash', 'method', 'path', 'status',
             'latency_ms', 'fs_reads', 'fs_writes', 'breakdown',
+            'event', 'provider', 'used', 'cap', 'percent',
         ):
             val = getattr(record, attr, None)
             if val is not None:

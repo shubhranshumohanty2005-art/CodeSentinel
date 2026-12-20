@@ -136,6 +136,11 @@ apiClient.interceptors.response.use(
 
     const retryAfterHeader = error.response?.headers?.['retry-after'];
     const retryAfter = data.retry_after || (retryAfterHeader ? parseInt(retryAfterHeader, 10) : undefined);
+    const requestIdHeader =
+      typeof error.response?.headers?.get === 'function'
+        ? error.response.headers.get('x-request-id')
+        : error.response?.headers?.['x-request-id'];
+    const requestId = requestIdHeader || data.request_id || undefined;
     const message =
       (typeof data.error === 'string' && data.error) ||
       data.message ||
@@ -157,6 +162,7 @@ apiClient.interceptors.response.use(
       reconnect: Boolean(data.reconnect),
       approvalUrl: data.approval_url,
       retryAfter,
+      requestId,
     });
   }
 );

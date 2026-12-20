@@ -5,6 +5,11 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../hooks/useAuth';
 import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../../utils/markdownSafety';
+import {
+  formatRateLimitMessage,
+  formatRetryAfterDuration,
+  getSafeErrorMessage,
+} from '../../utils/errorDisplay';
 
 const DEFAULT_GITHUB_APPROVAL_URL = 'https://github.com/settings/applications';
 const APP_SETTINGS_PATH_RE = /^\/settings\/connections\/applications\/([A-Za-z0-9._-]+)$/;
@@ -52,22 +57,7 @@ function sanitizeApprovalUrl(rawUrl) {
   return DEFAULT_GITHUB_APPROVAL_URL;
 }
 
-function formatRetryAfter(seconds) {
-  const total = Number(seconds);
-  if (!Number.isFinite(total) || total <= 0) return null;
-  const rounded = Math.ceil(total);
-  if (rounded < 60) {
-    return `${rounded} second${rounded === 1 ? '' : 's'}`;
-  }
-  const mins = Math.floor(rounded / 60);
-  const secs = rounded % 60;
-  if (secs === 0) {
-    return `${mins} minute${mins === 1 ? '' : 's'}`;
-  }
-  return `${mins} min ${secs} sec`;
-}
-
-export default function ErrorNotice({ error, onRetry, compact = false }) {
+export default function ErrorNotice({ error, onRetry, compact = false, retryAfter }) {
   const { login, logout, oauthScope } = useAuth();
   const navigate = useNavigate();
   const [reconnecting, setReconnecting] = useState(false);
@@ -75,6 +65,7 @@ export default function ErrorNotice({ error, onRetry, compact = false }) {
   if (!error) return null;
 
   const errObj = typeof error === 'string' ? { message: error } : error;
+  const { message: safeMessage, requestId } = getSafeErrorMessage(errObj);
   const isReconnect =
     Boolean(errObj.reconnect) ||
     errObj.code === 'GITHUB_TOKEN_EXPIRED' ||
@@ -92,23 +83,36 @@ export default function ErrorNotice({ error, onRetry, compact = false }) {
     errObj.code === 'AI_SERVICE_UNAVAILABLE' ||
     errObj.code === 'GITHUB_RATE_LIMIT';
 
-  const retryAfterSec = Number(errObj.retryAfter ?? errObj.retry_after);
+  const effectiveRetryAfter = retryAfter ?? errObj.retryAfter ?? errObj.retry_after;
   const formattedRetry =
-    isRateLimit || errObj.status === 503 ? formatRetryAfter(retryAfterSec) : null;
+    isRateLimit || errObj.status === 503 ? formatRetryAfterDuration(effectiveRetryAfter) : null;
+  const isExplicitRateLimit =
+    errObj.status === 429 ||
+    errObj.code === 'RATE_LIMITED' ||
+    errObj.code === 'AI_RATE_LIMITED' ||
+    errObj.code === 'GITHUB_RATE_LIMIT';
 
   const safeApprovalUrl = sanitizeApprovalUrl(errObj.approvalUrl || errObj.approval_url);
 
-  let baseMessage = typeof errObj.message === 'string' ? errObj.message : '';
-  if (!baseMessage || /^Request failed \(\d+\)$/i.test(baseMessage)) {
+  let baseMessage = safeMessage;
+  let showRetrySuffix = false;
+  if (isExplicitRateLimit) {
+    baseMessage = formatRateLimitMessage(effectiveRetryAfter);
+  } else if (!baseMessage || /^Request failed \(\d+\)$/i.test(baseMessage)) {
     if (isReconnect) {
       baseMessage = 'Your GitHub session expired or was revoked. Please reconnect GitHub.';
     } else if (isOrgBlock) {
       baseMessage = 'This GitHub organization requires OAuth app approval before access is allowed.';
     } else if (isRateLimit) {
-      baseMessage = 'Rate limit reached. Please wait before trying again.';
+      baseMessage = formatRateLimitMessage(effectiveRetryAfter);
     } else {
       baseMessage = baseMessage || 'Something went wrong.';
+      showRetrySuffix = Boolean(formattedRetry);
     }
+  } else if (isRateLimit && /too many requests|rate limit/i.test(baseMessage)) {
+    baseMessage = formatRateLimitMessage(effectiveRetryAfter);
+  } else {
+    showRetrySuffix = Boolean(formattedRetry);
   }
 
   const handleSignInAgain = async () => {
@@ -140,14 +144,20 @@ export default function ErrorNotice({ error, onRetry, compact = false }) {
       role="alert"
       className={`${compact ? 'p-3 text-xs' : 'p-4 text-sm'} rounded-xl border border-red-500/30 bg-red-500/10 text-red-200 space-y-2`}
     >
-      <p className="font-medium text-red-300">
+      <p className="font-medium text-red-300" data-testid={isExplicitRateLimit ? 'error-retry-after' : undefined}>
         {baseMessage}
-        {formattedRetry && (
+        {showRetrySuffix && formattedRetry && (
           <span data-testid="error-retry-after">
             {` (Retry in ${formattedRetry})`}
           </span>
         )}
       </p>
+
+      {requestId && (
+        <p className="text-[11px] text-red-300/70 font-mono" data-testid="error-request-id">
+          {`Request ID: ${requestId}`}
+        </p>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         {isReconnect && (

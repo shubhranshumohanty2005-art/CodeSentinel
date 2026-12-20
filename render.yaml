@@ -90,6 +90,20 @@ services:
         sync: false
       - key: UPSTASH_REDIS_REST_TOKEN
         sync: false
+      - key: AI_CAP_NVIDIA_DAILY
+        value: "150"
+      - key: AI_CAP_GEMINI_DAILY
+        value: "150"
+      - key: AI_CAP_GROQ_DAILY
+        value: "100"
+      - key: AI_QUOTA_WARNING_RATIO
+        value: "0.8"
+      - key: SENTRY_DSN
+        sync: false  # optional observability; off when unset
+      - key: SENTRY_TRACES_SAMPLE_RATE
+        value: "0.1"
+      - key: SENTRY_ENVIRONMENT
+        value: "production"
 
   # ── Optional Frontend Static Site (Primary production runs on Vercel) ──
   - type: web
