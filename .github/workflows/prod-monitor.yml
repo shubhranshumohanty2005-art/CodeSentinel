@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: prod-monitor
@@ -17,6 +16,9 @@ jobs:
   monitor:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
     steps:
       - name: Run production health checks with cold-start retries
         id: check

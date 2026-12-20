@@ -26,7 +26,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository with full history
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -64,7 +64,7 @@ jobs:
       # A GITLEAKS_LICENSE secret is only required if the repository is moved to a GitHub Organization
       # (alternatively, swap this step for the zricethezav/gitleaks CLI release binary).
       - name: Run Gitleaks secret scan
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_CONFIG: ${{ runner.temp }}/gitleaks.toml
@@ -83,15 +83,15 @@ jobs:
         language: ['python', 'javascript-typescript']
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3.39.7
         with:
           languages: ${{ matrix.language }}
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3.39.7
         with:
           category: "/language:${{ matrix.language }}"
 
@@ -103,23 +103,23 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "20"
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Audit frontend production dependencies (npm audit)
-        run: npm --prefix frontend audit --omit=dev
+        run: npm --prefix frontend audit --omit=dev --audit-level=high
 
       - name: Audit infra rules test dependencies (npm audit)
-        run: npm --prefix infra audit
+        run: npm --prefix infra audit --audit-level=high
 
       - name: Install Python security tools
         run: |

@@ -59,6 +59,10 @@ updates:
       - dependency-name: "*"
         update-types:
           - "version-update:semver-major"
+      - dependency-name: "httpx"
+        # firebase-admin==6.9.0 strictly pins httpx==0.28.1; revisit after upgrading firebase-admin
+        versions:
+          - ">=0.29.0"
 
   - package-ecosystem: "github-actions"
     directory: "/"
