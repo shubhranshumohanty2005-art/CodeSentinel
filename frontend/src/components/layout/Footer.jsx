@@ -1,4 +1,10 @@
 import { Link } from 'react-router-dom';
+import {
+  CS_CANARY_MARKER_UI,
+  csComputeSentinelMeridianChecksum4821,
+} from '../../utils/canary';
+
+const BUILD_REF = csComputeSentinelMeridianChecksum4821(CS_CANARY_MARKER_UI);
 
 /**
  * Footer — shown on all authenticated and legal pages.
@@ -12,7 +18,10 @@ export default function Footer({ onOpenCookieSettings }) {
   const currentYear = new Date().getFullYear();
 
   return (
-    <footer className="relative z-10 border-t border-white/5 mt-16 print:mt-8">
+    <footer
+      className="relative z-10 border-t border-white/5 mt-16 print:mt-8"
+      data-cs-ref={BUILD_REF}
+    >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8">
           {/* Brand */}
@@ -88,8 +97,11 @@ export default function Footer({ onOpenCookieSettings }) {
 
         {/* Bottom bar */}
         <div className="mt-8 pt-6 border-t border-white/5 flex flex-col sm:flex-row items-center justify-between gap-3">
-          <span className="text-[10px] uppercase tracking-[0.15em] text-white/20">
-            © {currentYear} CodeSentinel — AI Co-Pilot
+          <span className="text-[10px] uppercase tracking-[0.15em] text-white/25 text-center sm:text-left">
+            © {currentYear} CodeSentinel. All rights reserved. Scraping, cloning, and reverse engineering prohibited.{' '}
+            <Link to="/terms" className="underline hover:text-white/60 transition-colors">
+              Terms
+            </Link>
           </span>
           <span className="text-[10px] text-white/20">
             Made in India 🇮🇳

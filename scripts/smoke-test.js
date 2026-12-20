@@ -109,6 +109,18 @@ async function main() {
     Accept: 'application/json',
   };
 
+  // Fetch short-lived client integrity token for EXPENSIVE endpoints
+  try {
+    const intRes = await req(`${baseUrl}/api/auth/integrity-token/`, { headers: authHeaders });
+    if (intRes.ok) {
+      const intJson = await intRes.json().catch(() => ({}));
+      const intTok = intJson.integrityToken || intRes.headers.get('x-integrity-token');
+      if (intTok) authHeaders['X-Integrity-Token'] = intTok;
+    }
+  } catch {
+    // Proceed without integrity token; probe results will reflect server enforcement
+  }
+
   console.log(`Target: ${baseUrl}`);
   console.log(`Auth token: provided (redacted) | SSE repo: ${repo || 'not set (SSE test skipped)'}`);
   console.log('');

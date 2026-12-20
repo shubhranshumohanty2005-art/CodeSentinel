@@ -25,6 +25,7 @@ import time
 from urllib.parse import urlparse
 import uuid
 
+from django.conf import settings
 from django.http import JsonResponse
 import requests
 
@@ -71,6 +72,7 @@ class RateLimitResult:
     tier: str
     backend: str
     error_response: JsonResponse | None = None
+    integrity_refresh_token: str | None = None
 
 
 def _get_env_int(name: str, default: int) -> int:
@@ -305,6 +307,8 @@ def apply_rate_limit_headers(response, result: RateLimitResult):
     response['X-RateLimit-Reset'] = str(int(result.reset))
     if not result.allowed and result.retry_after > 0:
         response['Retry-After'] = str(max(1, int(result.retry_after)))
+    if result.integrity_refresh_token:
+        response['X-Integrity-Token'] = result.integrity_refresh_token
     return response
 
 
@@ -437,6 +441,41 @@ def _handle_backend_failure(
     )
 
 
+def is_clone_banned(client_ip: str | None, user_id: str | None = None) -> bool:
+    """
+    Check whether the actor (hashed UID or IP) holds an active honeypot ban in Redis.
+    Always fails open (returns False) when Redis is unavailable or raises.
+    """
+    keys: list[str] = []
+    if user_id:
+        keys.append(f'rl:clone_ban:{_hash_component(str(user_id))}')
+    if client_ip and client_ip != 'unknown':
+        ip_key = f'rl:clone_ban:{_hash_component(client_ip)}'
+        if ip_key not in keys:
+            keys.append(ip_key)
+    if not keys:
+        return False
+
+    try:
+        from apps.core.redis_client import get_redis
+
+        client = get_redis()
+        if client is None:
+            return False
+        for key in keys:
+            raw = client.get(key)
+            if isinstance(raw, (bytes, bytearray)) and raw in (b'1', b'true'):
+                return True
+            if isinstance(raw, str) and raw in ('1', 'true'):
+                return True
+            if raw is True or (isinstance(raw, int) and not isinstance(raw, bool) and raw == 1):
+                return True
+        return False
+    except Exception as exc:
+        logger.debug('Clone ban check failed open: %s', type(exc).__name__)
+        return False
+
+
 def enforce_rate_limit(
     request,
     tier: str,
@@ -450,7 +489,8 @@ def enforce_rate_limit(
     Enforce the sliding-window rate limit for the given request and tier.
 
     Returns a RateLimitResult. When allowed is False, error_response is populated and
-    ready to return directly (429 when over quota, 503 when fail-closed store fails).
+    ready to return directly (429 when over quota, 503 when fail-closed store fails,
+    403 when clone-banned or client integrity fails).
     """
     config = get_tier_config(tier)
     effective_limit = (
@@ -461,6 +501,44 @@ def enforce_rate_limit(
     effective_uid = user_id or getattr(request, 'user_id', None)
     client_ip = get_client_ip(request)
     now = time.time()
+
+    if is_clone_banned(client_ip, effective_uid):
+        reset = int(math.ceil(now + config.window_seconds))
+        return RateLimitResult(
+            allowed=False,
+            limit=0,
+            remaining=0,
+            reset=reset,
+            retry_after=0,
+            tier=config.name,
+            backend='clone_ban',
+            error_response=JsonResponse({'error': 'Access denied.'}, status=403),
+        )
+
+    integrity_refresh_token: str | None = None
+    if config.name == 'EXPENSIVE':
+        from apps.core.bot_heuristics import evaluate_bot_heuristics, get_bot_expensive_limit
+        from apps.core.client_integrity import enforce_client_integrity
+
+        integrity_err = enforce_client_integrity(request, effective_uid, now=now)
+        if integrity_err is not None:
+            reset = int(math.ceil(now + config.window_seconds))
+            return RateLimitResult(
+                allowed=False,
+                limit=effective_limit,
+                remaining=0,
+                reset=reset,
+                retry_after=0,
+                tier=config.name,
+                backend='integrity',
+                error_response=integrity_err,
+            )
+        integrity_refresh_token = getattr(request, '_integrity_refresh_token', None)
+
+        if getattr(settings, 'ENABLE_BOT_HEURISTICS', True):
+            bot_result = evaluate_bot_heuristics(request, user_id=effective_uid, now=now)
+            if bot_result.flagged:
+                effective_limit = min(effective_limit, get_bot_expensive_limit())
 
     window_key = _build_rate_limit_key(
         config.name,
@@ -578,6 +656,7 @@ def enforce_rate_limit(
         tier=config.name,
         backend=backend,
         error_response=None,
+        integrity_refresh_token=integrity_refresh_token,
     )
 
 
@@ -611,6 +690,8 @@ __all__ = [
     'get_tier_config',
     'get_client_ip',
     'getClientIp',
+    '_hash_component',
+    'is_clone_banned',
     'enforce_rate_limit',
     'enforceRateLimit',
     'rate_limit_response',

@@ -18,14 +18,17 @@ export const termsContent = {
     },
     {
       id: 'acceptable-use',
-      title: '3. Acceptable Use',
+      title: '3. Acceptable Use & Prohibited Conduct',
       body: `You agree **not** to:
 
 - Scan, analyse, or access repositories you do not own or do not have explicit permission to access.
+- Scrape, crawl, spider, harvest, or use automated tools, bots, scripts, or headless browsers to extract source code, UI content, prompts, data, or service outputs from CodeSentinel.
+- Copy, clone, mirror, republish, redistribute, sublicense, or build a competing replica or white-label clone of CodeSentinel, its codebase, design, or documentation without explicit written permission.
 - Abuse, spam, or overload the nine tools (PR Review, Security Scanner, Dependency Health Report, Test Coverage Gap Finder, Breaking Change Detector, Docs Generator, Bug Triage, Test Scaffold, Repo Health Agent) with automated or bulk requests beyond fair-use limits.
-- Attempt to reverse-engineer, decompile, or extract the models, prompts, or algorithms used by CodeSentinel or its AI providers.
+- Reverse-engineer, decompile, disassemble, or attempt to extract the source logic, models, prompts, heuristics, or algorithms used by CodeSentinel or its AI providers (except where prohibited by applicable law).
+- Use CodeSentinel's source code, documentation, prompts, UI assets, or any service outputs to train, fine-tune, distill, benchmark, or build datasets for any artificial intelligence or machine learning model.
 - Use the service to generate malicious code, malware, or content that violates any law.
-- Circumvent rate limits, authentication mechanisms, or security controls.
+- Circumvent rate limits, authentication mechanisms, or security controls, or remove proprietary notices or integrity markers.
 - Share your account credentials or GitHub token with third parties.`,
     },
     {

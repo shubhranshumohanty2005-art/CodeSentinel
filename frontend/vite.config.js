@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import obfuscatorPlugin from 'vite-plugin-javascript-obfuscator'
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'fs'
 import { join, resolve } from 'path'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'zlib'
@@ -46,9 +47,50 @@ function precompressDistPlugin() {
   }
 }
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   envDir: useParentEnv ? parentEnv : undefined,
-  plugins: [react(), precompressDistPlugin()],
+  esbuild:
+    command === 'build'
+      ? {
+          drop: ['console', 'debugger'],
+          legalComments: 'none',
+        }
+      : undefined,
+  plugins: [
+    react(),
+    // CSP-safe targeted obfuscation for small, non-vendor API & auth helpers only.
+    // Avoids selfDefending, debugProtection, deadCodeInjection, controlFlowFlattening,
+    // and eval/Function so strict CSP and entry-bundle performance remain intact.
+    obfuscatorPlugin({
+      apply: 'build',
+      include: [
+        /src[\\/]api[\\/]client\.js$/,
+        /src[\\/]utils[\\/](?:authRetry|aiConsent|coldStart|sseStream)\.js$/,
+      ],
+      exclude: [
+        /node_modules/,
+        /three/,
+        /firebase/,
+        /markdown/,
+        /framer-motion/,
+        /vendor/,
+      ],
+      options: {
+        compact: true,
+        controlFlowFlattening: false,
+        deadCodeInjection: false,
+        debugProtection: false,
+        selfDefending: false,
+        disableConsoleOutput: false,
+        stringArray: true,
+        stringArrayEncoding: ['base64'],
+        stringArrayThreshold: 0.75,
+        splitStrings: false,
+        sourceMap: false,
+      },
+    }),
+    precompressDistPlugin(),
+  ],
   server: {
     host: '0.0.0.0',
     port: 5173,
@@ -66,6 +108,8 @@ export default defineConfig({
     outDir: 'dist',
     // Never emit .js.map files in production builds (Vercel serves dist/assets/ publicly)
     sourcemap: false,
+    // Explicit esbuild minification with mangled identifiers (and console/debugger stripped above)
+    minify: 'esbuild',
     rollupOptions: {
       output: {
         manualChunks(id) {
@@ -111,4 +155,4 @@ export default defineConfig({
       },
     },
   },
-})
+}))

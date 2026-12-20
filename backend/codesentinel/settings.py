@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sys
 from django.core.exceptions import RequestDataTooBig
 from django.http import JsonResponse
 from django.middleware.gzip import GZipMiddleware
@@ -103,6 +104,16 @@ def _env_int(name, default):
         return value if value > 0 else default
     except (TypeError, ValueError):
         return default
+
+
+def _env_bool(name, default):
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in ('true', '1', 'yes')
+
+
+TESTING = 'test' in sys.argv or _env_bool('DJANGO_TESTING', False)
 
 
 # Security Headers (CSP, HSTS, X-Frame-Options, Cookies)
@@ -290,6 +301,19 @@ else:
     CORS_ALLOW_ALL_ORIGINS = False
     CORS_ALLOWED_ORIGINS = list(_default_prod_cors_origins)
 CORS_ALLOW_CREDENTIALS = True
+CORS_ALLOW_HEADERS = [
+    'accept',
+    'accept-encoding',
+    'authorization',
+    'content-type',
+    'dnt',
+    'if-none-match',
+    'origin',
+    'user-agent',
+    'x-csrftoken',
+    'x-integrity-token',
+    'x-requested-with',
+]
 CORS_EXPOSE_HEADERS = [
     'Server-Timing',
     'X-Response-Time-Ms',
@@ -300,6 +324,7 @@ CORS_EXPOSE_HEADERS = [
     'X-RateLimit-Limit',
     'X-RateLimit-Remaining',
     'X-RateLimit-Reset',
+    'X-Integrity-Token',
 ]
 if not CORS_ALLOW_ALL_ORIGINS:
     CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
@@ -346,6 +371,17 @@ RL_EXPENSIVE_PER_MIN = _env_int('RL_EXPENSIVE_PER_MIN', 8)
 RL_PUBLIC_PER_MIN = _env_int('RL_PUBLIC_PER_MIN', 60)
 RL_WEBHOOK_PER_MIN = _env_int('RL_WEBHOOK_PER_MIN', 30)
 RL_EXPENSIVE_DAILY_PER_USER = _env_int('RL_EXPENSIVE_DAILY_PER_USER', 100)
+RL_BOT_EXPENSIVE_PER_MIN = _env_int('RL_BOT_EXPENSIVE_PER_MIN', 2)
+
+# Anti-clone defenses (defaults enforce in production; unit tests override explicitly)
+REQUIRE_CLIENT_INTEGRITY = _env_bool('REQUIRE_CLIENT_INTEGRITY', not TESTING)
+CLIENT_INTEGRITY_TTL_SECONDS = _env_int('CLIENT_INTEGRITY_TTL_SECONDS', 15 * 60)
+CLIENT_INTEGRITY_REFRESH_WINDOW_SECONDS = _env_int('CLIENT_INTEGRITY_REFRESH_WINDOW_SECONDS', 5 * 60)
+CLIENT_INTEGRITY_SECRET = os.getenv('CLIENT_INTEGRITY_SECRET', '')
+ENABLE_BOT_HEURISTICS = _env_bool('ENABLE_BOT_HEURISTICS', not TESTING)
+ENABLE_OUTPUT_WATERMARK = _env_bool('ENABLE_OUTPUT_WATERMARK', not TESTING)
+HONEYPOT_BAN_SECONDS = _env_int('HONEYPOT_BAN_SECONDS', 3600)
+AI_OUTPUT_DAILY_CHARS_PER_USER = _env_int('AI_OUTPUT_DAILY_CHARS_PER_USER', 200000)
 
 CACHES = {
     'default': {
