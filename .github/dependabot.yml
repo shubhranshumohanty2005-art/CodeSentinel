@@ -63,6 +63,10 @@ updates:
         # firebase-admin==6.9.0 strictly pins httpx==0.28.1; revisit after upgrading firebase-admin
         versions:
           - ">=0.29.0"
+      - dependency-name: "tenacity"
+        # google-genai==1.75.0 requires tenacity<9.2.0,>=8.2.3; revisit after upgrading google-genai
+        versions:
+          - ">=9.2.0"
 
   - package-ecosystem: "github-actions"
     directory: "/"
