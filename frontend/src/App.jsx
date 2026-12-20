@@ -10,6 +10,7 @@ import { ConsentProvider } from './hooks/ConsentProvider';
 import { queryClient, queryPersister, PERSIST_DEHYDRATE_OPTIONS } from './queryClient';
 import Navbar from './components/layout/Navbar';
 import CookieBanner from './components/shared/CookieBanner';
+import ErrorBoundary from './components/shared/ErrorBoundary';
 import Loader from './components/shared/Loader';
 import SkeletonLoader from './components/shared/SkeletonLoader';
 import { routeImporters } from './utils/routePreload';
@@ -175,19 +176,21 @@ function AppRoutes() {
 
 export default function App() {
   return (
-    <PersistQueryClientProvider
-      client={queryClient}
-      persistOptions={{
-        persister: queryPersister,
-        maxAge: 30 * 60 * 1000,
-        dehydrateOptions: PERSIST_DEHYDRATE_OPTIONS,
-      }}
-    >
-      <AuthProvider>
-        <ConsentProvider>
-          <AppRoutes />
-        </ConsentProvider>
-      </AuthProvider>
-    </PersistQueryClientProvider>
+    <ErrorBoundary>
+      <PersistQueryClientProvider
+        client={queryClient}
+        persistOptions={{
+          persister: queryPersister,
+          maxAge: 30 * 60 * 1000,
+          dehydrateOptions: PERSIST_DEHYDRATE_OPTIONS,
+        }}
+      >
+        <AuthProvider>
+          <ConsentProvider>
+            <AppRoutes />
+          </ConsentProvider>
+        </AuthProvider>
+      </PersistQueryClientProvider>
+    </ErrorBoundary>
   );
 }

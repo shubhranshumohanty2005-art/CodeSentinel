@@ -87,37 +87,48 @@ export function isColdStartRetryableError(error) {
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+export function getColdStartRetryDelay(attempt = 1, baseDelayMs = 1500, maxDelayMs = 10000) {
+  const base = Number(baseDelayMs);
+  if (!Number.isFinite(base) || base <= 0) return 0;
+  const max = Number.isFinite(Number(maxDelayMs)) && Number(maxDelayMs) > 0 ? Number(maxDelayMs) : base;
+  const exponent = Math.max(0, Math.floor(Number(attempt) || 1) - 1);
+  return Math.min(max, Math.round(base * 2 ** exponent));
+}
+
 export async function withColdStartRetry(fn, options = {}) {
   const {
     onWaking = setWakeMessage,
     retryDelayMs = 1500,
+    maxRetryDelayMs = 10000,
     slowThresholdMs = 3500,
     maxAttempts = 2,
     sleepFn = defaultSleep,
   } = options;
 
+  const safeMaxAttempts = Math.max(1, Math.floor(Number(maxAttempts) || 2));
   let slowTimer = null;
   let notified = false;
-  const notify = () => {
+  const notify = (meta) => {
     notified = true;
-    onWaking?.(COLD_START_MESSAGE);
+    onWaking?.(COLD_START_MESSAGE, meta);
   };
 
   if (slowThresholdMs > 0) {
-    slowTimer = setTimeout(notify, slowThresholdMs);
+    slowTimer = setTimeout(() => notify({ attempt: 1, maxAttempts: safeMaxAttempts }), slowThresholdMs);
   }
 
   try {
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    for (let attempt = 1; attempt <= safeMaxAttempts; attempt += 1) {
       try {
         return await fn();
       } catch (err) {
-        if (attempt >= maxAttempts || !isColdStartRetryableError(err)) {
+        if (attempt >= safeMaxAttempts || !isColdStartRetryableError(err)) {
           throw err;
         }
-        notify();
-        if (retryDelayMs > 0) {
-          await sleepFn(retryDelayMs);
+        notify({ attempt: attempt + 1, maxAttempts: safeMaxAttempts });
+        const delayMs = getColdStartRetryDelay(attempt, retryDelayMs, maxRetryDelayMs);
+        if (delayMs > 0) {
+          await sleepFn(delayMs);
         }
       }
     }
