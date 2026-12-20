@@ -230,6 +230,11 @@ CodeSentinel's `backend/apps/core/firestore_client.py` supports comma-separated 
 ### 3.2 Firebase / Google Cloud
 
 #### Service Account Keys (`FIREBASE_ADMIN_SDK_JSON` and `FIREBASE_BACKUP_SA_JSON`)
+
+| Secret | Service Account | Role | Current Key ID | Created | Next Rotation (90 days) |
+| --- | --- | --- | --- | --- | --- |
+| `FIREBASE_BACKUP_SA_JSON` | `codesentinel-backup@devlog-ai-a07cf.iam.gserviceaccount.com` | `roles/datastore.viewer` | `2b05f852650c2da6cd64f2e8d018a748b5235435` | `2026-12-20` | **`2027-03-20`** |
+
 1. In **Google Cloud Console -> IAM & Admin -> Service Accounts**, open the target service account (`firebase-adminsdk-...` or `codesentinel-backup`).
 2. **Keys -> Add Key -> Create new key (JSON)**.
 3. Update `FIREBASE_ADMIN_SDK_JSON` on Render (and redeploy) or `FIREBASE_BACKUP_SA_JSON` on GitHub Actions Secrets.
