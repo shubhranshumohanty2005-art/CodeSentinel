@@ -3,6 +3,7 @@
 
 import { Component } from 'react';
 import { getSafeErrorMessage } from '../../utils/errorDisplay';
+import { reportClientError } from '../../utils/sentry';
 
 // React Error Boundaries require a class component implementing getDerivedStateFromError
 // and/or componentDidCatch; there is no functional hook equivalent in React 18.
@@ -18,13 +19,14 @@ export default class ErrorBoundary extends Component {
     return { hasError: true, requestId };
   }
 
-  componentDidCatch(_error, _errorInfo) {
+  componentDidCatch(error, _errorInfo) {
     // Log only the sanitized requestId to avoid leaking stack traces or tokens.
     if (this.state.requestId) {
       console.error('Unhandled UI error', { requestId: this.state.requestId });
     } else {
       console.error('Unhandled UI error');
     }
+    reportClientError(error, { requestId: this.state.requestId, component: 'ErrorBoundary' });
   }
 
   handleReload() {
