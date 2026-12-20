@@ -1,0 +1,139 @@
+name: Backup Key Rotation Reminder
+
+on:
+  schedule:
+    # Monthly on the 1st at 06:00 UTC
+    - cron: '0 6 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: rotate-reminder
+  cancel-in-progress: false
+
+jobs:
+  check-key-age:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check codesentinel-backup key age (from docs/RECOVERY.md)
+        id: age
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from datetime import datetime, timezone
+
+          with open("docs/RECOVERY.md", "r", encoding="utf-8") as fh:
+              text = fh.read()
+
+          match = re.search(
+              r"FIREBASE_BACKUP_SA_JSON.*?`([0-9a-f]{40})`.*?`(\d{4}-\d{2}-\d{2})`.*?`(\d{4}-\d{2}-\d{2})`",
+              text,
+          )
+          if not match:
+              raise SystemExit("Could not locate FIREBASE_BACKUP_SA_JSON rotation table row in docs/RECOVERY.md")
+
+          key_id, created_str, next_rot_str = match.group(1), match.group(2), match.group(3)
+          created = datetime.strptime(created_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+          next_rot = datetime.strptime(next_rot_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+          now = datetime.now(timezone.utc)
+
+          age_days = (now - created).days
+          days_left = (next_rot - now).days
+          due = age_days >= 80 or days_left <= 10
+
+          print(f"Key ID: {key_id[:8]}... | Created: {created_str} | Age: {age_days}d | Next rotation: {next_rot_str} ({days_left}d left) | Due: {due}")
+
+          report = "\n".join([
+              "### `codesentinel-backup` Key Rotation Due" if due else "### `codesentinel-backup` Key Healthy",
+              "",
+              f"- **Service Account:** `codesentinel-backup@devlog-ai-a07cf.iam.gserviceaccount.com`",
+              f"- **Current Key ID:** `{key_id[:12]}...` (full ID in `docs/RECOVERY.md`)",
+              f"- **Created:** `{created_str}` (`{age_days}` days old)",
+              f"- **Next Rotation Target (90 days):** `{next_rot_str}` (`{days_left}` days remaining)",
+              "",
+              "#### Rotate with one command (requires `gcloud` + `gh` login):",
+              "```powershell",
+              "node scripts/rotate-backup-key.js",
+              "```",
+              "",
+              "#### Manual fallback (from `docs/RECOVERY.md`):",
+              "1. Create a new key: `gcloud iam service-accounts keys create <temp.json> --iam-account=codesentinel-backup@devlog-ai-a07cf.iam.gserviceaccount.com --project=devlog-ai-a07cf`",
+              "2. Set secret via stdin: `Get-Content -Raw <temp.json> | gh secret set FIREBASE_BACKUP_SA_JSON --repo shubhranshumohanty2005-art/CodeSentinel`",
+              "3. Delete `<temp.json>` immediately.",
+              "4. Verify backup: `gh workflow run firestore-backup.yml -f exclude_secrets=true`",
+              "5. Delete the old key ID and update `docs/RECOVERY.md` with the new key ID and +90-day date.",
+              "",
+          ])
+
+          with open("/tmp/rotate-reminder.md", "w", encoding="utf-8") as fh:
+              fh.write(report)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(report)
+
+          output_path = os.environ.get("GITHUB_OUTPUT")
+          if output_path:
+              with open(output_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"due={'true' if due else 'false'}\n")
+          PY
+
+      - name: Manage ops rotation issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DUE: ${{ steps.age.outputs.due }}
+          REPO: ${{ github.repository }}
+        run: |
+          ISSUE_TITLE="Ops: Rotate codesentinel-backup service account key (>80 days old)"
+          LABEL_NAME="ops"
+
+          if ! gh api "repos/${REPO}/labels/${LABEL_NAME}" >/dev/null 2>&1; then
+            gh label create "$LABEL_NAME" \
+              --repo "$REPO" \
+              --color "fbca04" \
+              --description "Scheduled operational maintenance and key rotation" || true
+          fi
+
+          ISSUE_NUMBER=$(gh issue list \
+            --repo "$REPO" \
+            --state open \
+            --label "$LABEL_NAME" \
+            --limit 50 \
+            --json number,title | python3 -c '
+          import json, sys
+          target = sys.argv[1]
+          issues = json.load(sys.stdin)
+          matches = [str(i["number"]) for i in issues if i.get("title") == target]
+          print(matches[0] if matches else "")
+          ' "$ISSUE_TITLE")
+
+          if [ "$DUE" = "true" ]; then
+            if [ -n "$ISSUE_NUMBER" ]; then
+              echo "Updating existing ops rotation issue #$ISSUE_NUMBER"
+              gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body-file /tmp/rotate-reminder.md
+            else
+              echo "Opening ops rotation issue"
+              gh issue create \
+                --repo "$REPO" \
+                --title "$ISSUE_TITLE" \
+                --label "$LABEL_NAME" \
+                --body-file /tmp/rotate-reminder.md
+            fi
+          else
+            if [ -n "$ISSUE_NUMBER" ]; then
+              echo "Closing resolved ops rotation issue #$ISSUE_NUMBER"
+              gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body-file /tmp/rotate-reminder.md
+              gh issue close "$ISSUE_NUMBER" --repo "$REPO" --reason completed
+            else
+              echo "Backup key is within rotation window; no action needed."
+            fi
+          fi

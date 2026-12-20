@@ -235,6 +235,15 @@ CodeSentinel's `backend/apps/core/firestore_client.py` supports comma-separated 
 | --- | --- | --- | --- | --- | --- |
 | `FIREBASE_BACKUP_SA_JSON` | `codesentinel-backup@devlog-ai-a07cf.iam.gserviceaccount.com` | `roles/datastore.viewer` | `2b05f852650c2da6cd64f2e8d018a748b5235435` | `2026-12-20` | **`2027-03-20`** |
 
+Automated monthly reminder: `.github/workflows/rotate-reminder.yml` opens an `ops`-labeled issue when the key is `>= 80` days old (`<= 10` days left).
+
+**One-command rotation (recommended):**
+```powershell
+node scripts/rotate-backup-key.js
+```
+*(Creates a new key in temp dir, updates `FIREBASE_BACKUP_SA_JSON` via stdin, deletes the local temp file, runs `firestore-backup.yml` to confirm, deletes the old key only after backup succeeds, and updates this table.)*
+
+**Manual fallback:**
 1. In **Google Cloud Console -> IAM & Admin -> Service Accounts**, open the target service account (`firebase-adminsdk-...` or `codesentinel-backup`).
 2. **Keys -> Add Key -> Create new key (JSON)**.
 3. Update `FIREBASE_ADMIN_SDK_JSON` on Render (and redeploy) or `FIREBASE_BACKUP_SA_JSON` on GitHub Actions Secrets.
