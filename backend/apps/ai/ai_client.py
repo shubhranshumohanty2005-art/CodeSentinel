@@ -28,6 +28,12 @@ from apps.ai.guardrails import (
     sanitize_ai_json_strings,
     sanitize_prompt_text,
 )
+from apps.ai.provider_quota import (
+    check_provider_available,
+    invalidate_health_cache,
+    record_provider_usage,
+    seconds_until_utc_midnight,
+)
 from apps.core.http_safety import get_outbound_timeout
 from apps.core.in_flight import build_safe_call_key, deduped_cached_call
 from apps.core.redis_client import get_redis
@@ -74,6 +80,22 @@ class AIRateLimitError(RuntimeError):
         super().__init__(message)
         self.retry_after = int(retry_after)
         self.code = code
+
+
+class AllProvidersCappedError(AIRateLimitError):
+    """Raised when all AI providers have reached their configured daily quota caps."""
+    status_code = 503
+
+    def __init__(
+        self,
+        message='All AI providers have reached their daily quota. Please try again after UTC midnight.',
+        retry_after=None,
+        code='AI_ALL_PROVIDERS_CAPPED',
+    ):
+        if retry_after is None:
+            retry_after = seconds_until_utc_midnight()
+        super().__init__(message, retry_after=retry_after, code=code)
+        self.status_code = 503
 
 
 class AIServiceUnavailableError(RuntimeError):
@@ -239,6 +261,7 @@ def reset_all_circuits():
         _circuit_open_until.clear()
     for name, _ in PROVIDER_NAMES:
         _reset_circuit(name)
+    invalidate_health_cache()
 
 
 @functools.lru_cache(maxsize=1)
@@ -545,6 +568,8 @@ def _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap)
 
     errors = []
     rate_limited_count = 0
+    capped_providers = []
+    attempted_count = 0
     _this_module = sys.modules[__name__]
     all_providers = [(name, getattr(_this_module, fn_name)) for name, fn_name in PROVIDER_NAMES]
 
@@ -555,12 +580,25 @@ def _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap)
     chain_deadline = time.monotonic() + chain_timeout
 
     with _ai_concurrency_guard():
-        for idx, (provider_name, provider_fn) in enumerate(providers):
-            if idx > 0 and time.monotonic() >= chain_deadline:
+        for provider_name, provider_fn in providers:
+            allowed, used, cap, retry_after = check_provider_available(provider_name)
+            if not allowed:
+                logger.info(
+                    "Skipping %s: daily quota cap reached (%d/%d, retry_after=%ds)",
+                    provider_name,
+                    used,
+                    cap,
+                    retry_after,
+                )
+                capped_providers.append(provider_name)
+                errors.append(f"{provider_name}: daily cap reached ({used}/{cap})")
+                continue
+            if attempted_count > 0 and time.monotonic() >= chain_deadline:
                 msg = f"AI chain deadline exceeded ({chain_timeout:.1f}s); aborting fallback before {provider_name}"
                 logger.warning(msg)
                 errors.append(msg)
                 break
+            attempted_count += 1
             try:
                 logger.info(f"Trying AI provider: {provider_name}")
                 start = time.time()
@@ -577,6 +615,7 @@ def _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap)
                 elapsed = time.time() - start
                 logger.info(f"AI provider {provider_name} responded in {elapsed:.2f}s")
                 _reset_circuit(provider_name)
+                record_provider_usage(provider_name)
                 record_output_chars(uid, len(content))
                 result = {
                     "content": content,
@@ -596,6 +635,7 @@ def _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap)
                 logger.error(f"[{provider_name}] Exception: {error_type} - {error_msg}")
                 if _should_trip_circuit(e):
                     _open_circuit(provider_name)
+                    invalidate_health_cache()
                     logger.warning(f"Circuit breaker opened for {provider_name} ({CIRCUIT_OPEN_SECONDS}s)")
                 low = error_msg.lower()
                 if "429" in low or "rate" in low or "quota" in low or "resourceexhausted" in error_type.lower():
@@ -603,6 +643,15 @@ def _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap)
                 final_error_msg = f"{provider_name} failed: {error_type}: {error_msg}"
                 logger.warning(final_error_msg)
                 errors.append(final_error_msg)
+
+    if providers and len(capped_providers) == len(providers):
+        retry_after = seconds_until_utc_midnight()
+        logger.warning(
+            "All AI providers skipped due to daily quota caps (%s; retry_after=%ds)",
+            ", ".join(capped_providers),
+            retry_after,
+        )
+        raise AllProvidersCappedError(retry_after=retry_after)
 
     error_summary = "; ".join(errors)
     logger.error(f"All AI providers failed: {error_summary}")
