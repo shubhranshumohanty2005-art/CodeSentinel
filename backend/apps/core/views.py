@@ -13,6 +13,7 @@ from django.http import HttpResponse, JsonResponse
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from . import firestore_client as db
+from apps.core.client_integrity import attach_integrity_token_header, mint_integrity_token
 from apps.core.rate_limit import apply_rate_limit_headers, enforce_rate_limit
 from .validation import (
     InputValidationError,
@@ -224,15 +225,50 @@ def create_session(request):
             from apps.github_integration.services import warm_repos_cache_async
             warm_repos_cache_async(uid, token=github_token)
 
+        integrity_token = mint_integrity_token(request, uid)
         response = Response({
             'uid': uid,
             'githubLogin': github_login,
             'message': 'Session created successfully',
+            'integrityToken': integrity_token,
         })
+        attach_integrity_token_header(response, integrity_token)
         apply_rate_limit_headers(response, rl_result)
         return response
     except Exception:
         logger.exception('Unexpected error in create_session')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
+
+
+@api_view(['GET'])
+def get_integrity_token(request):
+    """
+    GET /api/auth/integrity-token/
+
+    Mints a fresh short-lived HMAC-signed client integrity token bound to the
+    authenticated caller's hashed UID and client IP.
+    """
+    try:
+        uid = getattr(request, 'user_id', None)
+        if not uid:
+            return Response({'error': 'Not authenticated'}, status=401)
+
+        rl_result = enforce_rate_limit(request, 'GLOBAL', key_prefix='integrity_token', user_id=uid)
+        if not rl_result.allowed:
+            return rl_result.error_response
+
+        ttl = int(getattr(settings, 'CLIENT_INTEGRITY_TTL_SECONDS', 900))
+        token = mint_integrity_token(request, uid, ttl_seconds=ttl)
+        response = Response({
+            'integrityToken': token,
+            'expiresIn': ttl,
+        })
+        response['Cache-Control'] = 'no-store'
+        attach_integrity_token_header(response, token)
+        apply_rate_limit_headers(response, rl_result)
+        return response
+    except Exception:
+        logger.exception('Unexpected error in get_integrity_token')
         return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
 
 
