@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Gunicorn production configuration for CodeSentinel backend (Render Free 512 MB / 2x8 gthread)."""
 import os
 

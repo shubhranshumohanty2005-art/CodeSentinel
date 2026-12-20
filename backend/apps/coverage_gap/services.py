@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 PR Test Coverage Gap service — fetches PR metadata, diff, and repo tree, runs deterministic
 coverage gap analysis, optionally generates test outlines via AI, caches per-user by head_sha,

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 SSRF protection, outbound URL allowlisting, and Redis/Firestore key sanitization helpers.
 """

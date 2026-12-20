@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import { useState, useEffect } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth, signInWithGithub, logOut } from '../firebase';

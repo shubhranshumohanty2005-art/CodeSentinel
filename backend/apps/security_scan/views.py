@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Security Scan views — run PR security scans (JSON or SSE), fetch reports, and post to GitHub."""
 import logging
 from rest_framework.decorators import api_view, throttle_classes

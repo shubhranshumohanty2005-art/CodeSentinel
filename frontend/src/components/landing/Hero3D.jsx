@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import { useRef, useMemo } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Points, PointMaterial } from '@react-three/drei';

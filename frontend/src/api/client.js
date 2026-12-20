@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import axios from 'axios';
 import { auth, getIdToken } from '../firebase';
 import { clearPersistedQueryCache } from '../queryClient';

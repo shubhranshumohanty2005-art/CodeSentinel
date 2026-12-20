@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Unit and API tests for apps.coverage_gap views, services, caching, throttling, and isolation."""
 from datetime import datetime, timezone
 import json

@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 /**
  * Build artifact integrity checker for CodeSentinel frontend dist/.
  *

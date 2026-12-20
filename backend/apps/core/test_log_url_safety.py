@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Regression tests ensuring exception messages and sensitive values are never logged in clear text."""
 from unittest.mock import patch
 from urllib.parse import urlparse

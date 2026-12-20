@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Security hardening tests for settings, rate limiting, upload limits, log scrubbing, and config audits."""
 import json
 import logging

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Unit tests for the shared sliding-window rate-limit core, middleware, and settings wiring."""
 from __future__ import annotations
 

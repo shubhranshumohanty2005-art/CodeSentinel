@@ -1,17 +1,13 @@
 # CodeSentinel — Terms of Use
 
 **Last Updated:** 2026-12-20  
-**Copyright Holder / Operator:** `[OWNER_NAME]` (CodeSentinel)  
-**Legal Contact:** `[LEGAL_CONTACT_EMAIL]`
+**Copyright Holder / Operator:** Shubhranshu Mohanty (CodeSentinel)  
+**Legal Contact:** shubhranshumohanty2005@gmail.com
 
 These Terms of Use ("Terms") govern your access to and use of the CodeSentinel
 website, APIs, hosted services, and proprietary software repository
 (collectively, the "Service"). By accessing or using the Service, you agree to
 be bound by these Terms. If you do not agree, do not access or use the Service.
-
-> **Note for repository owner:** Replace bracketed placeholders (`[OWNER_NAME]`,
-> `[LEGAL_CONTACT_EMAIL]`, `[JURISDICTION]`) and have these Terms reviewed by
-> qualified legal counsel prior to production enforcement.
 
 ---
 
@@ -20,7 +16,7 @@ be bound by these Terms. If you do not agree, do not access or use the Service.
 All right, title, and interest in and to the Service—including its source code,
 architecture, UI/UX design, prompts, templates, algorithms, branding,
 documentation, and proprietary workflows—are owned exclusively by
-`[OWNER_NAME]` and protected by applicable copyright, trade secret, and
+`Shubhranshu Mohanty` and protected by applicable copyright, trade secret, and
 intellectual property laws. Except as expressly permitted by written agreement,
 all rights are reserved. See [`LICENSE`](./LICENSE).
 
@@ -29,7 +25,7 @@ submit to the Service ("User Content").
 
 ## 2. Prohibited Conduct
 
-Without prior explicit written permission from `[OWNER_NAME]`, you agree **not**
+Without prior explicit written permission from `Shubhranshu Mohanty`, you agree **not**
 to:
 
 1. **Scraping & Automated Extraction:** Scrape, crawl, spider, harvest, or use
@@ -80,13 +76,13 @@ relief, DMCA takedown notices, and damages).
 
 THE SERVICE IS PROVIDED "AS IS" AND "AS AVAILABLE" WITHOUT WARRANTIES OF ANY
 KIND, EXPRESS OR IMPLIED. TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW,
-`[OWNER_NAME]` AND CODESENTINEL SHALL NOT BE LIABLE FOR ANY INDIRECT,
+`Shubhranshu Mohanty` AND CODESENTINEL SHALL NOT BE LIABLE FOR ANY INDIRECT,
 INCIDENTAL, SPECIAL, CONSEQUENTIAL, OR PUNITIVE DAMAGES ARISING FROM YOUR USE
 OF OR INABILITY TO USE THE SERVICE.
 
 ## 7. Governing Law
 
-These Terms are governed by the laws of `[JURISDICTION]`, without regard to
+These Terms are governed by the laws of India, without regard to
 conflict-of-law principles.
 
 ## 8. Changes to These Terms
@@ -98,4 +94,4 @@ effect constitutes acceptance.
 ## 9. Contact
 
 For legal inquiries, licensing requests, or suspected infringement reports,
-please contact: `[LEGAL_CONTACT_EMAIL]`
+please contact: shubhranshumohanty2005@gmail.com

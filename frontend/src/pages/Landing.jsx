@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import { useEffect } from 'react';
 import KageLanding from '../components/landing/KageLanding';
 import { prefetchBackendHealth } from '../utils/coldStart';

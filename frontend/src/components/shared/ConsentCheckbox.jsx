@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import { useId } from 'react';
 import { Link } from 'react-router-dom';
 import { AI_CONSENT_VERSION } from '../../utils/aiConsent';

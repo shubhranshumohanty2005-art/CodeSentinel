@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 AI Client — Unified interface with automatic fallback chain, short timeouts,
 circuit breaker, lazy SDK imports, and optional streaming.

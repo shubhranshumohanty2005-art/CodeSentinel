@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 import { useState, useRef, useMemo } from 'react';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';

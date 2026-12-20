@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Tests for health endpoint error redaction and atomic/worker-bounded rate limiting."""
 import os
 from unittest.mock import patch

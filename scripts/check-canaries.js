@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 'use strict';
 
 /**
@@ -63,6 +66,12 @@ function writeReport(reportPath, report) {
   fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
 }
 
+const SLEEP_BETWEEN_SEARCHES_MS = 6500;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function searchCode(query, token) {
   const url = `${GITHUB_SEARCH_URL}?q=${encodeURIComponent(query)}&per_page=20`;
   const headers = {
@@ -74,11 +83,22 @@ async function searchCode(query, token) {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const response = await fetch(url, { headers });
-  if (!response.ok) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const response = await fetch(url, { headers });
+    if (response.ok) {
+      return response.json();
+    }
+    if ((response.status === 429 || response.status === 403) && attempt < 3) {
+      const retryAfter = Number.parseInt(response.headers.get('retry-after') || '', 10);
+      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(retryAfter * 1000, 65000)
+        : 15000 * attempt;
+      await sleep(waitMs);
+      continue;
+    }
     throw new Error(`GitHub Code Search API returned HTTP ${response.status}.`);
   }
-  return response.json();
+  throw new Error('GitHub Code Search API exhausted retries.');
 }
 
 async function main() {
@@ -98,7 +118,7 @@ async function main() {
     return 0;
   }
 
-  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
+  const token = process.env.CANARY_SEARCH_TOKEN || process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
   if (!token) {
     console.log('GITHUB_TOKEN is unset — GitHub Code Search requires authentication; skipping cleanly.');
     const emptyReport = { skipped: true, found: false, totalMatches: 0, matches: [] };
@@ -113,6 +133,9 @@ async function main() {
   const matches = [];
 
   for (let idx = 0; idx < canaries.length; idx += 1) {
+    if (idx > 0) {
+      await sleep(SLEEP_BETWEEN_SEARCHES_MS);
+    }
     const markerId = `canary-${String(idx + 1).padStart(2, '0')}`;
     const query = `"${canaries[idx]}" -repo:${excludedRepo}`;
     const payload = await searchCode(query, token);

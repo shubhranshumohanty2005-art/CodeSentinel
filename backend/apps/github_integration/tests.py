@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Tests for /api/repos SWR caching, ETag 304, slim fields, and pagination."""
 import time
 from unittest.mock import patch

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 /**
  * Lightweight frontend performance marks/measures for diagnosing
  * repo fetch and dropdown first-render latency.

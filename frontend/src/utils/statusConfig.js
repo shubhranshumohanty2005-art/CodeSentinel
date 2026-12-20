@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 export const DEFAULT_PUBLIC_STATUS_PAGE_URL = 'https://stats.uptimerobot.com/hn7iVIOolF';
 
 /**

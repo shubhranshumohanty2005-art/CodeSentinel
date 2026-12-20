@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 GitHub repository listing service with Redis SWR caching, ETag 304 support,
 stampede locking, and background pagination.

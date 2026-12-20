@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Dependency Health views — run repo dependency health analysis (JSON or SSE) and fetch reports."""
 import logging
 from rest_framework.decorators import api_view, throttle_classes

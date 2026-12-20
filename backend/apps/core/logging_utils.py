@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Structured JSON logging formatter and PII-scrubbing Sentry initialization."""
 from datetime import datetime, timezone
 import hashlib

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Custom exception handler and error redaction helpers for DRF."""
 import logging
 from django.conf import settings

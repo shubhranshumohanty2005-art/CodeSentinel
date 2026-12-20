@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Tests for hardened SSE streaming, middleware bypass, JSON safety, and job-store recovery across all 4 scanners."""
 from dataclasses import dataclass
 from datetime import datetime, timezone

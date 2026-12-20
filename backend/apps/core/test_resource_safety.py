@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Unit tests for HTTP safety, schema validation, singleflight dedupe, and AI/GitHub bounds."""
 import os
 import threading

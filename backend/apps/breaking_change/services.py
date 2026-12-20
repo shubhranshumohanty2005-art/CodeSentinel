@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 PR Breaking Change Detector service — fetches PR metadata, diff, and repo context,
 runs deterministic breaking-change analysis, optionally generates migration notes via AI,

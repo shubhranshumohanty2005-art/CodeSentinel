@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 Dependency Health service — fetches repository manifest files, runs deterministic
 outdated/vulnerability/license analysis, optionally summarizes via AI, caches per-user

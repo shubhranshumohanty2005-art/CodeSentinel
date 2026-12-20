@@ -22,12 +22,12 @@ unauthorized material hosted on your platform.
 
 ### 1. Identification of the Copyrighted Work
 
-The copyrighted work infringed is **CodeSentinel** (`[ORIGINAL_WORK_NAME]`), a
-proprietary software project owned by **`[OWNER_NAME]`**:
+The copyrighted work infringed is **CodeSentinel**, a
+proprietary software project owned by **Shubhranshu Mohanty**:
 
-- **Original Work / Repository URL:** `[ORIGINAL_WORK_URL]`
+- **Original Work / Repository URL:** https://github.com/shubhranshumohanty2005-art/CodeSentinel
 - **Date of Creation / First Publication:** `[ORIGINAL_PUBLICATION_DATE]`
-- **Copyright Notice / License Reference:** `[LICENSE_URL_OR_REFERENCE]`
+- **Copyright Notice / License Reference:** `LICENSE` (Proprietary — All rights reserved)
 - **Additional Proof of Authorship (optional):** `[COMMIT_HISTORY_OR_REGISTRATION_REF]`
 
 ### 2. Identification of the Infringing Material
@@ -43,10 +43,10 @@ URL(s) on your platform:
 
 ### 3. Contact Information of the Complaining Party
 
-- **Name / Entity:** `[OWNER_NAME]`
-- **Mailing Address:** `[MAILING_ADDRESS]`
-- **Telephone Number:** `[PHONE_NUMBER]`
-- **Email Address:** `[LEGAL_CONTACT_EMAIL]`
+- **Name / Entity:** Shubhranshu Mohanty
+- **Mailing Address:** available on request via the contact email
+- **Telephone Number:** available on request via the contact email
+- **Email Address:** shubhranshumohanty2005@gmail.com
 
 ### 4. Good-Faith Statement
 
@@ -61,9 +61,9 @@ owner) of an exclusive right that is allegedly infringed.
 
 ### 6. Signature
 
-**Electronic / Physical Signature:** `/s/ [OWNER_FULL_LEGAL_NAME]`  
-**Printed Name:** `[OWNER_FULL_LEGAL_NAME]`  
-**Title / Role:** `[OWNER_TITLE — e.g., Copyright Owner / Authorized Agent]`  
+**Electronic / Physical Signature:** `/s/ Shubhranshu Mohanty`  
+**Printed Name:** Shubhranshu Mohanty  
+**Title / Role:** Copyright Owner  
 **Date:** `[YYYY-MM-DD]`
 
 ---

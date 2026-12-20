@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """GitHub integration views — slim repo listing with SWR caching and connection management."""
 import logging
 from django.http import JsonResponse

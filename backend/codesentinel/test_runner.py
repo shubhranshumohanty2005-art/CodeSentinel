@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Custom Django test runner isolating rate-limit Redis/local windows per test method."""
 from django.test.runner import DiscoverRunner
 

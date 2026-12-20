@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+// Proprietary and confidential. See LICENSE and TERMS.md.
+
 export default function SkeletonLoader() {
   return (
     <div className="animate-pulse p-6 bg-navy-800/40 rounded-xl border border-white/5 w-full">

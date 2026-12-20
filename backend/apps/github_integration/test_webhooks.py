@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """Tests for GitHub webhook receiver, signature verification, metadata sanitization, and auth bypass."""
 import hashlib
 import hmac

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
 """
 AI prompt, input/output cap, secret redaction, prompt-injection delimiter,
 and JSON output validation guardrails.
