@@ -71,14 +71,16 @@ All AI requests pass through a single unified backend client (`apps.ai.ai_client
 
 ## Screenshots
 
-> Add anonymized screenshots (no personal emails, tokens, or private repository names) to `docs/screenshots/` and remove the placeholder note below once populated.
+Public views captured headless at `1440×900` with zero personal data.
 
-| View | Preview Path | Description |
-|------|--------------|-------------|
-| Landing & Sign-In | `docs/screenshots/landing.png` | Landing view and scoped GitHub OAuth sign-in screen |
-| PR Review | `docs/screenshots/pr-review.png` | Risk score gauge, SSE progress bar, and line-level findings |
-| Security Scanner | `docs/screenshots/security-scan.png` | Verdict banner (`Pass`/`Warn`/`Block`), masked secrets, and OSV.dev CVEs |
-| Dependency Health | `docs/screenshots/dependency-health.png` | Health grade (`A–F`), risk counts, and package upgrade table |
+| View | Preview | Notes |
+|------|---------|-------|
+| Landing | ![CodeSentinel Landing](docs/screenshots/landing.png) | Public landing page |
+| System Status | ![CodeSentinel Status](docs/screenshots/status.png) | Live backend health, Redis/Firebase latency, and anonymous usage |
+| Terms of Use | ![CodeSentinel Terms](docs/screenshots/terms.png) | Proprietary license, anti-scraping, and anti-cloning terms |
+| Docs (Signed-Out Gate) | ![CodeSentinel Docs Redirect](docs/screenshots/docs.png) | `/docs` redirects to `/login` when unauthenticated (protected route) |
+
+> Authenticated tool screenshots (`pr-review`, `security-scan`, `dependency-health`) can be added to `docs/screenshots/` later using an anonymized demo repository.
 
 ---
 
