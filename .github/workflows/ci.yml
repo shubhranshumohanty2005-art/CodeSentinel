@@ -73,6 +73,10 @@ jobs:
         run: |
           cd frontend
           npm run build
+      - name: Verify dist hardening
+        run: node scripts/check-dist.js
+      - name: Scan bundle for leaks
+        run: node scripts/check-bundle-leaks.js
 
   docker:
     runs-on: ubuntu-24.04
