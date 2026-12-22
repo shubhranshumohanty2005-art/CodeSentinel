@@ -1,0 +1,174 @@
+name: Verify Rate-Limit Store After Reset
+
+# One-shot verification of the Upstash daily command reset.
+# The daily command cap resets at 00:00 UTC, so this runs once at 00:30 UTC on
+# 2026-12-23 and exits immediately on any other date (cron fires yearly after that).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 0 23 12 *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-after-reset
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Date guard (2026-12-23 UTC only)
+        id: guard
+        run: |
+          today=$(date -u +%Y-%m-%d)
+          if [ "$today" = "2026-12-23" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Date is $today (UTC); proceeding."
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Date is $today (UTC), expected 2026-12-23; exiting."
+          fi
+
+      - name: Checkout
+        if: steps.guard.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        if: steps.guard.outputs.run == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+
+      - name: Probe /api/status once and decide whether to run the burst
+        id: probe
+        if: steps.guard.outputs.run == 'true'
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://codesentinel-1-w52d.onrender.com' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          backend = os.environ["BACKEND_URL"].rstrip("/")
+          url = f"{backend}/api/status"
+          req = urllib.request.Request(
+              url,
+              headers={"User-Agent": "CodeSentinel-VerifyAfterReset/1.0", "Accept": "application/json"},
+          )
+          snapshot = {"url": url, "fetched": False, "error": None}
+          rate_limit = {}
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                  snapshot["fetched"] = True
+                  rate_limit = data.get("rate_limit") or {}
+          except Exception as exc:
+              snapshot["error"] = f"{type(exc).__name__}: {exc}"
+
+          active = rate_limit.get("active")
+          errors = rate_limit.get("last_errors") or []
+          budget = rate_limit.get("redis_budget") or {}
+
+          cutoff = datetime.now(timezone.utc) - timedelta(minutes=30)
+          new_cap_hits = []
+          for entry in errors:
+              if entry.get("error") != "max_requests_limit_exceeded":
+                  continue
+              try:
+                  ts = datetime.fromisoformat(str(entry.get("timestamp", "")).replace("Z", "+00:00"))
+              except ValueError:
+                  ts = None
+              if ts is None or ts >= cutoff:
+                  new_cap_hits.append(entry)
+
+          # The burst only runs when the status endpoint answered and no fresh
+          # max_requests_limit_exceeded was recorded in the last 30 minutes.
+          run_burst = bool(snapshot["fetched"] and not new_cap_hits)
+
+          summary = {
+              "fetched": snapshot["fetched"],
+              "error": snapshot["error"],
+              "active": active,
+              "new_cap_hits": len(new_cap_hits),
+              "last_errors": errors[-5:],
+              "redis_budget": budget,
+          }
+          with open("verify-summary.json", "w", encoding="utf-8") as fh:
+              json.dump(summary, fh, indent=2, sort_keys=True)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"run_burst={'true' if run_burst else 'false'}\n")
+              fh.write(f"active={str(active).lower()}\n")
+              fh.write(f"cap_hits={len(new_cap_hits)}\n")
+          print(json.dumps(summary, indent=2, sort_keys=True))
+          PY
+
+      - name: Run rate-limit verification (single run)
+        id: burst
+        if: steps.probe.outputs.run_burst == 'true'
+        continue-on-error: true
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://codesentinel-1-w52d.onrender.com' }}
+        run: |
+          set +e
+          node scripts/test-rate-limit.js "$BACKEND_URL" --allow-prod --assert
+          code=$?
+          echo "burst_exit=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Open ops issue with the result
+        if: always() && steps.guard.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RAN_BURST: ${{ steps.probe.outputs.run_burst }}
+          CAP_HITS: ${{ steps.probe.outputs.cap_hits }}
+          ACTIVE: ${{ steps.probe.outputs.active }}
+          BURST_EXIT: ${{ steps.burst.outputs.burst_exit }}
+        run: |
+          if ! gh api "repos/${REPO}/labels/ops" >/dev/null 2>&1; then
+            gh label create ops --repo "$REPO" --color "0e8a16" \
+              --description "Operations and infrastructure" || true
+          fi
+
+          summary_file="verify-summary.json"
+          [ -f "$summary_file" ] || echo '{}' > "$summary_file"
+
+          if [ "$RAN_BURST" = "true" ]; then
+            if [ "$BURST_EXIT" = "0" ]; then
+              TITLE="Ops: rate-limit store verified after reset (PASS)"
+              VERDICT="The single \`test-rate-limit.js --allow-prod --assert\` run exited 0. The Upstash command cap is clear."
+            else
+              TITLE="Ops: rate-limit store verification FAILED after reset"
+              VERDICT="The single \`test-rate-limit.js --allow-prod --assert\` run exited ${BURST_EXIT}. Investigate before the next traffic spike."
+            fi
+          else
+            TITLE="Ops: rate-limit cap still hit after reset (monthly cap or too small a plan?)"
+            VERDICT="No burst was run: /api/status showed a fresh \`max_requests_limit_exceeded\` (or was unreachable). If the daily cap did not reset at 00:00 UTC, the cap is monthly or the plan is too small."
+          fi
+
+          {
+            echo "$VERDICT"
+            echo
+            echo "- **rate_limit.active:** ${ACTIVE}"
+            echo "- **fresh max_requests_limit_exceeded entries:** ${CAP_HITS}"
+            echo "- **burst exit code:** ${BURST_EXIT:-not run}"
+            echo "- **workflow run:** ${RUN_URL}"
+            echo
+            echo '```json'
+            cat "$summary_file"
+            echo '```'
+          } > /tmp/ops-issue.md
+
+          gh issue create --repo "$REPO" --title "$TITLE" --label ops --body-file /tmp/ops-issue.md

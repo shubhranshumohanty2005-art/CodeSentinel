@@ -60,6 +60,26 @@ _DEGRADED_ACTIVE_TTL_SECONDS = 300
 _DEGRADED_PER_USER_PER_MIN = 1
 _DEGRADED_WINDOW_SECONDS = 60
 
+# ── In-process tiers and Redis command budget ───────────────────────────────
+# PUBLIC and GLOBAL are cheap, read-only tiers: they are enforced by a
+# per-worker in-process fixed-window counter, and Redis is only consulted as a
+# rare shared sync (every Nth request) to keep cross-worker state fresh.
+_IN_PROCESS_TIERS = frozenset({'PUBLIC', 'GLOBAL'})
+_REDIS_SYNC_EVERY = 20
+_BUDGET_WARNING_RATIO = 0.70
+_BUDGET_CRITICAL_RATIO = 0.90
+_DEFAULT_REDIS_DAILY_BUDGET = 8000
+_BUDGET_KEY_PREFIX = 'rl:budget:'
+
+_inproc_lock = threading.Lock()
+_inproc_state: dict[str, tuple[float, int]] = {}  # key -> (window_end_epoch, count)
+_inproc_sync_counter = 0
+
+_budget_lock = threading.Lock()
+_budget_value = 0
+_budget_day = ''
+_budget_last_mode = 'normal'
+
 # Sanitized ring buffer of the last Redis store failures (per worker, max 5).
 # Only whitelisted labels are stored so URLs, tokens, passwords or keys can never leak.
 _STORE_ERROR_MAX = 5
@@ -268,6 +288,161 @@ def _build_rate_limit_key(
     return ':'.join(parts)
 
 
+# ── Redis command budget ────────────────────────────────────────────────────
+
+
+def _worker_count() -> int:
+    raw = (os.getenv('GUNICORN_WORKERS') or '2').strip()
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 2
+
+
+def get_redis_daily_budget() -> int:
+    """Return the configured daily Redis command budget (RL_REDIS_DAILY_BUDGET, default 8000)."""
+    return _get_env_int('RL_REDIS_DAILY_BUDGET', _DEFAULT_REDIS_DAILY_BUDGET)
+
+
+def _budget_ratio() -> float:
+    budget = get_redis_daily_budget()
+    if budget <= 0:
+        return 0.0
+    with _budget_lock:
+        used = _budget_value
+    return min(1.0, used / budget)
+
+
+def _budget_mode() -> str:
+    """Return 'normal', 'warning' (>=70%) or 'critical' (>=90%)."""
+    ratio = _budget_ratio()
+    if ratio >= _BUDGET_CRITICAL_RATIO:
+        return 'critical'
+    if ratio >= _BUDGET_WARNING_RATIO:
+        return 'warning'
+    return 'normal'
+
+
+def _note_budget_spend(total: int) -> None:
+    """Update the cached daily spend from a pipeline INCRBY result and log threshold crossings."""
+    global _budget_value, _budget_last_mode
+    with _budget_lock:
+        _budget_value = max(_budget_value, int(total))
+    mode = _budget_mode()
+    with _budget_lock:
+        previous = _budget_last_mode
+        _budget_last_mode = mode
+    if mode != previous and mode in ('warning', 'critical'):
+        budget = get_redis_daily_budget()
+        logger.warning(
+            'Redis daily command budget at %.1f%% (%d/%d) — mode=%s',
+            _budget_ratio() * 100.0,
+            _budget_value,
+            budget,
+            mode,
+            extra={
+                'event': 'rate_limit_budget_warning',
+                'used': _budget_value,
+                'budget': budget,
+                'percent': round(_budget_ratio() * 100.0, 2),
+                'mode': mode,
+            },
+        )
+
+
+def get_redis_budget_state() -> dict:
+    """Expose the Redis command budget for /api/status (no secrets)."""
+    with _budget_lock:
+        used = _budget_value
+    budget = get_redis_daily_budget()
+    return {
+        'budget': budget,
+        'used': used,
+        'percent': round((used / budget) * 100.0, 2) if budget > 0 else 0.0,
+        'mode': _budget_mode(),
+    }
+
+
+def reset_redis_budget_state() -> None:
+    """Reset the cached budget counters (for tests)."""
+    global _budget_value, _budget_day, _budget_last_mode
+    with _budget_lock:
+        _budget_value = 0
+        _budget_day = ''
+        _budget_last_mode = 'normal'
+
+
+def _budget_key_and_count(now: float, command_count: int) -> tuple[str, int]:
+    day = datetime.fromtimestamp(now, tz=timezone.utc).strftime('%Y-%m-%d')
+    return f'{_BUDGET_KEY_PREFIX}{day}', max(1, int(command_count))
+
+
+def _budget_expire_pending(budget_key: str) -> bool:
+    with _budget_lock:
+        return _budget_day != budget_key
+
+
+def _mark_budget_day(budget_key: str) -> None:
+    global _budget_day
+    with _budget_lock:
+        _budget_day = budget_key
+
+
+# ── In-process fixed-window counters (PUBLIC / GLOBAL) ─────────────────────
+
+
+def _in_process_check(
+    key: str,
+    limit: int,
+    window_seconds: int,
+    now: float,
+) -> tuple[bool, int, int, int, str]:
+    """
+    Enforce a per-worker fixed-window counter for a cheap tier.
+
+    The configured limit is split across Gunicorn workers so the aggregate
+    stays near the intended cap. Returns the same tuple shape as `_check_window`.
+    """
+    global _inproc_sync_counter
+
+    workers = _worker_count()
+    worker_limit = max(1, limit // workers) if limit > 4 else max(1, limit)
+    window_end = (int(now // window_seconds) + 1) * window_seconds
+
+    with _inproc_lock:
+        end, count = _inproc_state.get(key, (window_end, 0))
+        if end <= now:
+            end, count = window_end, 0
+        count += 1
+        _inproc_state[key] = (end, count)
+        _inproc_sync_counter += 1
+        should_sync = (_inproc_sync_counter % _REDIS_SYNC_EVERY == 0)
+
+    # Rare shared sync: only while the Redis budget is healthy.
+    if should_sync and _budget_mode() == 'normal':
+        try:
+            counts, _backend = _execute_window_checks(
+                [(key, window_seconds, max(window_seconds + 2, 61))], now
+            )
+            if counts and counts[0] > limit:
+                count = max(count, counts[0])
+        except Exception:
+            pass  # Cheap tiers fail open; the local counter already enforced the limit.
+
+    allowed = count <= worker_limit
+    remaining = max(0, worker_limit - count)
+    retry_after = 0 if allowed else max(1, int(math.ceil(window_end - now)))
+    return allowed, remaining, int(window_end), retry_after, 'in_process'
+
+
+def reset_in_process_state() -> None:
+    """Clear in-process tier counters (for tests)."""
+    global _inproc_sync_counter
+    with _inproc_lock:
+        _inproc_state.clear()
+        _inproc_sync_counter = 0
+
+
 def _validate_upstash_url(raw_url: str) -> str:
     """Strictly allow only https:// Upstash REST base URLs without embedded credentials."""
     cleaned = (raw_url or '').strip().rstrip('/')
@@ -287,53 +462,6 @@ def _get_upstash_credentials() -> tuple[str, str] | None:
     if url and token:
         return url, token
     return None
-
-
-def _sliding_window_upstash_rest(
-    base_url: str,
-    token: str,
-    key: str,
-    window_seconds: int,
-    now: float,
-) -> int:
-    validated_url = _validate_upstash_url(base_url)
-    endpoint = f'{validated_url}/pipeline'
-    now_ms = int(now * 1000)
-    window_start_ms = now_ms - (window_seconds * 1000)
-    ttl_ms = (window_seconds + 1) * 1000
-    member = f'{now_ms}:{uuid.uuid4().hex[:12]}'
-
-    commands = [
-        ['ZREMRANGEBYSCORE', key, '-inf', str(window_start_ms)],
-        ['ZADD', key, str(now_ms), member],
-        ['ZCARD', key],
-        ['PEXPIRE', key, str(ttl_ms)],
-    ]
-
-    resp = requests.post(
-        endpoint,
-        headers={
-            'Authorization': f'Bearer {token}',
-            'Content-Type': 'application/json',
-        },
-        json=commands,
-        timeout=_UPSTASH_TIMEOUT_SECONDS,
-        verify=True,
-        allow_redirects=False,
-    )
-    if resp.status_code != 200:
-        raise RuntimeError(f'Upstash REST pipeline returned HTTP {resp.status_code}')
-
-    payload = resp.json()
-    if not isinstance(payload, list) or len(payload) < 3:
-        raise RuntimeError('Unexpected Upstash REST pipeline response shape')
-    for entry in payload:
-        if isinstance(entry, dict) and entry.get('error'):
-            raise RuntimeError('Upstash REST pipeline command error')
-
-    zcard_entry = payload[2]
-    count_val = zcard_entry.get('result') if isinstance(zcard_entry, dict) else zcard_entry
-    return int(count_val)
 
 
 def _sliding_window_redis(key: str, window_seconds: int, now: float) -> int:
@@ -374,81 +502,16 @@ def _make_window_result(
     return allowed, remaining, reset, retry_after, backend
 
 
-def _sliding_window_upstash_rest_with_retry(
-    base_url: str,
-    token: str,
-    key: str,
-    window_seconds: int,
-    now: float,
-) -> int:
-    """Upstash REST sliding window with short retry + backoff on transient failure."""
-    last_exc: Exception | None = None
-    for attempt in range(_UPSTASH_MAX_RETRIES):
-        try:
-            return _sliding_window_upstash_rest(base_url, token, key, window_seconds, now)
-        except Exception as exc:
-            last_exc = exc
-            if attempt < _UPSTASH_MAX_RETRIES - 1:
-                time.sleep(_UPSTASH_RETRY_BACKOFF_SECONDS * (attempt + 1))
-    assert last_exc is not None
-    raise last_exc
-
-
-def _sliding_window_redis_with_retry(key: str, window_seconds: int, now: float) -> int:
-    """TCP Redis sliding window with short retry + backoff on transient failure."""
-    last_exc: Exception | None = None
-    for attempt in range(_UPSTASH_MAX_RETRIES):
-        try:
-            return _sliding_window_redis(key, window_seconds, now)
-        except Exception as exc:
-            last_exc = exc
-            if attempt < _UPSTASH_MAX_RETRIES - 1:
-                time.sleep(_UPSTASH_RETRY_BACKOFF_SECONDS * (attempt + 1))
-    assert last_exc is not None
-    raise last_exc
-
-
 def _check_window(key: str, limit: int, window_seconds: int, now: float) -> tuple[bool, int, int, int, str]:
-    """Run sliding-window check on Upstash REST (if configured) else Redis TCP pool.
+    """Run a single sliding-window check through the shared pipeline executor.
 
     Falls back from Upstash REST to REDIS_URL when the REST path fails, so a bad or
     expired Upstash REST credential never takes down rate limiting entirely.
     """
-    upstash = _get_upstash_credentials()
-    if upstash is not None:
-        try:
-            _validate_upstash_url(upstash[0])
-        except ValueError as cfg_exc:
-            logger.warning('Invalid UPSTASH_REDIS_REST_URL (%s); using REDIS_URL only', cfg_exc)
-            upstash = None
-    last_exc: Exception | None = None
-
-    # Try Upstash REST first when credentials are configured.
-    if upstash is not None:
-        base_url, token = upstash
-        try:
-            count = _sliding_window_upstash_rest_with_retry(base_url, token, key, window_seconds, now)
-            return _make_window_result(count, limit, window_seconds, now, 'upstash_rest')
-        except Exception as exc:
-            last_exc = exc
-            _record_store_error(exc, path='rest', command='zset_pipeline')
-            logger.warning(
-                'Upstash REST rate-limit check failed, falling back to REDIS_URL: %s',
-                type(exc).__name__,
-            )
-
-    # Fall back to existing Redis TCP connection pool.
-    try:
-        count = _sliding_window_redis_with_retry(key, window_seconds, now)
-        return _make_window_result(count, limit, window_seconds, now, 'redis')
-    except Exception as exc:
-        _record_store_error(exc, path='redis_url', command='zset_pipeline')
-        # Both paths failed. Chain the Upstash error into the message for debugging.
-        if last_exc is not None:
-            raise RuntimeError(
-                f'Upstash REST failed ({type(last_exc).__name__}); Redis TCP failed ({type(exc).__name__})'
-            ) from exc
-        raise
+    counts, backend = _execute_window_checks(
+        [(key, window_seconds, max(window_seconds + 2, 61))], now
+    )
+    return _make_window_result(counts[0], limit, window_seconds, now, backend)
 
 
 _WINDOW_COUNTER_TTL_SECONDS = 300
@@ -476,6 +539,8 @@ def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tu
 
     now_ms = int(now * 1000)
     last_exc: Exception | None = None
+    budget_key, budget_count = _budget_key_and_count(now, 4 * len(checks))
+    include_budget_expire = _budget_expire_pending(budget_key)
 
     def execute(force_tcp: bool = False) -> list[int]:
         if upstash is not None and not force_tcp:
@@ -488,6 +553,9 @@ def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tu
                 commands.append(['ZADD', key, str(now_ms), member])
                 commands.append(['ZCARD', key])
                 commands.append(['PEXPIRE', key, str(ttl_seconds * 1000)])
+            if include_budget_expire:
+                commands.append(['EXPIRE', budget_key, str(48 * 3600)])
+            commands.append(['INCRBY', budget_key, str(budget_count)])
 
             resp = requests.post(
                 endpoint,
@@ -525,6 +593,9 @@ def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tu
             pipe.zadd(key, {member: now_ms})
             pipe.zcard(key)
             pipe.pexpire(key, ttl_seconds * 1000)
+        if include_budget_expire:
+            pipe.expire(budget_key, 48 * 3600)
+        pipe.incrby(budget_key, budget_count)
         return pipe.execute()
 
     for attempt in range(_UPSTASH_MAX_RETRIES):
@@ -561,6 +632,13 @@ def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tu
         else:
             raise last_exc
 
+    # The trailing INCRBY returns the new daily total: update the local budget cache.
+    if include_budget_expire:
+        _mark_budget_day(budget_key)
+    try:
+        _note_budget_spend(int(results[-1]))
+    except (TypeError, ValueError, IndexError):
+        pass
     return [int(results[i * 4 + 2]) for i in range(len(checks))], backend
 
 
@@ -621,6 +699,8 @@ def _record_429_abuse(
     client_ip: str,
     user_id: str | None,
     now: float,
+    *,
+    redis_allowed: bool = True,
 ) -> None:
     """
     Track 429 events per actor (hashed uid when authenticated, else hashed IP) over a
@@ -637,6 +717,8 @@ def _record_429_abuse(
 
     count = 0
     try:
+        if not redis_allowed:
+            raise ConnectionError('Redis budget critical')
         count = _sliding_window_redis(abuse_key, window_s, now)
     except Exception:
         cutoff = now - window_s
@@ -719,6 +801,7 @@ def get_degraded_mode_state() -> dict:
         'degraded_mode_requests': counter,
         'tracked_users': tracked_users,
         'last_errors': get_recent_store_errors(),
+        'redis_budget': get_redis_budget_state(),
     }
 
 
@@ -862,10 +945,62 @@ def _handle_backend_failure(
     )
 
 
-def is_clone_banned(client_ip: str | None, user_id: str | None = None) -> bool:
+_CLONE_BAN_CACHE_TTL_SECONDS = 60
+_clone_ban_cache_lock = threading.Lock()
+_clone_ban_cache: dict[str, tuple[bool, float]] = {}
+
+
+def _clone_ban_cache_get(actor: str) -> bool | None:
+    now = time.time()
+    with _clone_ban_cache_lock:
+        entry = _clone_ban_cache.get(actor)
+        if entry is None:
+            return None
+        banned, expires_at = entry
+        if expires_at <= now:
+            _clone_ban_cache.pop(actor, None)
+            return None
+        return banned
+
+
+def _clone_ban_cache_set(actor: str, banned: bool) -> None:
+    now = time.time()
+    with _clone_ban_cache_lock:
+        _clone_ban_cache[actor] = (banned, now + _CLONE_BAN_CACHE_TTL_SECONDS)
+        if len(_clone_ban_cache) > 4096:
+            for key in [k for k, (_, exp) in _clone_ban_cache.items() if exp <= now]:
+                _clone_ban_cache.pop(key, None)
+
+
+def reset_clone_ban_cache() -> None:
+    """Clear the in-process clone-ban cache (for tests)."""
+    with _clone_ban_cache_lock:
+        _clone_ban_cache.clear()
+
+
+def mark_clone_banned(client_ip: str | None, user_id: str | None = None) -> None:
+    """Prime the in-process cache after a fresh ban so it applies immediately."""
+    actors: list[str] = []
+    if user_id:
+        actors.append(f'rl:clone_ban:{_hash_component(str(user_id))}')
+    if client_ip and client_ip != 'unknown':
+        actors.append(f'rl:clone_ban:{_hash_component(client_ip)}')
+    for actor in actors:
+        _clone_ban_cache_set(actor, True)
+
+
+def is_clone_banned(
+    client_ip: str | None,
+    user_id: str | None = None,
+    *,
+    trusted: bool = False,
+) -> bool:
     """
     Check whether the actor (hashed UID or IP) holds an active honeypot ban in Redis.
-    Always fails open (returns False) when Redis is unavailable or raises.
+
+    Results (banned or not) are cached in process for 60 seconds. When `trusted`
+    is True (valid session + integrity token, no prior flag) only the UID key is
+    looked up, never the IP. Always fails open when Redis is unavailable.
     """
     keys: list[str] = []
     if user_id:
@@ -877,6 +1012,12 @@ def is_clone_banned(client_ip: str | None, user_id: str | None = None) -> bool:
     if not keys:
         return False
 
+    actor = keys[0]
+    cached = _clone_ban_cache_get(actor)
+    if cached is not None:
+        return cached
+
+    lookup_keys = keys[:1] if (trusted and user_id) else keys
     try:
         from apps.core.redis_client import get_redis
 
@@ -884,15 +1025,17 @@ def is_clone_banned(client_ip: str | None, user_id: str | None = None) -> bool:
         if client is None:
             return False
         # Single MGET round trip for all actor keys (was one GET per key).
-        raw_values = client.mget(keys)
+        raw_values = client.mget(lookup_keys)
+        banned = False
         for raw in raw_values:
             if isinstance(raw, (bytes, bytearray)) and raw in (b'1', b'true'):
-                return True
-            if isinstance(raw, str) and raw in ('1', 'true'):
-                return True
-            if raw is True or (isinstance(raw, int) and not isinstance(raw, bool) and raw == 1):
-                return True
-        return False
+                banned = True
+            elif isinstance(raw, str) and raw in ('1', 'true'):
+                banned = True
+            elif raw is True or (isinstance(raw, int) and not isinstance(raw, bool) and raw == 1):
+                banned = True
+        _clone_ban_cache_set(actor, banned)
+        return banned
     except Exception as exc:
         logger.debug('Clone ban check failed open: %s', type(exc).__name__)
         return False
@@ -924,19 +1067,6 @@ def enforce_rate_limit(
     client_ip = get_client_ip(request)
     now = time.time()
 
-    if is_clone_banned(client_ip, effective_uid):
-        reset = int(math.ceil(now + config.window_seconds))
-        return RateLimitResult(
-            allowed=False,
-            limit=0,
-            remaining=0,
-            reset=reset,
-            retry_after=0,
-            tier=config.name,
-            backend='clone_ban',
-            error_response=JsonResponse({'error': 'Access denied.'}, status=403),
-        )
-
     integrity_refresh_token: str | None = None
     integrity_passed = True
     if config.name == 'EXPENSIVE':
@@ -959,10 +1089,41 @@ def enforce_rate_limit(
             )
         integrity_refresh_token = getattr(request, '_integrity_refresh_token', None)
 
-        if getattr(settings, 'ENABLE_BOT_HEURISTICS', True):
+        # Bot cadence costs 2 Redis commands; skip it when the budget is critical.
+        if getattr(settings, 'ENABLE_BOT_HEURISTICS', True) and _budget_mode() != 'critical':
             bot_result = evaluate_bot_heuristics(request, user_id=effective_uid, now=now)
             if bot_result.flagged:
                 effective_limit = min(effective_limit, get_bot_expensive_limit())
+
+    # A trusted actor (valid session + integrity token) only needs the UID ban key,
+    # and cached "not banned" results avoid the lookup entirely for 60 seconds.
+    trusted_actor = False
+    if effective_uid:
+        if config.name == 'EXPENSIVE':
+            trusted_actor = integrity_passed
+        else:
+            try:
+                from apps.core.client_integrity import extract_integrity_token, verify_integrity_token
+
+                token = extract_integrity_token(request)
+                if token:
+                    valid, _reason, _payload = verify_integrity_token(token, request, effective_uid, now=now)
+                    trusted_actor = bool(valid)
+            except Exception:
+                trusted_actor = False
+
+    if is_clone_banned(client_ip, effective_uid, trusted=trusted_actor):
+        reset = int(math.ceil(now + config.window_seconds))
+        return RateLimitResult(
+            allowed=False,
+            limit=0,
+            remaining=0,
+            reset=reset,
+            retry_after=0,
+            tier=config.name,
+            backend='clone_ban',
+            error_response=JsonResponse({'error': 'Access denied.'}, status=403),
+        )
 
     window_key = _build_rate_limit_key(
         config.name,
@@ -1004,7 +1165,10 @@ def enforce_rate_limit(
 
         window_count = window_counts[0]
         if window_count > effective_limit:
-            _record_429_abuse(config.name, key_prefix, client_ip, effective_uid, now)
+            _record_429_abuse(
+                config.name, key_prefix, client_ip, effective_uid, now,
+                redis_allowed=_budget_mode() != 'critical',
+            )
             retry_after = max(1, window_reset - int(now))
             err_resp = rate_limit_response(
                 retry_after=retry_after,
@@ -1040,7 +1204,10 @@ def enforce_rate_limit(
         if daily_key and daily_limit:
             daily_count = second_counts[0]
             if daily_count > daily_limit:
-                _record_429_abuse(config.name, f'{key_prefix}:daily', client_ip, effective_uid, now)
+                _record_429_abuse(
+                    config.name, f'{key_prefix}:daily', client_ip, effective_uid, now,
+                    redis_allowed=_budget_mode() != 'critical',
+                )
                 err_resp = rate_limit_response(
                     retry_after=secs_to_midnight,
                     limit=daily_limit,
@@ -1105,20 +1272,29 @@ def enforce_rate_limit(
             integrity_refresh_token=integrity_refresh_token,
         )
 
-    # Non-EXPENSIVE tiers: single sliding-window check.
-    try:
-        allowed, remaining, reset, retry_after, backend = _check_window(
+    # Non-EXPENSIVE tiers: PUBLIC/GLOBAL use in-process counters with a rare Redis
+    # sync; AUTH/WEBHOOK keep the Redis sliding window.
+    if config.name in _IN_PROCESS_TIERS:
+        allowed, remaining, reset, retry_after, backend = _in_process_check(
             window_key, effective_limit, config.window_seconds, now
         )
-    except Exception as exc:
-        return _handle_backend_failure(
-            config, effective_limit, key_prefix, now, exc,
-            effective_uid=effective_uid,
-            has_valid_integrity=has_valid_integrity,
-        )
+    else:
+        try:
+            allowed, remaining, reset, retry_after, backend = _check_window(
+                window_key, effective_limit, config.window_seconds, now
+            )
+        except Exception as exc:
+            return _handle_backend_failure(
+                config, effective_limit, key_prefix, now, exc,
+                effective_uid=effective_uid,
+                has_valid_integrity=has_valid_integrity,
+            )
 
     if not allowed:
-        _record_429_abuse(config.name, key_prefix, client_ip, effective_uid, now)
+        _record_429_abuse(
+            config.name, key_prefix, client_ip, effective_uid, now,
+            redis_allowed=_budget_mode() != 'critical',
+        )
         err_resp = rate_limit_response(
             retry_after=retry_after,
             limit=effective_limit,
@@ -1157,6 +1333,9 @@ def reset_local_state() -> None:
     with _local_lock:
         _local_state.clear()
     reset_degraded_mode()
+    reset_in_process_state()
+    reset_redis_budget_state()
+    reset_clone_ban_cache()
 
 
 class RateLimitReset:
@@ -1192,5 +1371,10 @@ __all__ = [
     'get_degraded_mode_state',
     'get_recent_store_errors',
     'reset_store_errors',
+    'get_redis_budget_state',
+    'reset_redis_budget_state',
+    'get_redis_daily_budget',
+    'reset_in_process_state',
+    'reset_clone_ban_cache',
     'RateLimitReset',
 ]

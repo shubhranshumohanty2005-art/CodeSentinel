@@ -72,6 +72,14 @@ def _set_clone_ban(client_ip: str | None, user_id: str | None) -> None:
             client.setex(f'rl:clone_ban:{actor_hash}', ttl, '1')
     except Exception as exc:
         logger.warning('Failed to persist honeypot ban in Redis (failing open): %s', type(exc).__name__)
+    finally:
+        # Invalidate the limiter's 60s "not banned" cache so the ban applies immediately.
+        try:
+            from apps.core.rate_limit import mark_clone_banned
+
+            mark_clone_banned(client_ip, user_id)
+        except Exception:
+            pass
 
 
 def honeypot_view(request):

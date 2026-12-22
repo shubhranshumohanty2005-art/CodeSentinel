@@ -121,8 +121,9 @@ class HealthRateLimiterConsistencyTests(TestCase):
         self.assertEqual(blocked['X-RateLimit-Limit'], '4')
         self.assertEqual(blocked['X-RateLimit-Remaining'], '0')
         self.assertIn('X-RateLimit-Reset', blocked)
-        self.assertEqual(fake_cache.add_calls, 5)
-        self.assertEqual(fake_cache.incr_calls, 5)
+        # Health is local-first now: the cache is only synced every 20th request.
+        self.assertEqual(fake_cache.add_calls, 0)
+        self.assertEqual(fake_cache.incr_calls, 0)
         mock_get_redis.assert_not_called()
 
     def test_fallback_divides_cap_across_two_simulated_workers(self):

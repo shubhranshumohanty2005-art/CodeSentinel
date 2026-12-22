@@ -2,6 +2,7 @@
 # Proprietary and confidential. See LICENSE and TERMS.md.
 
 """Unit tests for core middleware, timing instrumentation, and auth/cache helpers."""
+import os
 import sys
 import time
 from types import SimpleNamespace
@@ -1613,7 +1614,9 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
             )
             return r.status_code, r.get('Retry-After')
 
-        with self.settings(DEBUG=False), patch('apps.core.throttling.time.time', return_value=1700000010.0):
+        with self.settings(DEBUG=False), \
+             patch.dict(os.environ, {'GUNICORN_WORKERS': '1'}), \
+             patch('apps.core.throttling.time.time', return_value=1700000010.0):
             with ThreadPoolExecutor(max_workers=12) as pool:
                 results = list(pool.map(send_one, range(70)))
 
@@ -1744,9 +1747,9 @@ class StrictSchemaValidationAndAuthEdgeTests(TestCase):
             )
             return r.status_code, r.get('Retry-After')
 
-        with self.settings(DEBUG=False, THROTTLE_TRUSTED_PROXIES=3), patch(
-            'apps.core.throttling.time.time', return_value=1700000400.0
-        ):
+        with self.settings(DEBUG=False, THROTTLE_TRUSTED_PROXIES=3), patch.dict(
+            os.environ, {'GUNICORN_WORKERS': '1'}
+        ), patch('apps.core.throttling.time.time', return_value=1700000400.0):
             with ThreadPoolExecutor(max_workers=12) as pool:
                 results = list(pool.map(send_one, range(70)))
 
