@@ -60,6 +60,92 @@ _DEGRADED_ACTIVE_TTL_SECONDS = 300
 _DEGRADED_PER_USER_PER_MIN = 1
 _DEGRADED_WINDOW_SECONDS = 60
 
+# Sanitized ring buffer of the last Redis store failures (per worker, max 5).
+# Only whitelisted labels are stored so URLs, tokens, passwords or keys can never leak.
+_STORE_ERROR_MAX = 5
+_store_error_lock = threading.Lock()
+_store_errors: list[dict[str, str]] = []
+
+# Ordered (needle, label) pairs. The label is a fixed token; the raw message is never kept.
+_STORE_ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
+    ('oom command not allowed', 'OOM'),
+    ('maxmemory', 'OOM'),
+    ('max daily request limit exceeded', 'max_daily_request_limit_exceeded'),
+    ('max requests limit exceeded', 'max_requests_limit_exceeded'),
+    ('max request size exceeded', 'max_request_size_exceeded'),
+    ('noauth', 'NOAUTH'),
+    ('wrongpass', 'WRONGPASS'),
+    ('invalid username-password pair', 'WRONGPASS'),
+    ('readonly', 'READONLY'),
+    ('wrongtype', 'WRONGTYPE'),
+    ('noperm', 'NOPERM'),
+    ('connection reset', 'connection_reset'),
+    ('connection refused', 'connection_refused'),
+    ('getaddrinfo', 'dns_failure'),
+    ('name or service not known', 'dns_failure'),
+    ('certificate', 'tls_error'),
+    ('ssl', 'tls_error'),
+    ('tls', 'tls_error'),
+    ('timed out', 'timeout'),
+    ('timeout', 'timeout'),
+)
+
+
+def _classify_store_error(exc: Exception) -> str:
+    """Map an exception message to a fixed label; never returns raw text."""
+    message = str(exc).lower()
+    for needle, label in _STORE_ERROR_PATTERNS:
+        if needle in message:
+            return label
+    return 'other'
+
+
+def _record_store_error(exc: Exception, *, path: str, command: str) -> None:
+    """
+    Record a sanitized Redis failure (class name, labeled error, path, command, timestamp).
+
+    `path` is 'rest' or 'redis_url'; `command` is a fixed label supplied by the caller.
+    Keeps only the last 5 entries per worker and emits `rate_limit_store_error`.
+    """
+    entry = {
+        'exception': type(exc).__name__,
+        'error': _classify_store_error(exc),
+        'path': str(path),
+        'command': str(command),
+        'timestamp': datetime.now(timezone.utc).isoformat(),
+    }
+    with _store_error_lock:
+        _store_errors.append(entry)
+        if len(_store_errors) > _STORE_ERROR_MAX:
+            del _store_errors[: len(_store_errors) - _STORE_ERROR_MAX]
+    logger.warning(
+        'Rate limit store error (%s path=%s command=%s): %s',
+        entry['exception'],
+        entry['path'],
+        entry['command'],
+        entry['error'],
+        extra={
+            'event': 'rate_limit_store_error',
+            'exception_type': entry['exception'],
+            'store_error': entry['error'],
+            'store_path': entry['path'],
+            'store_command': entry['command'],
+            'ts': entry['timestamp'],
+        },
+    )
+
+
+def get_recent_store_errors() -> list[dict[str, str]]:
+    """Return a copy of the sanitized recent store failures for /api/status."""
+    with _store_error_lock:
+        return [dict(item) for item in _store_errors]
+
+
+def reset_store_errors() -> None:
+    """Clear the sanitized store-error ring buffer (for tests)."""
+    with _store_error_lock:
+        _store_errors.clear()
+
 _TIER_ENV_SPECS: dict[str, tuple[str, int, int, bool, bool]] = {
     # tier: (env_var, default_limit, window_seconds, fail_closed, uses_daily_user_cap)
     'GLOBAL': ('RL_GLOBAL_PER_MIN', 100, 60, False, False),
@@ -345,6 +431,7 @@ def _check_window(key: str, limit: int, window_seconds: int, now: float) -> tupl
             return _make_window_result(count, limit, window_seconds, now, 'upstash_rest')
         except Exception as exc:
             last_exc = exc
+            _record_store_error(exc, path='rest', command='zset_pipeline')
             logger.warning(
                 'Upstash REST rate-limit check failed, falling back to REDIS_URL: %s',
                 type(exc).__name__,
@@ -355,6 +442,7 @@ def _check_window(key: str, limit: int, window_seconds: int, now: float) -> tupl
         count = _sliding_window_redis_with_retry(key, window_seconds, now)
         return _make_window_result(count, limit, window_seconds, now, 'redis')
     except Exception as exc:
+        _record_store_error(exc, path='redis_url', command='zset_pipeline')
         # Both paths failed. Chain the Upstash error into the message for debugging.
         if last_exc is not None:
             raise RuntimeError(
@@ -492,6 +580,11 @@ def _check_expensive_windows_combined(
             break
         except Exception as exc:
             last_exc = exc
+            _record_store_error(
+                exc,
+                path='rest' if upstash is not None else 'redis_url',
+                command='zset_pipeline',
+            )
             if attempt < _UPSTASH_MAX_RETRIES - 1:
                 time.sleep(_UPSTASH_RETRY_BACKOFF_SECONDS * (attempt + 1))
     else:
@@ -506,6 +599,7 @@ def _check_expensive_windows_combined(
                 results = execute_pipe(force_tcp=True)
                 backend = 'redis'
             except Exception as exc2:
+                _record_store_error(exc2, path='redis_url', command='zset_pipeline')
                 if last_exc is not None:
                     raise RuntimeError(
                         f'Combined Upstash REST failed ({type(last_exc).__name__}); '
@@ -712,6 +806,7 @@ def get_degraded_mode_state() -> dict:
         'active': active,
         'degraded_mode_requests': counter,
         'tracked_users': tracked_users,
+        'last_errors': get_recent_store_errors(),
     }
 
 
@@ -723,6 +818,7 @@ def reset_degraded_mode() -> None:
         _degraded_mode_active = False
         _degraded_mode_counter = 0
         _degraded_last_at = 0.0
+    reset_store_errors()
 
 
 def _handle_backend_failure(
@@ -1150,5 +1246,7 @@ __all__ = [
     'reset_local_state',
     'reset_degraded_mode',
     'get_degraded_mode_state',
+    'get_recent_store_errors',
+    'reset_store_errors',
     'RateLimitReset',
 ]
