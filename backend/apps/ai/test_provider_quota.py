@@ -264,6 +264,11 @@ class ProviderQuotaTests(TestCase):
             ai_client._open_circuit('gemini', seconds=60)
             provider_quota.invalidate_health_cache()
 
+            # /api/status serves an in-process snapshot; refresh it from this fake Redis once.
+            from apps.core import status_snapshot
+            status_snapshot.reset_status_snapshot()
+            status_snapshot.maybe_refresh(now=1700000000.0)
+
             resp1 = Client().get('/api/status')
             quota_gets_after_first = fake_redis.quota_get_calls
             resp2 = Client().get('/api/status')

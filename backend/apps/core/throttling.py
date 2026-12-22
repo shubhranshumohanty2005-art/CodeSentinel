@@ -397,13 +397,15 @@ class _AtomicFixedWindowCounter:
         *,
         divide_fallback_by_workers=False,
         local_first=False,
+        sync_every=None,
     ):
         """
         Enforce an atomic fixed-window count via Django's default_cache (add + incr),
         returning `(allowed, wait_sec, effective_limit, remaining, reset_epoch)`.
 
         With `local_first=True` the counter is enforced in process and Redis is only
-        synced every 20th call, so cheap public endpoints cost no Redis commands.
+        synced every `sync_every` call (default 20; 0 disables the sync entirely),
+        so cheap public endpoints cost no Redis commands.
         """
         try:
             num_str, period = (rate_str or default_rate).split('/', 1)
@@ -430,7 +432,8 @@ class _AtomicFixedWindowCounter:
             result = cls._fallback_allow(
                 bucket_key, _get_fallback_worker_limit(limit), duration, now
             )
-            if call_no % cls._LOCAL_FIRST_SYNC_EVERY == 0:
+            every = cls._LOCAL_FIRST_SYNC_EVERY if sync_every is None else int(sync_every)
+            if every > 0 and call_no % every == 0:
                 try:
                     default_cache.add(bucket_key, 0, timeout=duration + 5)
                     default_cache.incr(bucket_key)
@@ -453,13 +456,14 @@ class _AtomicFixedWindowCounter:
             return cls._fallback_allow(bucket_key, fallback_limit, duration, now)
 
     @classmethod
-    def allow(cls, scope, ident, rate_str, default_rate='10/min', *, local_first=False):
+    def allow(cls, scope, ident, rate_str, default_rate='10/min', *, local_first=False, sync_every=None):
         allowed, wait_sec, _limit, _remaining, _reset = cls.allow_with_meta(
             scope,
             ident,
             rate_str,
             default_rate=default_rate,
             local_first=local_first,
+            sync_every=sync_every,
         )
         return allowed, wait_sec
 
@@ -652,6 +656,8 @@ class PublicEndpointRateLimitMiddleware:
                         rate,
                         default_rate='60/min',
                         local_first=True,
+                        # /api/status must cost zero Redis commands: never sync.
+                        sync_every=0,
                     )
                 )
                 if not allowed:

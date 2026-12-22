@@ -320,6 +320,8 @@ def public_status(request):
     GET /api/status (or /api/status/)
 
     Public lightweight service status + aggregate anonymous daily usage counts (zero PII).
+    Reads no Redis: provider/quota/usage values come from an in-process snapshot that
+    real traffic refreshes at most every 10 minutes (unknown fields when none exists).
     """
     try:
         # PublicEndpointRateLimitMiddleware already enforces public_status (60/min) for
@@ -335,24 +337,30 @@ def public_status(request):
             apply_rate_limit_headers(response, rl_result)
             return response
 
-        from apps.ai.ai_client import get_ai_guard_status
-        from apps.ai.provider_quota import get_provider_health_summary
-        from apps.core import metrics
-        from apps.core.usage import get_usage_status_summary
+        from apps.core.status_snapshot import get_status_snapshot
+
+        snapshot = get_status_snapshot()
+        rate_limit_state = get_degraded_mode_state()
 
         resp = JsonResponse({
             'status': 'operational',
             'service': 'codesentinel-backend',
             'version': getattr(settings, 'APP_VERSION', '1.4.1'),
             'timestamp': datetime.now(timezone.utc).isoformat(),
-            'ai': get_ai_guard_status(),
-            'providers': get_provider_health_summary(),
-            'metrics': {
-                'signups_today': metrics.get_daily_count('signups'),
-                'analyses_today': metrics.get_daily_count('analyses'),
+            'ai': snapshot['ai'],
+            'providers': snapshot['providers'],
+            'metrics': snapshot['metrics'],
+            'usage': snapshot['usage'],
+            'rate_limit': rate_limit_state,
+            'snapshot': {
+                'available': snapshot['available'],
+                'captured_at': (
+                    datetime.fromtimestamp(snapshot['captured_at'], tz=timezone.utc).isoformat()
+                    if snapshot.get('captured_at')
+                    else None
+                ),
+                'max_age_seconds': 600,
             },
-            'usage': get_usage_status_summary(),
-            'rate_limit': get_degraded_mode_state(),
         })
         resp['Cache-Control'] = 'public, max-age=30'
         apply_rate_limit_headers(resp, rl_result)
