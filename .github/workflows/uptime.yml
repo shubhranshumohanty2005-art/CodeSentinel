@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 5
     steps:
       # No third-party marketplace actions used (pure python3 + gh CLI) — zero unpinned action exposure.
-      - name: Check backend health, /api/status, and Vercel frontend (20s timeout, 2 retries)
+      - name: Check /api/status and Vercel frontend (20s timeout, 2 retries)
         id: check
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL || 'https://codesentinel-1-w52d.onrender.com' }}
@@ -42,10 +42,8 @@ jobs:
           RETRY_DELAY_SECONDS = 5
           USER_AGENT = "CodeSentinel-UptimeCheck/1.0"
 
-          # Deep health check (Redis + Firebase) is expensive: run at most every 30 minutes.
-          # The cheap /api/status check runs every 5 minutes (every workflow invocation).
-          now_dt = datetime.now(timezone.utc)
-          run_deep_health = now_dt.minute % 30 == 0
+          # Only /api/status is checked here. The deep health probe (Redis + Firebase)
+          # lives in prod-monitor.yml so this 5-minute workflow stays cheap on Redis.
 
           def check_endpoint(name, url, accept, validator):
               passed = False
@@ -89,11 +87,6 @@ jobs:
                   "detail": detail,
               }
 
-          def validate_health(status, body):
-              if status == 200 and '"healthy"' in body:
-                  return True, 'HTTP 200; body contains "healthy"'
-              return False, f'HTTP {status}; missing "healthy" in response body'
-
           def validate_status(status, body):
               if status != 200:
                   return False, f"HTTP {status}; expected 200"
@@ -119,16 +112,6 @@ jobs:
                   validate_status,
               ),
           ]
-          if run_deep_health:
-              results.insert(
-                  0,
-                  check_endpoint(
-                      "Backend Deep Health",
-                      f"{BACKEND_URL}/api/health?deep=true",
-                      "application/json",
-                      validate_health,
-                  ),
-              )
           results.append(
               check_endpoint(
                   "Frontend (Vercel)",
@@ -182,7 +165,7 @@ jobs:
           REPO: ${{ github.repository }}
           CURRENT_RUN_ID: ${{ github.run_id }}
         run: |
-          OUTAGE_TITLE="Outage: CodeSentinel /api/health?deep=true failing"
+          OUTAGE_TITLE="Outage: CodeSentinel uptime check failing"
           LABEL_NAME="outage"
 
           if ! gh api "repos/${REPO}/labels/${LABEL_NAME}" >/dev/null 2>&1; then
