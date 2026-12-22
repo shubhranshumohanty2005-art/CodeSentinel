@@ -8,6 +8,7 @@ import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../../utils/markdow
 import {
   formatRateLimitMessage,
   formatRetryAfterDuration,
+  formatServiceBusyMessage,
   getSafeErrorMessage,
 } from '../../utils/errorDisplay';
 
@@ -91,12 +92,15 @@ export default function ErrorNotice({ error, onRetry, compact = false, retryAfte
     errObj.code === 'RATE_LIMITED' ||
     errObj.code === 'AI_RATE_LIMITED' ||
     errObj.code === 'GITHUB_RATE_LIMIT';
+  const isServiceBusy = errObj.status === 503 && !isExplicitRateLimit;
 
   const safeApprovalUrl = sanitizeApprovalUrl(errObj.approvalUrl || errObj.approval_url);
 
   let baseMessage = safeMessage;
   let showRetrySuffix = false;
-  if (isExplicitRateLimit) {
+  if (isServiceBusy) {
+    baseMessage = formatServiceBusyMessage();
+  } else if (isExplicitRateLimit) {
     baseMessage = formatRateLimitMessage(effectiveRetryAfter);
   } else if (!baseMessage || /^Request failed \(\d+\)$/i.test(baseMessage)) {
     if (isReconnect) {

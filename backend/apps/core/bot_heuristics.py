@@ -158,7 +158,9 @@ def evaluate_bot_heuristics(
     uid_hash = _hash_value(str(user_id)) if user_id else 'none'
     actor_hash = uid_hash if user_id else ip_hash
 
-    if check_cadence:
+    # Cheap local pre-check: header signals alone already flag this actor, so the
+    # Redis cadence round trip cannot change the outcome. Skip it to save commands.
+    if check_cadence and score < _BOT_SCORE_THRESHOLD:
         current = time.time() if now is None else now
         if _check_rapid_cadence(actor_hash, current):
             score += 2

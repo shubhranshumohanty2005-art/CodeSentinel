@@ -33,6 +33,9 @@ _redis_pool = None
 _redis_client = None
 _redis_down_until = 0.0
 _FAIL_OPEN_COOLDOWN_SEC = int(os.getenv('REDIS_FAIL_OPEN_COOLDOWN', '15'))
+_REDIS_CONNECT_TIMEOUT_SECONDS = 3
+_REDIS_SOCKET_TIMEOUT_SECONDS = 3
+_REDIS_GET_RETRIES = 2
 
 
 def _trip_fail_open(exc):
@@ -46,25 +49,45 @@ def _trip_fail_open(exc):
 
 
 def get_redis():
-    """Return a module-level Redis client backed by a shared ConnectionPool."""
+    """Return a module-level Redis client backed by a shared ConnectionPool.
+
+    Retries once with short backoff on connection failure, performs a health-check
+    ping on the cached client before returning it (detects idle-connection resets
+    after a Render cold start), and reconnects when the connection is dead.
+    """
     global _redis_pool, _redis_client, _redis_down_until
     if _redis_client is not None:
-        return _redis_client
+        # Health-check-on-borrow: verify the cached connection is still alive.
+        try:
+            _redis_client.ping()
+            return _redis_client
+        except Exception:
+            # Stale connection — reset and reconnect below.
+            with _lock:
+                _redis_client = None
+                _redis_pool = None
     if time.time() < _redis_down_until:
         return None
 
-    with _lock:
-        if _redis_client is not None:
-            return _redis_client
-        if time.time() < _redis_down_until:
-            return None
+    last_exc: Exception | None = None
+    for attempt in range(_REDIS_GET_RETRIES):
+        with _lock:
+            if _redis_client is not None:
+                try:
+                    _redis_client.ping()
+                    return _redis_client
+                except Exception:
+                    _redis_client = None
+                    _redis_pool = None
+            if time.time() < _redis_down_until:
+                return None
         try:
             import redis
             pool_kwargs = {
                 'decode_responses': True,
                 'max_connections': int(os.getenv('REDIS_MAX_CONNECTIONS', '32')),
-                'socket_connect_timeout': 2,
-                'socket_timeout': 3,
+                'socket_connect_timeout': _REDIS_CONNECT_TIMEOUT_SECONDS,
+                'socket_timeout': _REDIS_SOCKET_TIMEOUT_SECONDS,
                 'retry_on_timeout': True,
                 'health_check_interval': 30,
             }
@@ -83,9 +106,12 @@ def get_redis():
             _redis_client = client
             return _redis_client
         except Exception as e:
-            _redis_down_until = time.time() + _FAIL_OPEN_COOLDOWN_SEC
-            logger.warning(f"Redis unavailable (falling back to no-cache): {e}")
-            return None
+            last_exc = e
+            if attempt < _REDIS_GET_RETRIES - 1:
+                time.sleep(0.5 * (attempt + 1))
+    _redis_down_until = time.time() + _FAIL_OPEN_COOLDOWN_SEC
+    logger.warning(f"Redis unavailable (falling back to no-cache): {last_exc}")
+    return None
 
 
 def reset_redis_client():

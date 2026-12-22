@@ -256,3 +256,88 @@ test('executeStreamPost refreshes Firebase token on retry and does not persist e
   assert.deepEqual(tokenCalls, [true, true]);
   assert.deepEqual(authHeaders, ['Bearer tok-refreshed', 'Bearer tok-retry-2']);
 });
+
+test('executeStreamPost retries 503 honoring Retry-After up to 3 attempts', async () => {
+  const sleepDelays = [];
+  const progress = [];
+  let attempts = 0;
+
+  const errResponse = () => ({
+    ok: false,
+    status: 503,
+    headers: new Headers({ 'retry-after': '5' }),
+    clone() {
+      return this;
+    },
+    async json() {
+      return { error: 'Rate limit service temporarily unavailable', retryAfter: 5 };
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      executeStreamPost({
+        apiBase: 'http://localhost:8000/api',
+        path: '/agents/repo-health/run/',
+        body: { repo: 'octo/app' },
+        opts: {
+          onProgress: (p) => progress.push(p),
+          sleepFn: async (ms) => {
+            sleepDelays.push(ms);
+          },
+        },
+        getIdToken: async () => 'tok-1',
+        isFirebaseAuth401: () => false,
+        fetchFn: async () => {
+          attempts += 1;
+          return errResponse();
+        },
+      }),
+    (err) => err.status === 503 && err.retryAfter === 5
+  );
+
+  // 1 initial attempt + 3 retries = 4 attempts, 3 sleeps of 5s each.
+  assert.equal(attempts, 4);
+  assert.deepEqual(sleepDelays, [5000, 5000, 5000]);
+  assert.ok(progress.some((p) => /retrying automatically/i.test(p.message)));
+});
+
+test('executeStreamPost recovers when 503 clears on retry', async () => {
+  let attempts = 0;
+  const res = await executeStreamPost({
+    apiBase: 'http://localhost:8000/api',
+    path: '/agents/repo-health/run/',
+    body: { repo: 'octo/app' },
+    opts: { sleepFn: async () => {} },
+    getIdToken: async () => 'tok-1',
+    isFirebaseAuth401: () => false,
+    fetchFn: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          ok: false,
+          status: 503,
+          headers: new Headers({ 'retry-after': '1' }),
+          clone() {
+            return this;
+          },
+          async json() {
+            return { retryAfter: 1 };
+          },
+        };
+      }
+      const sse = makeChunkedResponse([
+        'event: result\ndata: {"job_id":"health_1","report":{"healthSummary":"ok"}}\n\n',
+      ]);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'text/event-stream' }),
+        body: sse.body,
+      };
+    },
+  });
+
+  assert.equal(attempts, 2);
+  assert.equal(res.data.report.healthSummary, 'ok');
+});

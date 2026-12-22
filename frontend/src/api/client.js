@@ -147,6 +147,20 @@ apiClient.interceptors.response.use(
       error.message ||
       'An unexpected error occurred';
 
+    // Automatic retry for 503 Service Unavailable honoring Retry-After (max 3 attempts).
+    if (
+      status === 503 &&
+      retryAfter &&
+      error.config &&
+      !error.config._skipIntegrityRetry &&
+      (error.config._rlRetryCount || 0) < 3
+    ) {
+      const delayMs = Math.min(Math.max(Number(retryAfter), 1) * 1000, 30000);
+      error.config._rlRetryCount = (error.config._rlRetryCount || 0) + 1;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      return apiClient(error.config);
+    }
+
     const authExpired = isFirebaseAuth401(status, data.code);
     if (authExpired || data.code === 'GITHUB_TOKEN_EXPIRED' || data.code === 'GITHUB_TOKEN_MISSING') {
       clearIntegrityToken();

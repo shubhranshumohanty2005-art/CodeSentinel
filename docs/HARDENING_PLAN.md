@@ -141,6 +141,7 @@ apply_rate_limit_headers(response, result: RateLimitResult)
 
 - **`PUBLIC`, `GLOBAL`, `WEBHOOK`:** Fail-open with `logger.warning(...)` if Redis / Upstash REST is unreachable (so health/status/read routes stay available).
 - **`AUTH`, `EXPENSIVE`:** Fail-closed if Redis / Upstash REST fails (`logger.error(...)` and reject with `503 Service Unavailable` JSON when `backend='fail_closed'`, or `429` if rate limit exceeded) — never blindly allow unlimited unthrottled auth or paid/quota-limited AI traffic during a store outage.
+- **Degraded mode (`EXPENSIVE` only):** When Redis is unreachable and the caller is authenticated with a passed integrity check, a strict in-process limiter (`1` request/min per user, split across Gunicorn workers) serves the request instead of a hard `503` (`backend='degraded'`, event `rate_limit_degraded_mode`). Anonymous traffic and the `AUTH` tier remain fail-closed. Degraded state is exposed at `/api/status` → `rate_limit`.
 
 ---
 

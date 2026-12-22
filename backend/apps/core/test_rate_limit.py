@@ -28,6 +28,8 @@ from apps.core.rate_limit import (
     rateLimitResponse,
     rate_limit_response,
     reset_local_state,
+    reset_degraded_mode,
+    get_degraded_mode_state,
 )
 from apps.core.throttling import GlobalApiRateLimitMiddleware, PublicEndpointRateLimitMiddleware
 
@@ -92,9 +94,20 @@ class FakeRedisClient:
 
     def __init__(self):
         self.store: dict[str, dict[str, int]] = {}
+        self.pipeline_executions = 0
+        self.commands_executed = 0
 
     def pipeline(self, transaction: bool = True):
-        return FakeSortedSetPipeline(self.store)
+        owner = self
+
+        class _TrackingPipeline(FakeSortedSetPipeline):
+            def execute(self):
+                results = super().execute()
+                owner.pipeline_executions += 1
+                owner.commands_executed += len(results)
+                return results
+
+        return _TrackingPipeline(self.store)
 
 
 class SlidingWindowTierTests(TestCase):
@@ -301,15 +314,16 @@ class UpstashRestAndFailurePolicyTests(TestCase):
             'UPSTASH_REDIS_REST_TOKEN': 'tok',
         }
         req = self.rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.31')
+        fake_redis = FakeRedisClient()
         with patch.dict(os.environ, env, clear=True), \
              patch('apps.core.rate_limit.requests.post') as mock_post, \
-             self.assertLogs('apps.core.rate_limit', level='ERROR'):
+             patch('apps.core.redis_client.get_redis', return_value=fake_redis):
             res = enforce_rate_limit(req, 'AUTH', 'session')
 
+        # The insecure URL is never dialed; the limiter falls back to REDIS_URL.
         mock_post.assert_not_called()
-        self.assertFalse(res.allowed)
-        self.assertEqual(res.backend, 'fail_closed')
-        self.assertEqual(res.error_response.status_code, 503)
+        self.assertTrue(res.allowed)
+        self.assertEqual(res.backend, 'redis')
 
     def test_fail_open_on_public_global_webhook_when_redis_raises(self):
         env = {
@@ -348,7 +362,7 @@ class UpstashRestAndFailurePolicyTests(TestCase):
                 self.assertEqual(resp['X-RateLimit-Remaining'], '0')
                 self.assertIn('X-RateLimit-Reset', resp)
 
-        # Also verify fail-closed when Upstash REST raises a timeout
+        # Also verify fail-closed when Upstash REST raises a timeout AND Redis TCP also fails
         upstash_env = {
             **env,
             'UPSTASH_REDIS_REST_URL': 'https://demo-123.upstash.io',
@@ -356,6 +370,7 @@ class UpstashRestAndFailurePolicyTests(TestCase):
         }
         with patch.dict(os.environ, upstash_env, clear=True), \
              patch('apps.core.rate_limit.requests.post', side_effect=TimeoutError('timeout')), \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('redis down')), \
              self.assertLogs('apps.core.rate_limit', level='ERROR'):
             res_u = enforce_rate_limit(req, 'AUTH', 'upstash_timeout')
         self.assertFalse(res_u.allowed)
@@ -590,3 +605,184 @@ class RateLimitMonitoringAndCircuitBreakerTests(TestCase):
                 self.assertEqual(res_up.backend, 'redis')
         finally:
             redis_client.reset_redis_client()
+
+
+class DegradedModeTests(TestCase):
+    """Tests for Redis-outage degraded mode (local in-process limiter fallback)."""
+
+    def setUp(self):
+        reset_local_state()
+        reset_degraded_mode()
+        self.rf = RequestFactory()
+        self.fake_redis = FakeRedisClient()
+
+    def tearDown(self):
+        reset_local_state()
+        reset_degraded_mode()
+
+    def _clean_rl_env(self):
+        return {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+
+    def test_degraded_mode_allows_authenticated_user_at_strict_local_rate(self):
+        """When Redis is down, authenticated EXPENSIVE users with valid integrity pass at 1/min per worker."""
+        env = {**self._clean_rl_env(), 'REQUIRE_CLIENT_INTEGRITY': 'true'}
+        req = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.30')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0), \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('redis down')):
+            # First authenticated request with valid integrity should be allowed via degraded mode
+            res = enforce_rate_limit(
+                req, 'EXPENSIVE', 'repo_health_run', user_id='auth-user-1',
+            )
+        self.assertTrue(res.allowed, 'Degraded mode should allow first authenticated request')
+        self.assertEqual(res.backend, 'degraded')
+        self.assertEqual(res.error_response, None)
+
+    def test_degraded_mode_blocks_second_authenticated_request_within_window(self):
+        """Second authenticated request within the 60s degraded window should be blocked."""
+        env = {**self._clean_rl_env(), 'REQUIRE_CLIENT_INTEGRITY': 'true'}
+        req = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.31')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0), \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('redis down')):
+            self.assertTrue(enforce_rate_limit(req, 'EXPENSIVE', 'repo_health_run', user_id='auth-user-2').allowed)
+            res2 = enforce_rate_limit(req, 'EXPENSIVE', 'repo_health_run', user_id='auth-user-2')
+        self.assertFalse(res2.allowed, 'Degraded mode should block second request within window')
+        self.assertEqual(res2.backend, 'degraded')
+        self.assertEqual(res2.error_response.status_code, 503)
+        self.assertGreater(res2.retry_after, 0)
+
+    def test_degraded_mode_blocks_anonymous_requests(self):
+        """Anonymous (no user_id) EXPENSIVE requests should still be fail-closed (503) when Redis is down."""
+        env = {**self._clean_rl_env(), 'REQUIRE_CLIENT_INTEGRITY': 'true'}
+        req = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.32')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0), \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('redis down')):
+            res = enforce_rate_limit(req, 'EXPENSIVE', 'repo_health_run')
+        self.assertFalse(res.allowed, 'Anonymous EXPENSIVE must fail closed when Redis is down')
+        self.assertEqual(res.backend, 'fail_closed')
+        self.assertEqual(res.error_response.status_code, 503)
+        self.assertEqual(res.error_response['Retry-After'], '5')
+
+    def test_degraded_mode_blocks_auth_tier(self):
+        """AUTH tier must remain fail-closed (503) when Redis is down, no degraded fallback."""
+        env = {**self._clean_rl_env()}
+        req = self.rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.33')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0), \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('redis down')):
+            res = enforce_rate_limit(req, 'AUTH', 'session')
+        self.assertFalse(res.allowed, 'AUTH tier must fail closed when Redis is down')
+        self.assertEqual(res.backend, 'fail_closed')
+        self.assertEqual(res.error_response.status_code, 503)
+
+    def test_recovery_when_redis_returns(self):
+        """After Redis returns, rate limiting resumes normally through Redis (not degraded)."""
+        env = {**self._clean_rl_env()}
+        req = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.34')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0), \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('redis down')):
+            res_down = enforce_rate_limit(
+                req, 'EXPENSIVE', 'repo_health_run', user_id='auth-user-3',
+            )
+        self.assertEqual(res_down.backend, 'degraded')
+
+        # Redis comes back
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000010.0), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis):
+            res_up = enforce_rate_limit(
+                req, 'EXPENSIVE', 'repo_health_run', user_id='auth-user-3',
+            )
+        self.assertTrue(res_up.allowed, 'Redis recovery should allow via normal Redis path')
+        self.assertEqual(res_up.backend, 'redis')
+
+    def test_degraded_mode_state_exposed(self):
+        """get_degraded_mode_state() returns active/counter/tracked_users without secrets."""
+        reset_degraded_mode()
+        state = get_degraded_mode_state()
+        self.assertIn('active', state)
+        self.assertIn('degraded_mode_requests', state)
+        self.assertIn('tracked_users', state)
+        self.assertFalse(state['active'])
+
+
+class CombinedPipelineTests(TestCase):
+    """Tests for the combined EXPENSIVE pipeline (reduced Redis round trips)."""
+
+    def setUp(self):
+        reset_local_state()
+        reset_degraded_mode()
+        self.rf = RequestFactory()
+        self.fake_redis = FakeRedisClient()
+
+    def tearDown(self):
+        reset_local_state()
+        reset_degraded_mode()
+
+    def _clean_rl_env(self):
+        return {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+
+    def test_expensive_request_uses_one_pipeline_round_trip(self):
+        """EXPENSIVE tier uses a single pipeline covering window + daily + global (3 round trips → 1)."""
+        env = {
+            **self._clean_rl_env(),
+            'RL_EXPENSIVE_PER_MIN': '10',
+            'RL_EXPENSIVE_GLOBAL_PER_MIN': '5',
+        }
+        req = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.40')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
+            res = enforce_rate_limit(req, 'EXPENSIVE', 'repo_health_run', user_id='pipeline-user')
+        self.assertTrue(res.allowed)
+        self.assertEqual(res.backend, 'redis')
+        self.assertEqual(res.limit, 10)
+        # One round trip, 12 commands (4 per check × 3 checks) instead of 3 pipelines / 12 commands
+        # spread over three round trips.
+        self.assertEqual(self.fake_redis.pipeline_executions, 1)
+        self.assertEqual(self.fake_redis.commands_executed, 12)
+
+    def test_upstash_rest_failure_falls_back_to_redis_url(self):
+        """When Upstash REST creds are set but REST fails, the REDIS_URL pool still enforces limits."""
+        env = {
+            **self._clean_rl_env(),
+            'UPSTASH_REDIS_REST_URL': 'https://demo-123.upstash.io',
+            'UPSTASH_REDIS_REST_TOKEN': 'expired-token',
+            'RL_EXPENSIVE_PER_MIN': '5',
+            'RL_EXPENSIVE_GLOBAL_PER_MIN': '5',
+        }
+        req = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.43')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.rate_limit.requests.post', side_effect=ConnectionError('rest unreachable')), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
+            res = enforce_rate_limit(req, 'EXPENSIVE', 'repo_health_run', user_id='fallback-user')
+        self.assertTrue(res.allowed, 'REDIS_URL fallback should enforce the limit instead of failing closed')
+        self.assertEqual(res.backend, 'redis')
+
+    def test_expensive_global_circuit_breaker_503(self):
+        """Global expensive cap returns 503 with Retry-After via combined pipeline."""
+        env = {
+            **self._clean_rl_env(),
+            'RL_EXPENSIVE_PER_MIN': '100',
+            'RL_EXPENSIVE_GLOBAL_PER_MIN': '1',
+        }
+        req1 = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.41')
+        req2 = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.42')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
+            self.assertTrue(enforce_rate_limit(req1, 'EXPENSIVE', 'repo_health_run', user_id='gcb-user-1').allowed)
+            blocked = enforce_rate_limit(req2, 'EXPENSIVE', 'repo_health_run', user_id='gcb-user-2')
+        self.assertFalse(blocked.allowed)
+        self.assertEqual(blocked.error_response.status_code, 503)
+        self.assertIn('Retry-After', blocked.error_response)
