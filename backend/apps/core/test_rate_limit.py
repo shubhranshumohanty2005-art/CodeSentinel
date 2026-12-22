@@ -38,10 +38,11 @@ SETTINGS_PATH = Path(__file__).resolve().parents[2] / 'codesentinel' / 'settings
 
 
 class FakeSortedSetPipeline:
-    """In-memory Redis sorted-set pipeline simulating ZREMRANGEBYSCORE/ZADD/ZCARD/PEXPIRE."""
+    """In-memory Redis sorted-set pipeline simulating ZREMRANGEBYSCORE/ZADD/ZCARD/PEXPIRE/INCRBY/EXPIRE."""
 
-    def __init__(self, store: dict[str, dict[str, int]]):
+    def __init__(self, store: dict[str, dict[str, int]], counters: dict[str, int] | None = None):
         self._store = store
+        self._counters = counters if counters is not None else {}
         self._ops: list[tuple] = []
 
     def zremrangebyscore(self, key: str, min_score, max_score):
@@ -58,6 +59,14 @@ class FakeSortedSetPipeline:
 
     def pexpire(self, key: str, ttl_ms: int):
         self._ops.append(('pexpire', key, ttl_ms))
+        return self
+
+    def incrby(self, key: str, amount: int):
+        self._ops.append(('incrby', key, amount))
+        return self
+
+    def expire(self, key: str, ttl: int):
+        self._ops.append(('expire', key, ttl))
         return self
 
     def execute(self):
@@ -86,6 +95,12 @@ class FakeSortedSetPipeline:
                 results.append(len(self._store.get(key, {})))
             elif name == 'pexpire':
                 results.append(1)
+            elif name == 'incrby':
+                _, key, amount = op
+                self._counters[key] = self._counters.get(key, 0) + int(amount)
+                results.append(self._counters[key])
+            elif name == 'expire':
+                results.append(1)
         self._ops.clear()
         return results
 
@@ -95,8 +110,16 @@ class FakeRedisClient:
 
     def __init__(self):
         self.store: dict[str, dict[str, int]] = {}
+        self.counters: dict[str, int] = {}
         self.pipeline_executions = 0
         self.commands_executed = 0
+        self.mget_calls = 0
+        self.mget_keys: list[list[str]] = []
+
+    def mget(self, keys):
+        self.mget_calls += 1
+        self.mget_keys.append(list(keys))
+        return [None for _ in keys]
 
     def pipeline(self, transaction: bool = True):
         owner = self
@@ -108,7 +131,7 @@ class FakeRedisClient:
                 owner.commands_executed += len(results)
                 return results
 
-        return _TrackingPipeline(self.store)
+        return _TrackingPipeline(self.store, self.counters)
 
 
 class SlidingWindowTierTests(TestCase):
@@ -151,17 +174,21 @@ class SlidingWindowTierTests(TestCase):
             get_tier_config('UNKNOWN_TIER')
 
     def test_all_five_tiers_enforce_exact_default_limits_and_429_shape(self):
-        cases = [
-            ('GLOBAL', 100, '198.51.100.1'),
+        # AUTH / EXPENSIVE / WEBHOOK stay on the Redis sliding window.
+        redis_cases = [
             ('AUTH', 5, '198.51.100.2'),
             ('EXPENSIVE', 8, '198.51.100.3'),
-            ('PUBLIC', 60, '198.51.100.4'),
             ('WEBHOOK', 30, '198.51.100.5'),
+        ]
+        # PUBLIC / GLOBAL are enforced in-process (limit split across 2 workers).
+        in_process_cases = [
+            ('GLOBAL', 100, '198.51.100.1'),
+            ('PUBLIC', 60, '198.51.100.4'),
         ]
         with patch.dict(os.environ, self._clean_rl_env(), clear=True), \
              patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
              patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
-            for tier, expected_limit, ip in cases:
+            for tier, expected_limit, ip in redis_cases:
                 req = self.rf.post('/api/test/', REMOTE_ADDR=ip)
                 for idx in range(expected_limit):
                     res = enforce_rate_limit(req, tier, key_prefix=f't_{tier.lower()}')
@@ -185,6 +212,23 @@ class SlidingWindowTierTests(TestCase):
                 self.assertEqual(resp['X-RateLimit-Limit'], str(expected_limit))
                 self.assertEqual(resp['X-RateLimit-Remaining'], '0')
                 self.assertEqual(resp['X-RateLimit-Reset'], str(blocked.reset))
+
+            for tier, expected_limit, ip in in_process_cases:
+                req = self.rf.post('/api/test/', REMOTE_ADDR=ip)
+                worker_limit = expected_limit // 2  # limit split across 2 Gunicorn workers
+                for idx in range(worker_limit):
+                    res = enforce_rate_limit(req, tier, key_prefix=f't_{tier.lower()}')
+                    self.assertTrue(res.allowed, f'{tier} blocked early at request {idx + 1}')
+                    self.assertEqual(res.backend, 'in_process')
+                    self.assertEqual(res.limit, expected_limit)
+                    self.assertEqual(res.remaining, worker_limit - (idx + 1))
+                    self.assertIsNone(res.error_response)
+
+                blocked = enforce_rate_limit(req, tier, key_prefix=f't_{tier.lower()}')
+                self.assertFalse(blocked.allowed, f'{tier} failed to block at {worker_limit + 1}')
+                self.assertEqual(blocked.remaining, 0)
+                self.assertGreaterEqual(blocked.retry_after, 1)
+                self.assertEqual(blocked.error_response.status_code, 429)
 
     def test_sliding_window_expires_old_entries(self):
         req = self.rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.55')
@@ -282,22 +326,23 @@ class UpstashRestAndFailurePolicyTests(TestCase):
             {'result': 1},
             {'result': 3},
             {'result': 1},
+            {'result': 1},
+            {'result': 5},
         ]
         env = {
             **{k: v for k, v in os.environ.items() if not k.startswith('RL_')},
             'UPSTASH_REDIS_REST_URL': 'https://demo-123.upstash.io/',
             'UPSTASH_REDIS_REST_TOKEN': 'upstash-test-token',
-            'RL_PUBLIC_PER_MIN': '10',
         }
-        req = self.rf.get('/api/status', REMOTE_ADDR='198.51.100.30')
+        req = self.rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.30')
 
         with patch.dict(os.environ, env, clear=True), \
              patch('apps.core.rate_limit.requests.post', return_value=mock_resp) as mock_post:
-            result = enforce_rate_limit(req, 'PUBLIC', 'status')
+            result = enforce_rate_limit(req, 'AUTH', 'session')
 
         self.assertTrue(result.allowed)
         self.assertEqual(result.backend, 'upstash_rest')
-        self.assertEqual(result.remaining, 7)
+        self.assertEqual(result.remaining, 2)
         mock_post.assert_called_once()
         args, kwargs = mock_post.call_args
         self.assertEqual(args[0], 'https://demo-123.upstash.io/pipeline')
@@ -306,7 +351,10 @@ class UpstashRestAndFailurePolicyTests(TestCase):
         self.assertEqual(kwargs['allow_redirects'], False)
         self.assertEqual(kwargs['headers']['Authorization'], 'Bearer upstash-test-token')
         commands = kwargs['json']
-        self.assertEqual([cmd[0] for cmd in commands], ['ZREMRANGEBYSCORE', 'ZADD', 'ZCARD', 'PEXPIRE'])
+        self.assertEqual(
+            [cmd[0] for cmd in commands],
+            ['ZREMRANGEBYSCORE', 'ZADD', 'ZCARD', 'PEXPIRE', 'EXPIRE', 'INCRBY'],
+        )
 
     def test_upstash_rejects_insecure_http_url(self):
         env = {
@@ -334,12 +382,18 @@ class UpstashRestAndFailurePolicyTests(TestCase):
         req = self.rf.get('/api/repos', REMOTE_ADDR='198.51.100.40')
         with patch.dict(os.environ, env, clear=True), \
              patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('redis down')):
-            for tier in ('PUBLIC', 'GLOBAL', 'WEBHOOK'):
-                with self.assertLogs('apps.core.rate_limit', level='WARNING'):
-                    res = enforce_rate_limit(req, tier, f'open_{tier.lower()}')
-                self.assertTrue(res.allowed, f'{tier} must fail open')
-                self.assertEqual(res.backend, 'fail_open')
+            # PUBLIC/GLOBAL are in-process now: Redis is not consulted at all.
+            for tier in ('PUBLIC', 'GLOBAL'):
+                res = enforce_rate_limit(req, tier, f'open_{tier.lower()}')
+                self.assertTrue(res.allowed, f'{tier} must stay available')
+                self.assertEqual(res.backend, 'in_process')
                 self.assertIsNone(res.error_response)
+            # WEBHOOK remains a fail-open Redis tier.
+            with self.assertLogs('apps.core.rate_limit', level='WARNING'):
+                res = enforce_rate_limit(req, 'WEBHOOK', 'open_webhook')
+            self.assertTrue(res.allowed)
+            self.assertEqual(res.backend, 'fail_open')
+            self.assertIsNone(res.error_response)
 
     def test_fail_closed_503_on_auth_and_expensive_when_store_raises(self):
         env = {
@@ -572,7 +626,7 @@ class RateLimitMonitoringAndCircuitBreakerTests(TestCase):
         with patch.dict(os.environ, self._clean_rl_env(), clear=True), \
              patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('down')):
             with self.assertLogs('apps.core.rate_limit', level='WARNING') as cm_open:
-                res_open = enforce_rate_limit(req, 'PUBLIC', 'status')
+                res_open = enforce_rate_limit(req, 'WEBHOOK', 'webhook')
             with self.assertLogs('apps.core.rate_limit', level='ERROR') as cm_closed:
                 res_closed = enforce_rate_limit(req, 'AUTH', 'login')
 
@@ -591,7 +645,7 @@ class RateLimitMonitoringAndCircuitBreakerTests(TestCase):
                 redis_client._trip_fail_open(ConnectionError('sleeping'))
             with patch('apps.core.rate_limit.time.time', return_value=1700002000.0):
                 res_down = enforce_rate_limit(
-                    self.rf.get('/api/status', REMOTE_ADDR='198.51.100.220'), 'PUBLIC', 'status'
+                    self.rf.get('/api/status', REMOTE_ADDR='198.51.100.220'), 'WEBHOOK', 'webhook'
                 )
                 self.assertEqual(res_down.backend, 'fail_open')
 
@@ -600,7 +654,7 @@ class RateLimitMonitoringAndCircuitBreakerTests(TestCase):
             with patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
                  patch('apps.core.rate_limit.time.time', return_value=1700002010.0):
                 res_up = enforce_rate_limit(
-                    self.rf.get('/api/status', REMOTE_ADDR='198.51.100.220'), 'PUBLIC', 'status'
+                    self.rf.get('/api/status', REMOTE_ADDR='198.51.100.220'), 'WEBHOOK', 'webhook'
                 )
                 self.assertTrue(res_up.allowed)
                 self.assertEqual(res_up.backend, 'redis')
@@ -732,8 +786,8 @@ class CombinedPipelineTests(TestCase):
             if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
         }
 
-    def test_expensive_allowed_request_uses_two_pipelines_twelve_commands(self):
-        """Allowed EXPENSIVE: window pipeline + (daily+global) pipeline = 12 commands, 2 round trips."""
+    def test_expensive_allowed_request_uses_two_pipelines_fifteen_commands(self):
+        """Allowed EXPENSIVE: window pipeline + (daily+global) pipeline = 15 commands, 2 round trips."""
         env = {
             **self._clean_rl_env(),
             'RL_EXPENSIVE_PER_MIN': '10',
@@ -747,12 +801,13 @@ class CombinedPipelineTests(TestCase):
         self.assertTrue(res.allowed)
         self.assertEqual(res.backend, 'redis')
         self.assertEqual(res.limit, 10)
-        # Phase 1 window (4) + phase 2 daily/global (8) = 12 commands over 2 round trips.
+        # Phase 1: 4 window + EXPIRE(budget, once/day) + INCRBY = 6.
+        # Phase 2: 8 daily/global + INCRBY = 9. Total 15 commands over 2 round trips.
         self.assertEqual(self.fake_redis.pipeline_executions, 2)
-        self.assertEqual(self.fake_redis.commands_executed, 12)
+        self.assertEqual(self.fake_redis.commands_executed, 15)
 
     def test_expensive_denied_request_stops_after_window_pipeline(self):
-        """Denied EXPENSIVE: only the 4-command window pipeline runs; no daily/global writes."""
+        """Denied EXPENSIVE: only the window pipeline runs; no daily/global writes."""
         env = {**self._clean_rl_env(), 'RL_EXPENSIVE_PER_MIN': '1'}
         req = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.44')
         with patch.dict(os.environ, env, clear=True), \
@@ -764,9 +819,9 @@ class CombinedPipelineTests(TestCase):
             blocked = enforce_rate_limit(req, 'EXPENSIVE', 'repo_health_run', user_id='denied-user')
         self.assertFalse(blocked.allowed)
         self.assertEqual(blocked.error_response.status_code, 429)
-        # Window pipeline (4) + abuse counter (4); no daily-cap or global-breaker writes.
+        # Window pipeline (4 + INCRBY) + abuse counter (4); no daily-cap or global-breaker writes.
         self.assertEqual(self.fake_redis.pipeline_executions, 2)
-        self.assertEqual(self.fake_redis.commands_executed, 8)
+        self.assertEqual(self.fake_redis.commands_executed, 9)
         # The daily/global keys were never touched by the denied request.
         daily_keys = [k for k in self.fake_redis.store if k.startswith('rl:expensive_daily')]
         self.assertEqual(len(daily_keys), 1)
@@ -930,3 +985,105 @@ class StoreErrorDiagnosticsTests(TestCase):
         self.assertEqual(rec.store_command, 'zset_pipeline')
         self.assertNotIn('leak-me', rec.getMessage())
         self.assertNotIn('upstash.io', rec.getMessage())
+
+
+class InProcessAndBudgetTests(TestCase):
+    """PUBLIC/GLOBAL run in process; the Redis budget drives warning/critical modes."""
+
+    def setUp(self):
+        reset_local_state()
+        self.rf = RequestFactory()
+        self.fake_redis = FakeRedisClient()
+
+    def tearDown(self):
+        reset_local_state()
+
+    def _clean_rl_env(self):
+        return {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+
+    def test_public_and_global_use_no_redis_until_the_20th_request(self):
+        env = {**self._clean_rl_env(), 'RL_PUBLIC_PER_MIN': '100', 'GUNICORN_WORKERS': '1'}
+        req = self.rf.get('/api/status', REMOTE_ADDR='198.51.100.60')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
+            for _ in range(19):
+                res = enforce_rate_limit(req, 'PUBLIC', 'status')
+                self.assertTrue(res.allowed)
+                self.assertEqual(res.backend, 'in_process')
+            self.assertEqual(self.fake_redis.pipeline_executions, 0)
+            # 20th request performs exactly one shared sync pipeline.
+            enforce_rate_limit(req, 'PUBLIC', 'status')
+            self.assertEqual(self.fake_redis.pipeline_executions, 1)
+
+            global_req = self.rf.get('/api/repos', REMOTE_ADDR='198.51.100.61')
+            res_global = enforce_rate_limit(global_req, 'GLOBAL', 'global_api')
+            self.assertTrue(res_global.allowed)
+            self.assertEqual(res_global.backend, 'in_process')
+
+    def test_budget_warning_switches_cheap_tiers_to_local_only(self):
+        from apps.core.rate_limit import _note_budget_spend, get_redis_budget_state
+
+        env = {**self._clean_rl_env(), 'RL_PUBLIC_PER_MIN': '100', 'RL_REDIS_DAILY_BUDGET': '100'}
+        req = self.rf.get('/api/status', REMOTE_ADDR='198.51.100.62')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
+            with self.assertLogs('apps.core.rate_limit', level='WARNING') as cm:
+                _note_budget_spend(70)
+            events = [getattr(r, 'event', None) for r in cm.records]
+            self.assertIn('rate_limit_budget_warning', events)
+            state = get_redis_budget_state()
+            self.assertEqual(state['mode'], 'warning')
+            self.assertEqual(state['percent'], 70.0)
+
+            # In warning mode the every-20th-request Redis sync is skipped.
+            for _ in range(20):
+                enforce_rate_limit(req, 'PUBLIC', 'status')
+            self.assertEqual(self.fake_redis.pipeline_executions, 0)
+
+    def test_budget_critical_serves_authenticated_expensive_via_degraded(self):
+        from apps.core.rate_limit import _note_budget_spend, get_redis_budget_state
+
+        env = {**self._clean_rl_env(), 'RL_REDIS_DAILY_BUDGET': '100'}
+        req = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.63')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0), \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('down')):
+            _note_budget_spend(90)
+            self.assertEqual(get_redis_budget_state()['mode'], 'critical')
+            res = enforce_rate_limit(req, 'EXPENSIVE', 'repo_health_run', user_id='budget-user')
+        self.assertTrue(res.allowed, 'Authenticated EXPENSIVE must be served (degraded), not 503, at 90%')
+        self.assertEqual(res.backend, 'degraded')
+
+    def test_clone_ban_negative_cache_and_trusted_uid_only_lookup(self):
+        from apps.core.rate_limit import is_clone_banned
+
+        with patch('apps.core.redis_client.get_redis', return_value=self.fake_redis):
+            self.assertFalse(is_clone_banned('203.0.113.9', 'user-1', trusted=True))
+            self.assertEqual(self.fake_redis.mget_calls, 1)
+            # Trusted actor only checks the UID ban key, never the IP key.
+            self.assertEqual(len(self.fake_redis.mget_keys[0]), 1)
+            self.assertTrue(self.fake_redis.mget_keys[0][0].startswith('rl:clone_ban:'))
+
+            # Cached "not banned" avoids the lookup for 60 seconds.
+            self.assertFalse(is_clone_banned('203.0.113.9', 'user-1', trusted=True))
+            self.assertEqual(self.fake_redis.mget_calls, 1)
+
+            # After the 60s cache TTL the lookup happens again.
+            with patch('apps.core.rate_limit.time.time', return_value=__import__('time').time() + 61):
+                self.assertFalse(is_clone_banned('203.0.113.9', 'user-1', trusted=True))
+            self.assertEqual(self.fake_redis.mget_calls, 2)
+
+    def test_status_object_exposes_budget_without_secrets(self):
+        from apps.core.rate_limit import get_degraded_mode_state
+
+        state = get_degraded_mode_state()
+        self.assertIn('redis_budget', state)
+        self.assertEqual(
+            set(state['redis_budget'].keys()),
+            {'budget', 'used', 'percent', 'mode'},
+        )

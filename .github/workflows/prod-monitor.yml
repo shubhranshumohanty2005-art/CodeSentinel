@@ -187,12 +187,18 @@ jobs:
               )
 
           results = []
-          for label, check_fn in [
+          # Deep health (Redis + Firebase) costs Redis commands: run it at most
+          # once every 6 hours (the workflow runs every 30 minutes).
+          now_utc = datetime.now(timezone.utc)
+          run_deep_health = now_utc.hour % 6 == 0 and now_utc.minute < 30
+          checks = [
               ("Frontend (Vercel + assets + /status)", check_frontend),
               ("Backend /api/health", check_backend_health),
-              ("Backend /api/health?deep=true", check_backend_deep_health),
-              ("Backend /api/status", check_backend_status),
-          ]:
+          ]
+          if run_deep_health:
+              checks.append(("Backend /api/health?deep=true", check_backend_deep_health))
+          checks.append(("Backend /api/status", check_backend_status))
+          for label, check_fn in checks:
               ok, info = with_retries(label, check_fn)
               results.append((label, ok, info))
 

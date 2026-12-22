@@ -158,6 +158,14 @@ class _FakePipeline:
         self._ops.append(('pexpire', key, ms))
         return self
 
+    def incrby(self, key, amount):
+        self._ops.append(('incrby', key, amount))
+        return self
+
+    def expire(self, key, ttl):
+        self._ops.append(('expire', key, ttl))
+        return self
+
     def execute(self):
         results = []
         for op in self._ops:
@@ -181,6 +189,8 @@ class _FakePipeline:
             elif kind == 'zcard':
                 z = self._store.get(op[1], {})
                 results.append(len(z) if isinstance(z, dict) else 0)
+            elif kind == 'incrby':
+                results.append(op[2])
             else:
                 results.append(True)
         self._ops.clear()

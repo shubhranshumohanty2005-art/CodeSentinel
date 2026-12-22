@@ -62,6 +62,14 @@ class _FakePipeline:
         self._ops.append(('pexpire', key, ttl_ms))
         return self
 
+    def incrby(self, key: str, amount: int):
+        self._ops.append(('incrby', key, amount))
+        return self
+
+    def expire(self, key: str, ttl: int):
+        self._ops.append(('expire', key, ttl))
+        return self
+
     def execute(self):
         results = []
         for op in self._ops:
@@ -84,6 +92,12 @@ class _FakePipeline:
                 _, key = op
                 results.append(len(self._zsets.get(key, {})))
             elif name == 'pexpire':
+                results.append(1)
+            elif name == 'incrby':
+                _, key, amount = op
+                self._zsets.setdefault(key, {})
+                results.append(amount)
+            elif name == 'expire':
                 results.append(1)
         self._ops.clear()
         return results
@@ -477,8 +491,13 @@ class HoneypotTests(TestCase):
         )
 
         # Verify all 6 routes are wired and return generic 404 (never revealing honeypot)
+        from apps.core.rate_limit import reset_clone_ban_cache
+
         for path in decoy_paths:
             local_redis = FakeRedis()
+            # Each route is checked in isolation: drop the in-process ban cache so the
+            # previous probe's ban does not short-circuit this one with a 403.
+            reset_clone_ban_cache()
             with patch('apps.core.redis_client.get_redis', return_value=local_redis), \
                  self.assertLogs('apps.core.honeypot_views', level='WARNING') as cm:
                 resp = self.client.get(path, REMOTE_ADDR=attacker_ip)

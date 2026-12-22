@@ -351,11 +351,14 @@ class _AtomicFixedWindowCounter:
     """
     _fallback_lock = threading.Lock()
     _fallback_counters = {}  # key -> (expires_at, count)
+    _local_first_calls = 0
+    _LOCAL_FIRST_SYNC_EVERY = 20
 
     @classmethod
     def clear(cls):
         with cls._fallback_lock:
             cls._fallback_counters.clear()
+            cls._local_first_calls = 0
 
     @classmethod
     def _prune_locked(cls, now):
@@ -393,10 +396,14 @@ class _AtomicFixedWindowCounter:
         default_rate='10/min',
         *,
         divide_fallback_by_workers=False,
+        local_first=False,
     ):
         """
         Enforce an atomic fixed-window count via Django's default_cache (add + incr),
         returning `(allowed, wait_sec, effective_limit, remaining, reset_epoch)`.
+
+        With `local_first=True` the counter is enforced in process and Redis is only
+        synced every 20th call, so cheap public endpoints cost no Redis commands.
         """
         try:
             num_str, period = (rate_str or default_rate).split('/', 1)
@@ -416,6 +423,21 @@ class _AtomicFixedWindowCounter:
         wait_sec = max(1, int(bucket_end - now))
         bucket_key = f'throttle:{scope}:{ident}:{bucket}'
 
+        if local_first:
+            with cls._fallback_lock:
+                cls._local_first_calls += 1
+                call_no = cls._local_first_calls
+            result = cls._fallback_allow(
+                bucket_key, _get_fallback_worker_limit(limit), duration, now
+            )
+            if call_no % cls._LOCAL_FIRST_SYNC_EVERY == 0:
+                try:
+                    default_cache.add(bucket_key, 0, timeout=duration + 5)
+                    default_cache.incr(bucket_key)
+                except Exception as exc:
+                    logger.debug('Local-first Redis sync failed (scope=%s): %s', scope, type(exc).__name__)
+            return result
+
         try:
             default_cache.add(bucket_key, 0, timeout=duration + 5)
             try:
@@ -431,12 +453,13 @@ class _AtomicFixedWindowCounter:
             return cls._fallback_allow(bucket_key, fallback_limit, duration, now)
 
     @classmethod
-    def allow(cls, scope, ident, rate_str, default_rate='10/min'):
+    def allow(cls, scope, ident, rate_str, default_rate='10/min', *, local_first=False):
         allowed, wait_sec, _limit, _remaining, _reset = cls.allow_with_meta(
             scope,
             ident,
             rate_str,
             default_rate=default_rate,
+            local_first=local_first,
         )
         return allowed, wait_sec
 
@@ -583,6 +606,7 @@ class PublicEndpointRateLimitMiddleware:
                     client_ip,
                     rate,
                     default_rate='30/min',
+                    local_first=True,
                 )
                 if not allowed:
                     csp_limit, _ = self._parse_rate_limit(rate, '30/min')
@@ -599,6 +623,7 @@ class PublicEndpointRateLimitMiddleware:
                             rate,
                             default_rate='60/min',
                             divide_fallback_by_workers=True,
+                            local_first=True,
                         )
                     )
                     if not allowed:
@@ -619,10 +644,17 @@ class PublicEndpointRateLimitMiddleware:
                     return self.get_response(request)
 
             try:
-                throttle = _PublicEndpointIPThrottle(scope, rate)
-                if not throttle.allow_request(request, None):
-                    wait_sec = max(1, int(throttle.wait() or 60))
-                    pub_limit, _ = self._parse_rate_limit(rate, '60/min')
+                client_ip = self._get_client_ip(request)
+                allowed, wait_sec, pub_limit, _remaining, _reset = (
+                    _AtomicFixedWindowCounter.allow_with_meta(
+                        scope,
+                        client_ip,
+                        rate,
+                        default_rate='60/min',
+                        local_first=True,
+                    )
+                )
+                if not allowed:
                     return self._rate_limit_response(wait_sec, limit=pub_limit, remaining=0)
             except Exception as exc:
                 logger.warning('Public rate limit check failed open (scope=%s): %s', scope, type(exc).__name__)
