@@ -732,8 +732,8 @@ class CombinedPipelineTests(TestCase):
             if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
         }
 
-    def test_expensive_request_uses_one_pipeline_round_trip(self):
-        """EXPENSIVE tier uses a single pipeline covering window + daily + global (3 round trips → 1)."""
+    def test_expensive_allowed_request_uses_two_pipelines_twelve_commands(self):
+        """Allowed EXPENSIVE: window pipeline + (daily+global) pipeline = 12 commands, 2 round trips."""
         env = {
             **self._clean_rl_env(),
             'RL_EXPENSIVE_PER_MIN': '10',
@@ -747,10 +747,31 @@ class CombinedPipelineTests(TestCase):
         self.assertTrue(res.allowed)
         self.assertEqual(res.backend, 'redis')
         self.assertEqual(res.limit, 10)
-        # One round trip, 12 commands (4 per check × 3 checks) instead of 3 pipelines / 12 commands
-        # spread over three round trips.
-        self.assertEqual(self.fake_redis.pipeline_executions, 1)
+        # Phase 1 window (4) + phase 2 daily/global (8) = 12 commands over 2 round trips.
+        self.assertEqual(self.fake_redis.pipeline_executions, 2)
         self.assertEqual(self.fake_redis.commands_executed, 12)
+
+    def test_expensive_denied_request_stops_after_window_pipeline(self):
+        """Denied EXPENSIVE: only the 4-command window pipeline runs; no daily/global writes."""
+        env = {**self._clean_rl_env(), 'RL_EXPENSIVE_PER_MIN': '1'}
+        req = self.rf.post('/api/agents/repo-health/run/', REMOTE_ADDR='198.51.100.44')
+        with patch.dict(os.environ, env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=self.fake_redis), \
+             patch('apps.core.rate_limit.time.time', return_value=1700000000.0):
+            self.assertTrue(enforce_rate_limit(req, 'EXPENSIVE', 'repo_health_run', user_id='denied-user').allowed)
+            self.fake_redis.pipeline_executions = 0
+            self.fake_redis.commands_executed = 0
+            blocked = enforce_rate_limit(req, 'EXPENSIVE', 'repo_health_run', user_id='denied-user')
+        self.assertFalse(blocked.allowed)
+        self.assertEqual(blocked.error_response.status_code, 429)
+        # Window pipeline (4) + abuse counter (4); no daily-cap or global-breaker writes.
+        self.assertEqual(self.fake_redis.pipeline_executions, 2)
+        self.assertEqual(self.fake_redis.commands_executed, 8)
+        # The daily/global keys were never touched by the denied request.
+        daily_keys = [k for k in self.fake_redis.store if k.startswith('rl:expensive_daily')]
+        self.assertEqual(len(daily_keys), 1)
+        daily_count = len(self.fake_redis.store[daily_keys[0]])
+        self.assertEqual(daily_count, 1)  # only the allowed request wrote it
 
     def test_upstash_rest_failure_falls_back_to_redis_url(self):
         """When Upstash REST creds are set but REST fails, the REDIS_URL pool still enforces limits."""

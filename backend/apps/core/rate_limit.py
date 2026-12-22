@@ -451,24 +451,19 @@ def _check_window(key: str, limit: int, window_seconds: int, now: float) -> tupl
         raise
 
 
-def _check_expensive_windows_combined(
-    window_key: str,
-    window_limit: int,
-    window_seconds: int,
-    daily_key: str | None,
-    daily_limit: int | None,
-    daily_window_seconds: int | None,
-    global_key: str,
-    global_limit: int,
-    now: float,
-) -> tuple[bool, int, int, int, str, dict[str, int] | None]:
-    """
-    Run all three EXPENSIVE sliding-window checks (per-user window, daily cap,
-    global circuit breaker) in a single Redis pipeline round trip.
+_WINDOW_COUNTER_TTL_SECONDS = 300
+_DAILY_COUNTER_TTL_SECONDS = 48 * 3600
 
-    Returns (allowed, remaining, reset, retry_after, backend, counts) where
-    counts is a dict with the raw ZCARD values for debugging. When not allowed,
-    the first failing check determines the response.
+
+def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tuple[list[int], str]:
+    """
+    Run sliding-window increments for several keys in ONE Redis round trip.
+
+    `checks` holds `(key, window_seconds, ttl_seconds)` tuples. Each check issues
+    ZREMRANGEBYSCORE + ZADD + ZCARD + PEXPIRE, and the returned list holds the
+    post-increment ZCARD count per check in the same order.
+
+    Returns `(counts, backend)` where backend is 'upstash_rest' or 'redis'.
     """
     upstash = _get_upstash_credentials()
     if upstash is not None:
@@ -478,62 +473,21 @@ def _check_expensive_windows_combined(
             # Bad REST URL is a config error, not a transient one: go straight to REDIS_URL.
             logger.warning('Invalid UPSTASH_REDIS_REST_URL (%s); using REDIS_URL only', cfg_exc)
             upstash = None
-    last_exc: Exception | None = None
+
     now_ms = int(now * 1000)
-    ttl_ms = (window_seconds + 1) * 1000
+    last_exc: Exception | None = None
 
-    def build_pipe(pipe):
-        # Per-user sliding window
-        ws = now_ms - window_seconds * 1000
-        member = f'{now_ms}:{uuid.uuid4().hex[:12]}'
-        pipe.zremrangebyscore(window_key, '-inf', ws)
-        pipe.zadd(window_key, {member: now_ms})
-        pipe.zcard(window_key)
-        pipe.pexpire(window_key, ttl_ms)
-
-        # Daily user cap (window until ~midnight)
-        if daily_key is not None and daily_limit is not None and daily_window_seconds is not None:
-            dw = now_ms - daily_window_seconds * 1000
-            dmember = f'{now_ms}:{uuid.uuid4().hex[:12]}'
-            pipe.zremrangebyscore(daily_key, '-inf', dw)
-            pipe.zadd(daily_key, {dmember: now_ms})
-            pipe.zcard(daily_key)
-            pipe.pexpire(daily_key, (daily_window_seconds + 1) * 1000)
-
-        # Global circuit breaker (60s)
-        gs = now_ms - 60 * 1000
-        gmember = f'{now_ms}:{uuid.uuid4().hex[:12]}'
-        pipe.zremrangebyscore(global_key, '-inf', gs)
-        pipe.zadd(global_key, {gmember: now_ms})
-        pipe.zcard(global_key)
-        pipe.pexpire(global_key, ttl_ms)
-
-    def execute_pipe(force_tcp: bool = False) -> list[int]:
+    def execute(force_tcp: bool = False) -> list[int]:
         if upstash is not None and not force_tcp:
             base_url, token = upstash
-            validated_url = _validate_upstash_url(base_url)
-            endpoint = f'{validated_url}/pipeline'
+            endpoint = f'{_validate_upstash_url(base_url)}/pipeline'
             commands: list[list] = []
-            # Rebuild commands list for REST (can't reuse redis-py pipeline)
-            ws = now_ms - window_seconds * 1000
-            member = f'{now_ms}:{uuid.uuid4().hex[:12]}'
-            commands.append(['ZREMRANGEBYSCORE', window_key, '-inf', str(ws)])
-            commands.append(['ZADD', window_key, str(now_ms), member])
-            commands.append(['ZCARD', window_key])
-            commands.append(['PEXPIRE', window_key, str(ttl_ms)])
-            if daily_key is not None and daily_limit is not None and daily_window_seconds is not None:
-                dw = now_ms - daily_window_seconds * 1000
-                dmember = f'{now_ms}:{uuid.uuid4().hex[:12]}'
-                commands.append(['ZREMRANGEBYSCORE', daily_key, '-inf', str(dw)])
-                commands.append(['ZADD', daily_key, str(now_ms), dmember])
-                commands.append(['ZCARD', daily_key])
-                commands.append(['PEXPIRE', daily_key, str((daily_window_seconds + 1) * 1000)])
-            gs = now_ms - 60 * 1000
-            gmember = f'{now_ms}:{uuid.uuid4().hex[:12]}'
-            commands.append(['ZREMRANGEBYSCORE', global_key, '-inf', str(gs)])
-            commands.append(['ZADD', global_key, str(now_ms), gmember])
-            commands.append(['ZCARD', global_key])
-            commands.append(['PEXPIRE', global_key, str(ttl_ms)])
+            for key, window_seconds, ttl_seconds in checks:
+                member = f'{now_ms}:{uuid.uuid4().hex[:12]}'
+                commands.append(['ZREMRANGEBYSCORE', key, '-inf', str(now_ms - window_seconds * 1000)])
+                commands.append(['ZADD', key, str(now_ms), member])
+                commands.append(['ZCARD', key])
+                commands.append(['PEXPIRE', key, str(ttl_seconds * 1000)])
 
             resp = requests.post(
                 endpoint,
@@ -549,33 +503,33 @@ def _check_expensive_windows_combined(
             if resp.status_code != 200:
                 raise RuntimeError(f'Upstash REST pipeline returned HTTP {resp.status_code}')
             payload = resp.json()
-            if not isinstance(payload, list):
+            if not isinstance(payload, list) or len(payload) < len(commands):
                 raise RuntimeError('Unexpected Upstash REST pipeline response shape')
             for entry in payload:
                 if isinstance(entry, dict) and entry.get('error'):
                     raise RuntimeError('Upstash REST pipeline command error')
-            results: list[int] = []
-            for entry in payload:
-                if isinstance(entry, dict):
-                    results.append(int(entry.get('result', 0)))
-                else:
-                    results.append(int(entry))
-            return results
-        else:
-            from apps.core.redis_client import get_redis
+            return [
+                int(entry.get('result', 0)) if isinstance(entry, dict) else int(entry)
+                for entry in payload
+            ]
 
-            client = get_redis()
-            if client is None:
-                raise ConnectionError('Redis client unavailable')
-            pipe = client.pipeline(transaction=True)
-            build_pipe(pipe)
-            return pipe.execute()
+        from apps.core.redis_client import get_redis
 
-    # Execute with retry (Upstash REST has its own retry inside _sliding_window_upstash_rest_with_retry,
-    # but here we retry the whole combined pipeline once on transient failure).
+        client = get_redis()
+        if client is None:
+            raise ConnectionError('Redis client unavailable')
+        pipe = client.pipeline(transaction=True)
+        for key, window_seconds, ttl_seconds in checks:
+            member = f'{now_ms}:{uuid.uuid4().hex[:12]}'
+            pipe.zremrangebyscore(key, '-inf', now_ms - window_seconds * 1000)
+            pipe.zadd(key, {member: now_ms})
+            pipe.zcard(key)
+            pipe.pexpire(key, ttl_seconds * 1000)
+        return pipe.execute()
+
     for attempt in range(_UPSTASH_MAX_RETRIES):
         try:
-            results = execute_pipe()
+            results = execute()
             backend = 'upstash_rest' if upstash is not None else 'redis'
             break
         except Exception as exc:
@@ -592,64 +546,22 @@ def _check_expensive_windows_combined(
         # Fall back from Upstash REST to TCP Redis if REST is configured but failing.
         if upstash is not None:
             logger.warning(
-                'Combined Upstash REST pipeline failed, falling back to REDIS_URL: %s',
+                'Upstash REST pipeline failed, falling back to REDIS_URL: %s',
                 type(last_exc).__name__,
             )
             try:
-                results = execute_pipe(force_tcp=True)
+                results = execute(force_tcp=True)
                 backend = 'redis'
             except Exception as exc2:
                 _record_store_error(exc2, path='redis_url', command='zset_pipeline')
-                if last_exc is not None:
-                    raise RuntimeError(
-                        f'Combined Upstash REST failed ({type(last_exc).__name__}); '
-                        f'Redis TCP failed ({type(exc2).__name__})'
-                    ) from exc2
-                raise
+                raise RuntimeError(
+                    f'Upstash REST failed ({type(last_exc).__name__}); '
+                    f'Redis TCP failed ({type(exc2).__name__})'
+                ) from exc2
         else:
             raise last_exc
 
-    # Parse results: [window_del, window_zadd, window_zcard, window_expire,
-    #   (daily_del, daily_zadd, daily_zcard, daily_expire)?,
-    #   global_del, global_zadd, global_zcard, global_expire]
-    idx = 0
-    window_count = int(results[2])  # ZCARD result
-    idx = 4
-    daily_count = None
-    if daily_key is not None and daily_limit is not None and daily_window_seconds is not None:
-        daily_count = int(results[6])  # ZCARD result for daily
-        idx = 8
-    global_count = int(results[idx + 2])  # ZCARD result for global
-
-    reset = int(math.ceil(now + window_seconds))
-
-    # Evaluate checks in order: per-user window → daily cap → global breaker.
-    if window_count > window_limit:
-        remaining = max(0, window_limit - window_count)
-        retry_after = max(1, int(math.ceil(reset - now)))
-        return False, remaining, reset, retry_after, backend, {
-            'window': window_count, 'daily': daily_count, 'global': global_count,
-        }
-
-    if daily_count is not None and daily_count > daily_limit:
-        remaining = max(0, daily_limit - daily_count)
-        retry_after = daily_window_seconds  # retry after daily window
-        reset_daily = int(math.ceil(now + daily_window_seconds))
-        return False, remaining, reset_daily, retry_after, backend, {
-            'window': window_count, 'daily': daily_count, 'global': global_count,
-        }
-
-    if global_count > global_limit:
-        remaining = max(0, global_limit - global_count)
-        retry_after = max(1, int(math.ceil(reset - now)))
-        return False, remaining, reset, retry_after, backend, {
-            'window': window_count, 'daily': daily_count, 'global': global_count,
-        }
-
-    remaining = max(0, window_limit - window_count)
-    return True, remaining, reset, 0, backend, {
-        'window': window_count, 'daily': daily_count, 'global': global_count,
-    }
+    return [int(results[i * 4 + 2]) for i in range(len(checks))], backend
 
 
 def rate_limit_response(
@@ -1075,20 +987,13 @@ def enforce_rate_limit(
         )
         daily_limit = config.daily_user_limit if effective_uid else None
         global_cap = _get_env_int('RL_EXPENSIVE_GLOBAL_PER_MIN', 60)
+        window_reset = int(math.ceil(now + config.window_seconds))
 
+        # Phase 1: per-user window only. A denied request stops here without any
+        # daily-cap or global-breaker writes (4 commands instead of 12).
         try:
-            allowed, remaining, reset, retry_after, backend, counts = (
-                _check_expensive_windows_combined(
-                    window_key=window_key,
-                    window_limit=effective_limit,
-                    window_seconds=config.window_seconds,
-                    daily_key=daily_key,
-                    daily_limit=daily_limit,
-                    daily_window_seconds=secs_to_midnight + 60 if daily_key else None,
-                    global_key='rl:expensive_global:all',
-                    global_limit=global_cap,
-                    now=now,
-                )
+            window_counts, backend = _execute_window_checks(
+                [(window_key, config.window_seconds, _WINDOW_COUNTER_TTL_SECONDS)], now
             )
         except Exception as exc:
             return _handle_backend_failure(
@@ -1097,53 +1002,92 @@ def enforce_rate_limit(
                 has_valid_integrity=has_valid_integrity,
             )
 
-        if not allowed:
-            # Determine which check failed for the message/headers.
-            fail_limit = effective_limit
-            fail_reset = reset
-            fail_retry_after = retry_after
-            fail_message = 'Too many requests'
-            fail_status = 429
-            if counts and counts.get('daily') is not None and counts.get('daily', 0) > (daily_limit or 0):
-                _record_429_abuse(config.name, key_prefix, client_ip, effective_uid, now)
-                fail_limit = daily_limit or effective_limit
-                fail_reset = next_midnight_epoch
-                fail_retry_after = secs_to_midnight
-                fail_message = 'Too many requests'
-                fail_status = 429
-            elif counts and counts.get('global', 0) > global_cap:
-                fail_limit = global_cap
-                fail_message = 'Service temporarily busy — global capacity reached. Please retry shortly.'
-                fail_status = 503
-                logger.warning(
-                    'Global expensive circuit breaker open (limit=%d/min retry_after=%ds)',
-                    global_cap,
-                    fail_retry_after,
-                    extra={
-                        'event': 'expensive_circuit_breaker_open',
-                        'tier': 'EXPENSIVE',
-                        'prefix': _sanitize_key_prefix(key_prefix),
-                        'global_limit': global_cap,
-                        'retry_after': fail_retry_after,
-                        'status_code': fail_status,
-                    },
-                )
-            else:
-                _record_429_abuse(config.name, key_prefix, client_ip, effective_uid, now)
+        window_count = window_counts[0]
+        if window_count > effective_limit:
+            _record_429_abuse(config.name, key_prefix, client_ip, effective_uid, now)
+            retry_after = max(1, window_reset - int(now))
             err_resp = rate_limit_response(
-                retry_after=fail_retry_after,
-                limit=fail_limit,
+                retry_after=retry_after,
+                limit=effective_limit,
                 remaining=0,
-                reset=fail_reset,
-                message=fail_message,
-                status_code=fail_status,
+                reset=window_reset,
             )
             return RateLimitResult(
                 allowed=False,
-                limit=fail_limit,
+                limit=effective_limit,
                 remaining=0,
-                reset=fail_reset,
-                retry_after=fail_retry_after,
+                reset=window_reset,
+                retry_after=retry_after,
+                tier=config.name,
+                backend=backend,
+                error_response=err_resp,
+            )
+
+        # Phase 2: daily cap + global breaker share one pipeline.
+        second_checks: list[tuple[str, int, int]] = []
+        if daily_key and daily_limit:
+            second_checks.append((daily_key, secs_to_midnight + 60, _DAILY_COUNTER_TTL_SECONDS))
+        second_checks.append(('rl:expensive_global:all', 60, _WINDOW_COUNTER_TTL_SECONDS))
+        try:
+            second_counts, backend = _execute_window_checks(second_checks, now)
+        except Exception as exc:
+            return _handle_backend_failure(
+                config, global_cap, f'{key_prefix}:global_cb', now, exc,
+                effective_uid=effective_uid,
+                has_valid_integrity=has_valid_integrity,
+            )
+
+        if daily_key and daily_limit:
+            daily_count = second_counts[0]
+            if daily_count > daily_limit:
+                _record_429_abuse(config.name, f'{key_prefix}:daily', client_ip, effective_uid, now)
+                err_resp = rate_limit_response(
+                    retry_after=secs_to_midnight,
+                    limit=daily_limit,
+                    remaining=0,
+                    reset=next_midnight_epoch,
+                )
+                return RateLimitResult(
+                    allowed=False,
+                    limit=daily_limit,
+                    remaining=0,
+                    reset=next_midnight_epoch,
+                    retry_after=secs_to_midnight,
+                    tier=config.name,
+                    backend=backend,
+                    error_response=err_resp,
+                )
+
+        global_count = second_counts[-1]
+        if global_count > global_cap:
+            retry_after = max(1, window_reset - int(now))
+            logger.warning(
+                'Global expensive circuit breaker open (limit=%d/min retry_after=%ds)',
+                global_cap,
+                retry_after,
+                extra={
+                    'event': 'expensive_circuit_breaker_open',
+                    'tier': 'EXPENSIVE',
+                    'prefix': _sanitize_key_prefix(key_prefix),
+                    'global_limit': global_cap,
+                    'retry_after': retry_after,
+                    'status_code': 503,
+                },
+            )
+            err_resp = rate_limit_response(
+                retry_after=retry_after,
+                limit=global_cap,
+                remaining=0,
+                reset=window_reset,
+                message='Service temporarily busy — global capacity reached. Please retry shortly.',
+                status_code=503,
+            )
+            return RateLimitResult(
+                allowed=False,
+                limit=global_cap,
+                remaining=0,
+                reset=window_reset,
+                retry_after=retry_after,
                 tier=config.name,
                 backend=backend,
                 error_response=err_resp,
@@ -1152,8 +1096,8 @@ def enforce_rate_limit(
         return RateLimitResult(
             allowed=True,
             limit=effective_limit,
-            remaining=remaining,
-            reset=reset,
+            remaining=max(0, effective_limit - window_count),
+            reset=window_reset,
             retry_after=0,
             tier=config.name,
             backend=backend,
