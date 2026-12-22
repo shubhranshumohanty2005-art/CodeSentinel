@@ -639,6 +639,14 @@ def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tu
         _note_budget_spend(int(results[-1]))
     except (TypeError, ValueError, IndexError):
         pass
+    # A real request already touched Redis: opportunistically refresh the
+    # /api/status snapshot (at most once every 10 minutes).
+    try:
+        from apps.core.status_snapshot import maybe_refresh
+
+        maybe_refresh(now)
+    except Exception:
+        pass
     return [int(results[i * 4 + 2]) for i in range(len(checks))], backend
 
 
@@ -1336,6 +1344,13 @@ def reset_local_state() -> None:
     reset_in_process_state()
     reset_redis_budget_state()
     reset_clone_ban_cache()
+    try:
+        from apps.core.status_snapshot import reset_status_snapshot
+
+        # Warm the gate so test pipelines do not trigger a status snapshot collection.
+        reset_status_snapshot(warm=True)
+    except Exception:
+        pass
 
 
 class RateLimitReset:

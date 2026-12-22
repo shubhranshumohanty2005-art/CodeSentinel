@@ -1087,3 +1087,95 @@ class InProcessAndBudgetTests(TestCase):
             set(state['redis_budget'].keys()),
             {'budget', 'used', 'percent', 'mode'},
         )
+
+
+class StatusSnapshotTests(TestCase):
+    """GET /api/status must cost zero Redis commands and the snapshot refreshes at most every 10 min."""
+
+    def setUp(self):
+        reset_local_state()
+        from apps.core.status_snapshot import reset_status_snapshot
+
+        reset_status_snapshot()
+        from apps.core.throttling import PublicEndpointRateLimitMiddleware
+
+        PublicEndpointRateLimitMiddleware.clear_fallback_history()
+
+    def tearDown(self):
+        reset_local_state()
+
+    def test_api_status_makes_zero_redis_calls(self):
+        from django.test import Client
+        from apps.core.status_snapshot import get_status_snapshot
+
+        with patch('apps.core.status_snapshot._collect') as collect_mock, \
+             patch('apps.core.rate_limit._execute_window_checks') as exec_mock, \
+             patch('apps.core.throttling.default_cache') as cache_mock, \
+             patch('apps.core.redis_client.get_redis', side_effect=AssertionError('Redis touched')):
+            resp = Client().get('/api/status')
+
+        self.assertEqual(resp.status_code, 200)
+        collect_mock.assert_not_called()
+        exec_mock.assert_not_called()
+        cache_mock.add.assert_not_called()
+        cache_mock.incr.assert_not_called()
+
+        data = resp.json()
+        self.assertFalse(data['snapshot']['available'])
+        self.assertEqual(data['providers']['nvidia'], {
+            'status': 'unknown', 'used': None, 'cap': None, 'percent': None,
+        })
+        self.assertIsNone(data['usage']['highest_metric'])
+        self.assertIn('rate_limit', data)
+        self.assertFalse(get_status_snapshot()['available'])
+
+    def test_api_status_stays_zero_redis_after_twenty_polls(self):
+        from django.test import Client
+        from apps.core.throttling import _AtomicFixedWindowCounter
+
+        _AtomicFixedWindowCounter.clear()
+        with patch('apps.core.throttling.default_cache') as cache_mock:
+            for _ in range(20):
+                resp = Client().get('/api/status')
+                self.assertEqual(resp.status_code, 200)
+        # public_status never syncs to Redis (sync_every=0).
+        cache_mock.add.assert_not_called()
+        cache_mock.incr.assert_not_called()
+
+    def test_snapshot_refreshes_at_most_once_per_ten_minutes(self):
+        from apps.core.status_snapshot import maybe_refresh
+
+        with patch('apps.core.status_snapshot._collect', return_value={'available': True}) as collect_mock:
+            self.assertTrue(maybe_refresh(now=1000.0))
+            self.assertFalse(maybe_refresh(now=1300.0))
+            self.assertFalse(maybe_refresh(now=1599.0))
+            self.assertTrue(maybe_refresh(now=1601.0))
+        self.assertEqual(collect_mock.call_count, 2)
+
+    def test_snapshot_refreshes_only_after_a_successful_redis_pipeline(self):
+        from apps.core.status_snapshot import get_status_snapshot
+        from apps.core.throttling import GlobalApiRateLimitMiddleware
+        from django.http import JsonResponse
+        from django.test import RequestFactory
+
+        rf = RequestFactory()
+        fake_redis = FakeRedisClient()
+        # Patch collect so no extra Redis reads happen during the refresh.
+        with patch('apps.core.status_snapshot._collect', return_value={'available': True, 'marker': 'fresh'}):
+            with patch('apps.core.redis_client.get_redis', return_value=fake_redis):
+                enforce_rate_limit(rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.70'), 'AUTH', 'snap')
+            self.assertTrue(get_status_snapshot()['available'])
+
+        # A failing pipeline must not refresh the snapshot.
+        from apps.core.status_snapshot import reset_status_snapshot
+        reset_status_snapshot()
+        with patch('apps.core.status_snapshot._collect') as collect_mock, \
+             patch('apps.core.redis_client.get_redis', side_effect=ConnectionError('down')):
+            with self.assertLogs('apps.core.rate_limit', level='ERROR'):
+                enforce_rate_limit(rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.71'), 'AUTH', 'snap2')
+        collect_mock.assert_not_called()
+
+        mw = GlobalApiRateLimitMiddleware(lambda r: JsonResponse({'ok': True}))
+        with patch('apps.core.status_snapshot._collect') as collect_mock2:
+            mw(rf.get('/api/repos', REMOTE_ADDR='198.51.100.72'))
+        collect_mock2.assert_not_called()  # in-process tier: no Redis touch, no refresh

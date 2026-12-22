@@ -91,7 +91,13 @@ class UsageTrackingAndProtectiveModeTests(TestCase):
             self.assertEqual(summary['counts']['firestore_reads'], 5000)
             self.assertEqual(summary['counts']['firestore_writes'], 1000)
 
-            with patch('apps.ai.ai_client.get_redis', return_value=fake_redis):
+            with patch('apps.ai.ai_client.get_redis', return_value=fake_redis), \
+                 patch('apps.ai.provider_quota.get_redis', return_value=fake_redis), \
+                 patch('apps.core.metrics.get_redis', return_value=fake_redis):
+                # /api/status serves an in-process snapshot refreshed by real traffic.
+                from apps.core import status_snapshot
+                status_snapshot.reset_status_snapshot()
+                status_snapshot.maybe_refresh(now=1700000000.0)
                 resp = Client().get('/api/status')
 
         self.assertEqual(resp.status_code, 200)
@@ -114,7 +120,12 @@ class UsageTrackingAndProtectiveModeTests(TestCase):
             self.assertIsInstance(summary['message'], str)
             self.assertIn('operating normally', summary['message'].lower())
 
-            with patch('apps.ai.ai_client.get_redis', return_value=fake_redis):
+            with patch('apps.ai.ai_client.get_redis', return_value=fake_redis), \
+                 patch('apps.ai.provider_quota.get_redis', return_value=fake_redis), \
+                 patch('apps.core.metrics.get_redis', return_value=fake_redis):
+                from apps.core import status_snapshot
+                status_snapshot.reset_status_snapshot()
+                status_snapshot.maybe_refresh(now=1700000000.0)
                 resp = Client().get('/api/status')
 
         self.assertEqual(resp.status_code, 200)
@@ -160,7 +171,12 @@ class UsageTrackingAndProtectiveModeTests(TestCase):
                 1024,
             )
 
-            resp = Client().get('/api/status')
+            with patch('apps.ai.provider_quota.get_redis', return_value=fake_redis), \
+                 patch('apps.core.metrics.get_redis', return_value=fake_redis):
+                from apps.core import status_snapshot
+                status_snapshot.reset_status_snapshot()
+                status_snapshot.maybe_refresh(now=1700000000.0)
+                resp = Client().get('/api/status')
 
         self.assertEqual(resp.status_code, 200)
         status_usage = resp.json()['usage']
@@ -188,6 +204,9 @@ class UsageTrackingAndProtectiveModeTests(TestCase):
             self.assertEqual(fake_redis.ttls.get(key), 48 * 3600)
 
     def test_redis_failure_fails_open_and_wrapper_avoids_recursion(self):
+        from apps.core import status_snapshot
+
+        status_snapshot.reset_status_snapshot()
         broken_redis = MagicMock()
         broken_redis.incr.side_effect = RuntimeError('ERR max requests limit exceeded')
         broken_redis.incrby.side_effect = RuntimeError('ERR max requests limit exceeded')
@@ -206,7 +225,8 @@ class UsageTrackingAndProtectiveModeTests(TestCase):
 
             resp = Client().get('/api/status')
             self.assertEqual(resp.status_code, 200)
-            self.assertEqual(resp.json()['usage']['counts']['ai'], 4)
+            # With a broken Redis no snapshot can be collected: status reports unknown fields.
+            self.assertEqual(resp.json()['usage']['counts'], {})
 
         # Verify redis_client wrappers record commands without recursive INCR loops
         usage.reset_local_usage()
