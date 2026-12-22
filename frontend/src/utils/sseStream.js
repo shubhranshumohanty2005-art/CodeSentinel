@@ -315,7 +315,6 @@ export async function executeStreamPost({
   let token = typeof getIdToken === 'function' ? await getIdToken(Boolean(refreshToken)).catch(() => null) : null;
   let integrityToken =
     typeof getIntegrityToken === 'function' ? await getIntegrityToken().catch(() => null) : null;
-  let response = await sendFetch(token, integrityToken);
 
   const captureRefreshed = (res) => {
     const refreshed = res?.headers?.get?.('x-integrity-token');
@@ -323,30 +322,61 @@ export async function executeStreamPost({
       onIntegrityToken(refreshed);
     }
   };
-  captureRefreshed(response);
 
-  if (response.status === 401 && typeof getIdToken === 'function') {
-    const firstErr = await response.clone().json().catch(() => ({}));
-    if (typeof isFirebaseAuth401 === 'function' && isFirebaseAuth401(401, firstErr.code)) {
-      const freshToken = await getIdToken(true).catch(() => null);
-      if (freshToken) {
-        token = freshToken;
-        response = await sendFetch(token, integrityToken);
-        captureRefreshed(response);
+  const attemptFetch = async () => {
+    let res = await sendFetch(token, integrityToken);
+    captureRefreshed(res);
+
+    if (res.status === 401 && typeof getIdToken === 'function') {
+      const firstErr = await res.clone().json().catch(() => ({}));
+      if (typeof isFirebaseAuth401 === 'function' && isFirebaseAuth401(401, firstErr.code)) {
+        const freshToken = await getIdToken(true).catch(() => null);
+        if (freshToken) {
+          token = freshToken;
+          res = await sendFetch(token, integrityToken);
+          captureRefreshed(res);
+        }
       }
     }
-  }
 
-  if (response.status === 403 && typeof refreshIntegrityToken === 'function') {
-    const firstErr = await response.clone().json().catch(() => ({}));
-    if (firstErr.code === 'INTEGRITY_TOKEN_REQUIRED' || firstErr.code === 'INTEGRITY_TOKEN_INVALID') {
-      const freshIntegrity = await refreshIntegrityToken().catch(() => null);
-      if (freshIntegrity) {
-        integrityToken = freshIntegrity;
-        response = await sendFetch(token, integrityToken);
-        captureRefreshed(response);
+    if (res.status === 403 && typeof refreshIntegrityToken === 'function') {
+      const firstErr = await res.clone().json().catch(() => ({}));
+      if (firstErr.code === 'INTEGRITY_TOKEN_REQUIRED' || firstErr.code === 'INTEGRITY_TOKEN_INVALID') {
+        const freshIntegrity = await refreshIntegrityToken().catch(() => null);
+        if (freshIntegrity) {
+          integrityToken = freshIntegrity;
+          res = await sendFetch(token, integrityToken);
+          captureRefreshed(res);
+        }
       }
     }
+
+    return res;
+  };
+
+  let response = await attemptFetch();
+
+  // Automatic retry for 503 Service Unavailable honoring Retry-After (max 3 attempts).
+  const maxRetries = 3;
+  let retryCount = 0;
+  while (!response.ok && response.status === 503 && retryCount < maxRetries) {
+    const busyJson = await response.clone().json().catch(() => ({}));
+    const busyRetryAfter =
+      busyJson.retry_after ||
+      busyJson.retryAfter ||
+      parseInt(response.headers?.get?.('retry-after') || '0', 10) ||
+      undefined;
+    if (!busyRetryAfter) break;
+    retryCount += 1;
+    if (typeof onProgress === 'function') {
+      onProgress({
+        status: 'retrying',
+        percent: 0,
+        message: `Service is busy, retrying automatically (attempt ${retryCount} of ${maxRetries})...`,
+      });
+    }
+    await sleepFn(Math.min(Math.max(Number(busyRetryAfter), 1) * 1000, 30000));
+    response = await attemptFetch();
   }
 
   if (!response.ok) {

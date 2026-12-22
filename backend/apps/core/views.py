@@ -17,7 +17,7 @@ from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from . import firestore_client as db
 from apps.core.client_integrity import attach_integrity_token_header, mint_integrity_token
-from apps.core.rate_limit import apply_rate_limit_headers, enforce_rate_limit
+from apps.core.rate_limit import apply_rate_limit_headers, enforce_rate_limit, get_degraded_mode_state
 from .validation import (
     InputValidationError,
     parse_enum,
@@ -43,7 +43,10 @@ def health_check(request):
     try:
         deep = request.GET.get('deep', 'false').lower() == 'true'
         rl_result = None
-        if deep:
+        # PublicEndpointRateLimitMiddleware already enforces health_deep (15/min) and
+        # health (60/min) for this path; only run the sliding-window check when the
+        # middleware did not apply its policy (e.g. direct view calls in tests).
+        if deep and getattr(request, '_public_rl_scope', None) != 'health_deep':
             rl_result = enforce_rate_limit(
                 request,
                 'PUBLIC',
@@ -319,9 +322,13 @@ def public_status(request):
     Public lightweight service status + aggregate anonymous daily usage counts (zero PII).
     """
     try:
-        rl_result = enforce_rate_limit(request, 'PUBLIC', key_prefix='status')
-        if not rl_result.allowed:
-            return rl_result.error_response
+        # PublicEndpointRateLimitMiddleware already enforces public_status (60/min) for
+        # this path; only run the sliding-window check when it did not apply its policy.
+        rl_result = None
+        if getattr(request, '_public_rl_scope', None) != 'public_status':
+            rl_result = enforce_rate_limit(request, 'PUBLIC', key_prefix='status')
+            if not rl_result.allowed:
+                return rl_result.error_response
 
         if request.method not in ('GET', 'HEAD'):
             response = JsonResponse({'error': 'Method not allowed'}, status=405)
@@ -345,6 +352,7 @@ def public_status(request):
                 'analyses_today': metrics.get_daily_count('analyses'),
             },
             'usage': get_usage_status_summary(),
+            'rate_limit': get_degraded_mode_state(),
         })
         resp['Cache-Control'] = 'public, max-age=30'
         apply_rate_limit_headers(resp, rl_result)

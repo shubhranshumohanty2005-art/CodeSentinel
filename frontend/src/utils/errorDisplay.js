@@ -5,6 +5,7 @@ import { COLD_START_MESSAGE } from './coldStart.js';
 
 export const DEFAULT_ERROR_MESSAGE = 'Something went wrong. Please try again.';
 export const DEFAULT_RATE_LIMIT_MESSAGE = 'Too many requests. Please try again in a moment.';
+export const SERVICE_BUSY_MESSAGE = 'Service is busy, retrying automatically';
 
 const REQUEST_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const MAX_MESSAGE_LENGTH = 280;
@@ -71,6 +72,10 @@ export function formatRateLimitMessage(retryAfter) {
     return DEFAULT_RATE_LIMIT_MESSAGE;
   }
   return `Too many requests. Please try again in ${duration}.`;
+}
+
+export function formatServiceBusyMessage() {
+  return SERVICE_BUSY_MESSAGE;
 }
 
 function scrubTokens(text) {

@@ -191,6 +191,9 @@ class _FakeRedis:
     def __init__(self, store):
         self._store = store
 
+    def ping(self):
+        return True
+
     def get(self, key):
         return self._store.get(key)
 

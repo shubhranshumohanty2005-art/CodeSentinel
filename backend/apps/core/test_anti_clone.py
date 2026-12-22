@@ -100,6 +100,9 @@ class FakeRedis:
     def get(self, key: str):
         return self.kv.get(key)
 
+    def mget(self, keys):
+        return [self.kv.get(k) for k in keys]
+
     def setex(self, key: str, ttl: int, value):
         self.kv[key] = str(value)
         self.ttls[key] = int(ttl)

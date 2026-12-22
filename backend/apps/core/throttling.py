@@ -539,6 +539,8 @@ class PublicEndpointRateLimitMiddleware:
     def __call__(self, request):
         scope, rate = self._resolve_policy(request)
         if scope and rate:
+            # Mark the request so views can skip running an identical limiter again.
+            request._public_rl_scope = scope
             if scope == 'auth_session':
                 client_ip = self._get_client_ip(request)
                 token_hash = _extract_session_token_hash(request)

@@ -7,9 +7,11 @@ import { COLD_START_MESSAGE } from './coldStart.js';
 import {
   DEFAULT_ERROR_MESSAGE,
   DEFAULT_RATE_LIMIT_MESSAGE,
+  SERVICE_BUSY_MESSAGE,
   formatColdStartStatus,
   formatRateLimitMessage,
   formatRetryAfterDuration,
+  formatServiceBusyMessage,
   getSafeErrorMessage,
   sanitizeRequestId,
 } from './errorDisplay.js';
@@ -41,6 +43,11 @@ test('formatRetryAfterDuration returns null for invalid or non-positive values',
   assert.equal(formatRetryAfterDuration(undefined), null);
   assert.equal(formatRetryAfterDuration(Number.NaN), null);
   assert.equal(formatRetryAfterDuration(30), '30 seconds');
+});
+
+test('formatServiceBusyMessage returns the friendly 503 message', () => {
+  assert.equal(formatServiceBusyMessage(), 'Service is busy, retrying automatically');
+  assert.equal(formatServiceBusyMessage(), SERVICE_BUSY_MESSAGE);
 });
 
 test('sanitizeRequestId allows alphanumeric/hex/dash up to 64 chars only', () => {

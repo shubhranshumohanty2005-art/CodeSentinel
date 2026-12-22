@@ -21,6 +21,9 @@ class _FakeRedis:
         self.store = {}
         self.ttls = {}
 
+    def ping(self):
+        return True
+
     def incr(self, key):
         return self.incrby(key, 1)
 
