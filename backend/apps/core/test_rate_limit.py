@@ -30,6 +30,7 @@ from apps.core.rate_limit import (
     reset_local_state,
     reset_degraded_mode,
     get_degraded_mode_state,
+    reset_store_errors,
 )
 from apps.core.throttling import GlobalApiRateLimitMiddleware, PublicEndpointRateLimitMiddleware
 
@@ -786,3 +787,125 @@ class CombinedPipelineTests(TestCase):
         self.assertFalse(blocked.allowed)
         self.assertEqual(blocked.error_response.status_code, 503)
         self.assertIn('Retry-After', blocked.error_response)
+
+
+class StoreErrorDiagnosticsTests(TestCase):
+    """The sanitized store-error ring buffer must never leak URLs, tokens, passwords, or keys."""
+
+    def setUp(self):
+        reset_store_errors()
+
+    def tearDown(self):
+        reset_store_errors()
+
+    def test_classifies_known_redis_errors(self):
+        from apps.core.rate_limit import _classify_store_error
+
+        cases = [
+            (Exception("OOM command not allowed when used memory > 'maxmemory'."), 'OOM'),
+            (Exception('ERR max daily request limit exceeded'), 'max_daily_request_limit_exceeded'),
+            (Exception('ERR max requests limit exceeded'), 'max_requests_limit_exceeded'),
+            (Exception('NOAUTH Authentication required.'), 'NOAUTH'),
+            (Exception('WRONGPASS invalid username-password pair or user is disabled.'), 'WRONGPASS'),
+            (Exception('READONLY You can not write against a read only replica.'), 'READONLY'),
+            (Exception('Timeout reading from socket'), 'timeout'),
+            (Exception('Connection reset by peer'), 'connection_reset'),
+            (Exception('SSL: CERTIFICATE_VERIFY_FAILED certificate verify failed'), 'tls_error'),
+            (Exception('something totally different'), 'other'),
+        ]
+        for exc, expected in cases:
+            self.assertEqual(_classify_store_error(exc), expected, str(exc))
+
+    def test_ring_buffer_keeps_only_last_five(self):
+        from apps.core.rate_limit import _record_store_error, get_recent_store_errors
+
+        for i in range(8):
+            _record_store_error(Exception(f'ERR max requests limit exceeded {i}'), path='rest', command='zset_pipeline')
+        errors = get_recent_store_errors()
+        self.assertEqual(len(errors), 5)
+        self.assertTrue(all(e['error'] == 'max_requests_limit_exceeded' for e in errors))
+
+    def test_no_url_token_password_or_key_can_appear_in_output(self):
+        from apps.core.rate_limit import _record_store_error, get_degraded_mode_state, get_recent_store_errors
+
+        # Fake values are assembled at runtime so no literal key-like string lives in source.
+        fake_password = 'super' + '-secret-password'
+        fake_host = 'fluent' + '-mule-12345.upstash.io'
+        fake_gh_token = 'gh' + 'p_' + 'abcdef1234567890'
+        fake_jwt = 'eyJ' + 'hbGciOi.abc.def'
+        fake_rest_token = 'upstash' + '_secret_value_123'
+        poisoned = [
+            ConnectionError(
+                f'Error 111 connecting to rediss://default:{fake_password}@{fake_host}:6379. Connection refused.'
+            ),
+            Exception(f'WRONGPASS invalid username-password pair or user is disabled; presented {fake_gh_token}'),
+            Exception(
+                f'ERR max daily request limit exceeded; for rl:auth:u:deadbeef; bearer {fake_jwt}'
+            ),
+            Exception(f'OOM command not allowed; env value {fake_rest_token}'),
+        ]
+        for exc in poisoned:
+            _record_store_error(exc, path='redis_url', command='zset_pipeline')
+
+        errors = get_recent_store_errors()
+        serialized = json.dumps(errors)
+        for needle in (
+            fake_password,
+            fake_host,
+            'upstash.io',
+            'rediss://',
+            fake_gh_token,
+            fake_jwt,
+            fake_rest_token,
+            'deadbeef',
+        ):
+            self.assertNotIn(needle, serialized, f'leaked {needle}')
+
+        # Every entry only carries whitelisted fields with fixed-shape values.
+        for entry in errors:
+            self.assertEqual(
+                set(entry.keys()),
+                {'exception', 'error', 'path', 'command', 'timestamp'},
+            )
+            self.assertIn(entry['path'], ('rest', 'redis_url'))
+            self.assertIn(
+                entry['error'],
+                {
+                    'OOM',
+                    'max_daily_request_limit_exceeded',
+                    'max_requests_limit_exceeded',
+                    'max_request_size_exceeded',
+                    'NOAUTH',
+                    'WRONGPASS',
+                    'READONLY',
+                    'WRONGTYPE',
+                    'NOPERM',
+                    'connection_reset',
+                    'connection_refused',
+                    'dns_failure',
+                    'tls_error',
+                    'timeout',
+                    'other',
+                },
+            )
+
+        # Exposed through the same object /api/status returns.
+        state = get_degraded_mode_state()
+        self.assertIn('last_errors', state)
+        self.assertEqual(len(state['last_errors']), 4)
+
+    def test_structured_event_emitted_with_sanitized_fields(self):
+        from apps.core.rate_limit import _record_store_error
+
+        with self.assertLogs('apps.core.rate_limit', level='WARNING') as cm:
+            _record_store_error(
+                Exception('NOAUTH Authentication required. rediss://default:leak-me@host.upstash.io'),
+                path='rest',
+                command='zset_pipeline',
+            )
+        rec = next(r for r in cm.records if getattr(r, 'event', None) == 'rate_limit_store_error')
+        self.assertEqual(rec.store_error, 'NOAUTH')
+        self.assertEqual(rec.store_path, 'rest')
+        self.assertEqual(rec.store_command, 'zset_pipeline')
+        self.assertNotIn('leak-me', rec.getMessage())
+        self.assertNotIn('upstash.io', rec.getMessage())
