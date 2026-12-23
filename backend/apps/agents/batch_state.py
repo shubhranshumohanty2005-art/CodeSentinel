@@ -236,7 +236,6 @@ def update_run_state(
         snap = ref.get()
         existing = (snap.to_dict() or {}) if getattr(snap, 'exists', False) else {}
         old_status = existing.get('status')
-        updated_at = updates.get('updatedAt', _now_iso())
 
         # Compute new expireAt based on new status (preserve existing retention windows)
         now_dt = _now_dt()

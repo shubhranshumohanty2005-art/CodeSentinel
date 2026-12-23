@@ -1338,7 +1338,11 @@ def run_batch_step(
                 'number': int(i['number']),
                 'title': sanitize_inline_metadata(i.get('title', ''), max_len=200),
                 'html_url': str(i.get('html_url', '') or ''),
-                'labels': [{'name': sanitize_inline_metadata(lbl.get('name', ''), max_len=40)} for lbl in (i.get('labels') or []) if isinstance(lbl, dict) and lbl.get('name')],
+                'labels': [
+                    {'name': sanitize_inline_metadata(lbl.get('name', ''), max_len=40)}
+                    for lbl in (i.get('labels') or [])
+                    if isinstance(lbl, dict) and lbl.get('name')
+                ],
                 'state': str(i.get('state', 'open')),
                 'created_at': str(i.get('created_at', '')),
             }
@@ -1355,7 +1359,9 @@ def run_batch_step(
     processed_pr_numbers = done_pr_numbers | failed_pr_numbers
     pending_prs = [p for p in pr_queue if int(p['number']) not in processed_pr_numbers]
 
-    done_issue_numbers = {int(i['number']) for i in issue_summaries if isinstance(i, dict) and i.get('number') is not None}
+    done_issue_numbers = {
+        int(i['number']) for i in issue_summaries if isinstance(i, dict) and i.get('number') is not None
+    }
     pending_issues = [i for i in issue_queue if int(i['number']) not in done_issue_numbers]
 
     def _build_return(
@@ -1443,7 +1449,13 @@ def run_batch_step(
                 continue
 
             _emit(
-                _compute_progress_percent(len(pr_reviews) + len(failed_prs), total_prs, len(issue_summaries), total_issues, False),
+                _compute_progress_percent(
+                    len(pr_reviews) + len(failed_prs),
+                    total_prs,
+                    len(issue_summaries),
+                    total_issues,
+                    False,
+                ),
                 'running',
                 f'Reviewing PR #{pr_number} ({len(pr_reviews) + len(failed_prs) + 1}/{total_prs})...',
                 p_prs=len(pr_reviews) + len(failed_prs),
@@ -1497,7 +1509,13 @@ def run_batch_step(
             return _build_return('cancelled', 'Batch cancelled by user.')
         batch = pending_issues[:ISSUE_BATCH_SIZE]
         _emit(
-            _compute_progress_percent(len(pr_reviews) + len(failed_prs), total_prs, len(issue_summaries), total_issues, False),
+            _compute_progress_percent(
+                len(pr_reviews) + len(failed_prs),
+                total_prs,
+                len(issue_summaries),
+                total_issues,
+                False,
+            ),
             'running',
             f'Triaging issues {len(issue_summaries) + 1}-{len(issue_summaries) + len(batch)} of {total_issues}...',
             p_prs=len(pr_reviews) + len(failed_prs),
@@ -1523,8 +1541,19 @@ def run_batch_step(
         p_issues = len(issue_summaries)
         msg = f'Triaged {p_issues} of {total_issues} issues (batch {current_batch}/{total_batches}).'
         _emit(
-            _compute_progress_percent(len(pr_reviews) + len(failed_prs), total_prs, p_issues, total_issues, False),
-            'running', msg, p_prs=len(pr_reviews) + len(failed_prs), t_prs=total_prs, p_issues=p_issues, t_issues=total_issues,
+            _compute_progress_percent(
+                len(pr_reviews) + len(failed_prs),
+                total_prs,
+                p_issues,
+                total_issues,
+                False,
+            ),
+            'running',
+            msg,
+            p_prs=len(pr_reviews) + len(failed_prs),
+            t_prs=total_prs,
+            p_issues=p_issues,
+            t_issues=total_issues,
         )
         return _build_return('running', msg)
 
@@ -1621,7 +1650,10 @@ def run_batch_step(
     }
     db.save_health_report(repo_id, report_id, report, uid=uid)
     current_batch = max(current_batch + 1, total_batches)
-    msg = f'Complete! Reviewed {len(pr_reviews)}/{total_prs} PRs and triaged {len(issue_summaries)}/{total_issues} issues.'
+    msg = (
+        f'Complete! Reviewed {len(pr_reviews)}/{total_prs} PRs '
+        f'and triaged {len(issue_summaries)}/{total_issues} issues.'
+    )
     _emit(
         100, 'completed', msg,
         p_prs=len(pr_reviews) + len(failed_prs), t_prs=total_prs,
