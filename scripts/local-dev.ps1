@@ -131,7 +131,8 @@ function Save-PidEntries([array]$Entries) {
 function Get-ListenerSummary([int[]]$Ports) {
   $found = @()
   foreach ($port in $Ports) {
-    $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+    $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+      Where-Object { $_.OwningProcess -gt 0 }
     if ($conns) {
       foreach ($c in $conns) {
         $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($c.OwningProcess)" -ErrorAction SilentlyContinue
@@ -169,9 +170,14 @@ if ($Stop) {
 
   & docker stop cs-redis 2>$null | Out-Null
   Remove-Item $PidFile -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 1
 
-  $remaining = @(Get-ListenerSummary $AllStackPorts)
+  # Give Windows a brief moment to release torn-down loopback sockets.
+  $remaining = @()
+  for ($i = 0; $i -lt 6; $i++) {
+    Start-Sleep -Milliseconds 500
+    $remaining = @(Get-ListenerSummary $AllStackPorts)
+    if ($remaining.Count -eq 0) { break }
+  }
   if ($remaining.Count -gt 0) {
     Write-Warning "Some ports are still listening after -Stop: $($remaining -join ', ')"
     exit 1
