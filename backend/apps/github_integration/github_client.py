@@ -350,21 +350,61 @@ def list_pull_requests(token, owner, repo, state="open", per_page=30, page=1, so
     return _cached_get(url, token, params)
 
 
-def list_all_pull_requests(token, owner, repo, state="open", per_page=100, max_pages=10):
+def list_all_pull_requests(
+    token,
+    owner,
+    repo,
+    state="open",
+    per_page=100,
+    max_pages=10,
+    sort="updated",
+    direction="desc",
+    deadline=None,
+):
     """
-    Paginate through all pull requests (up to `max_pages` pages of `per_page`).
+    Paginate through all pull requests sorted by `sort`/`direction` (default:
+    most recently updated first), up to `max_pages` pages and optional `deadline`.
 
     Returns `(pull_requests, truncated)` where `truncated` is True when the final
-    fetched page was completely full (meaning additional pages may exist).
+    fetched page was full, the deadline elapsed, or a later page failed (e.g.
+    GitHub rate limit or transient error) — so callers display partial counts.
     """
     bounded_per_page = max(1, min(100, int(per_page)))
     bounded_max_pages = max(1, int(max_pages))
     items = []
     truncated = False
     for page in range(1, bounded_max_pages + 1):
-        batch = list_pull_requests(
-            token, owner, repo, state=state, per_page=bounded_per_page, page=page,
-        ) or []
+        if page > 1 and deadline is not None and time.monotonic() >= float(deadline):
+            logger.warning('Stopping PR pagination for %s/%s at page %d: deadline reached', owner, repo, page)
+            truncated = True
+            break
+        try:
+            batch = list_pull_requests(
+                token,
+                owner,
+                repo,
+                state=state,
+                per_page=bounded_per_page,
+                page=page,
+                sort=sort,
+                direction=direction,
+            ) or []
+        except Exception as exc:
+            if page == 1 or isinstance(
+                exc, (GitHubTokenExpiredError, GitHubPermissionError, GitHubOrgRestrictionError)
+            ):
+                raise
+            if isinstance(exc, GitHubAPIError) and getattr(exc, 'status_code', None) in (401, 403, 404):
+                raise
+            logger.warning(
+                'PR pagination stopped early for %s/%s at page %d (%s); returning partial count',
+                owner,
+                repo,
+                page,
+                type(exc).__name__,
+            )
+            truncated = True
+            break
         items.extend(batch)
         if len(batch) < bounded_per_page:
             break
@@ -465,22 +505,44 @@ def list_issues(token, owner, repo, state="open", per_page=30, page=1):
     return _cached_get(url, token, params)
 
 
-def list_all_issues(token, owner, repo, state="open", per_page=100, max_pages=10):
+def list_all_issues(token, owner, repo, state="open", per_page=100, max_pages=10, deadline=None):
     """
-    Paginate through all non-PR issues (up to `max_pages` pages of `per_page`).
+    Paginate through all non-PR issues (up to `max_pages` pages and optional `deadline`).
 
     Uses the unfiltered batch size to detect the final page so mixed PR entries
     on GitHub's /issues endpoint never truncate real issue counts prematurely.
-    Returns `(issues, truncated)`.
+    If a later page fails (e.g. rate limit or transient error) or the deadline
+    elapses, returns already-fetched issues with `truncated=True`.
     """
     bounded_per_page = max(1, min(100, int(per_page)))
     bounded_max_pages = max(1, int(max_pages))
     items = []
     truncated = False
     for page in range(1, bounded_max_pages + 1):
-        batch = list_issues(
-            token, owner, repo, state=state, per_page=bounded_per_page, page=page,
-        ) or []
+        if page > 1 and deadline is not None and time.monotonic() >= float(deadline):
+            logger.warning('Stopping issue pagination for %s/%s at page %d: deadline reached', owner, repo, page)
+            truncated = True
+            break
+        try:
+            batch = list_issues(
+                token, owner, repo, state=state, per_page=bounded_per_page, page=page,
+            ) or []
+        except Exception as exc:
+            if page == 1 or isinstance(
+                exc, (GitHubTokenExpiredError, GitHubPermissionError, GitHubOrgRestrictionError)
+            ):
+                raise
+            if isinstance(exc, GitHubAPIError) and getattr(exc, 'status_code', None) in (401, 403, 404):
+                raise
+            logger.warning(
+                'Issue pagination stopped early for %s/%s at page %d (%s); returning partial count',
+                owner,
+                repo,
+                page,
+                type(exc).__name__,
+            )
+            truncated = True
+            break
         items.extend(i for i in batch if isinstance(i, dict) and 'pull_request' not in i)
         if len(batch) < bounded_per_page:
             break

@@ -892,3 +892,67 @@ class RepoHealthPaginationAndCountsTests(TestCase):
         )
         self.assertIn('scoped to reviewed sample; 16 PR(s) unreviewed', summary)
         self.assertIn('reviewed 1 of 17 open PR(s)', summary)
+
+    def test_out_of_order_prs_request_updated_desc_and_select_latest_five(self):
+        # Deliberately out-of-order across 2 pages; PRs #3, #105, #7, #102, #1 have newest updated_at
+        page1 = [
+            {**_make_pr(1, sha='s1'), 'updated_at': '2026-12-20T10:00:00Z'},
+            {**_make_pr(2, sha='s2'), 'updated_at': '2026-11-01T00:00:00Z'},
+            {**_make_pr(3, sha='s3'), 'updated_at': '2026-12-23T09:00:00Z'},
+            *[
+                {**_make_pr(i, sha=f's{i}'), 'updated_at': '2026-10-01T00:00:00Z'}
+                for i in range(4, 101)
+            ],
+        ]
+        page1[3] = {**_make_pr(7, sha='s7'), 'updated_at': '2026-12-22T12:00:00Z'}
+        page2 = [
+            {**_make_pr(102, sha='s102'), 'updated_at': '2026-12-21T08:00:00Z'},
+            {**_make_pr(105, sha='s105'), 'updated_at': '2026-12-23T07:00:00Z'},
+        ]
+        seen_kwargs = []
+
+        def fake_list(token, owner, repo, state='open', per_page=30, page=1, sort=None, direction=None):
+            seen_kwargs.append((page, per_page, sort, direction))
+            return page1 if page == 1 else page2
+
+        with patch.object(gh, 'list_pull_requests', side_effect=fake_list):
+            all_prs, truncated = gh.list_all_pull_requests(
+                'tok', 'octo', 'ooo', state='open', per_page=100, max_pages=10,
+            )
+        self.assertFalse(truncated)
+        self.assertEqual(seen_kwargs, [(1, 100, 'updated', 'desc'), (2, 100, 'updated', 'desc')])
+        targets, note = repo_health_agent._select_pr_targets(all_prs, limit=5)
+        self.assertEqual([t['number'] for t in targets], [3, 105, 7, 102, 1])
+        self.assertIn('5 most recently updated open PRs out of 102', note)
+
+    def test_later_page_rate_limit_or_deadline_marks_partial_count(self):
+        full_page = [{'number': i, 'title': f'PR {i}'} for i in range(1, 101)]
+
+        def rate_limit_page2(token, owner, repo, **kwargs):
+            if kwargs.get('page') == 2:
+                raise gh.GitHubRateLimitError(retry_after=60)
+            return full_page
+
+        with patch.object(gh, 'list_pull_requests', side_effect=rate_limit_page2):
+            prs, prs_trunc = gh.list_all_pull_requests('tok', 'octo', 'rl', per_page=100, max_pages=5)
+        self.assertEqual(len(prs), 100)
+        self.assertTrue(prs_trunc)
+
+        def rate_limit_issue_page2(token, owner, repo, **kwargs):
+            if kwargs.get('page') == 2:
+                raise gh.GitHubRateLimitError(retry_after=60)
+            return [{'number': i, 'title': f'Issue {i}'} for i in range(1, 101)]
+
+        with patch.object(gh, 'list_issues', side_effect=rate_limit_issue_page2):
+            issues, issues_trunc = gh.list_all_issues('tok', 'octo', 'rl', per_page=100, max_pages=5)
+        self.assertEqual(len(issues), 100)
+        self.assertTrue(issues_trunc)
+
+        # Expired deadline stops before page 2 and returns partial count with truncated=True
+        with patch.object(gh, 'list_pull_requests', return_value=full_page) as mock_prs:
+            prs_dl, dl_trunc = gh.list_all_pull_requests(
+                'tok', 'octo', 'dl', per_page=100, max_pages=5, deadline=0.0,
+            )
+        self.assertEqual(mock_prs.call_count, 1)
+        self.assertEqual(len(prs_dl), 100)
+        self.assertTrue(dl_trunc)

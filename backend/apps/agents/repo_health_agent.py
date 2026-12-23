@@ -665,20 +665,38 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
     pr_deadline = deadline - SUMMARY_DEADLINE_RESERVE_SECONDS
     _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching open PRs and issues...', uid=uid)
 
-    # Fetch ALL open PRs and issues (paginated, PRs excluded from issues) with caller's token
-    # BEFORE any cache reads (access scoping).
+    # Fetch ALL open PRs and issues (paginated, PRs sorted by updated desc, PRs excluded
+    # from issues) within the 70s health-check deadline BEFORE any cache reads (access scoping).
+    fetch_deadline = min(pr_deadline, time.monotonic() + 20.0)
     prs = []
     prs_truncated = False
     issues = []
     issues_truncated = False
     with ThreadPoolExecutor(max_workers=2) as executor:
-        pr_future = executor.submit(gh.list_all_pull_requests, token, owner, repo_name, state='open')
-        issue_future = executor.submit(gh.list_all_issues, token, owner, repo_name, state='open')
+        pr_future = executor.submit(
+            gh.list_all_pull_requests,
+            token,
+            owner,
+            repo_name,
+            state='open',
+            sort='updated',
+            direction='desc',
+            deadline=fetch_deadline,
+        )
+        issue_future = executor.submit(
+            gh.list_all_issues,
+            token,
+            owner,
+            repo_name,
+            state='open',
+            deadline=fetch_deadline,
+        )
         try:
             prs, prs_truncated = pr_future.result()
         except Exception as exc:
             if _is_access_error(exc):
                 raise
+            prs_truncated = True
             logger.error('[RepoHealthAgent] Failed to fetch PRs: %s', type(exc).__name__)
         try:
             raw_issues, issues_truncated = issue_future.result()
@@ -686,6 +704,7 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
         except Exception as exc:
             if _is_access_error(exc):
                 raise
+            issues_truncated = True
             logger.error('[RepoHealthAgent] Failed to fetch issues: %s', type(exc).__name__)
 
     all_prs = prs or []
