@@ -169,17 +169,40 @@ class TestCleanupStaleRuns(unittest.TestCase):
         # Check that add_arguments method exists and has the expected args
         assert hasattr(cmd, 'add_arguments'), "Command should have add_arguments method"
 
-    @patch('apps.core.management.commands.cleanup_stale_runs._get_firestore_client')
-    def test_account_deletion_cascade(self, mock_get_client):
-        """Test that account deletion cascades to run states."""
+    def test_account_deletion_cascades_to_run_states_and_health_reports(self):
+        """delete_user_data must recursively delete run_states and health_reports docs."""
+        from apps.core import firestore_client
 
-        mock_firestore = MagicMock()
-        mock_get_client.return_value = mock_firestore
+        db = MagicMock()
+        user_ref = db.collection.return_value.document.return_value
 
-        # Just verify the structure - the delete_user_data function should handle
-        # cascade deletion of run_states under user's repo_data via recursive delete_collection
-        from apps.core.management.commands.cleanup_stale_runs import Command
+        repo_data_coll = MagicMock()
+        repo_doc = MagicMock()
 
-        cmd = Command()
-        # verify Command can be instantiated
-        assert cmd is not None
+        run_states_coll = MagicMock()
+        health_reports_coll = MagicMock()
+        repo_doc.reference.collections.return_value = [run_states_coll, health_reports_coll]
+
+        run_state_doc = MagicMock()
+        run_state_doc.reference.collections.return_value = []
+        health_report_doc = MagicMock()
+        health_report_doc.reference.collections.return_value = []
+
+        run_states_coll.stream.return_value = [run_state_doc]
+        health_reports_coll.stream.return_value = [health_report_doc]
+        repo_data_coll.stream.return_value = [repo_doc]
+        user_ref.collections.return_value = [repo_data_coll]
+
+        batch = MagicMock()
+        db.batch.return_value = batch
+
+        with patch.object(firestore_client, '_get_firestore_client', return_value=db), \
+             patch.object(firestore_client, 'clear_user_rtdb_data'), \
+             patch.object(firestore_client, 'clear_user_redis_data'):
+            self.assertTrue(firestore_client.delete_user_data('del-user'))
+
+        deleted_refs = [c.args[0] for c in batch.delete.call_args_list]
+        self.assertIn(run_state_doc.reference, deleted_refs, 'run_states document was not deleted')
+        self.assertIn(health_report_doc.reference, deleted_refs, 'health_reports document was not deleted')
+        self.assertIn(repo_doc.reference, deleted_refs)
+        self.assertIn(user_ref, deleted_refs)

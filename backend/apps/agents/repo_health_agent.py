@@ -69,7 +69,7 @@ def _retry_with_max_attempts(func, max_retries: int = MAX_RETRIES_PER_ITEM, *arg
                 '[RepoHealthAgent] Attempt %d/%d failed for %s: %s',
                 attempt + 1,
                 max_retries,
-                func.__name__,
+                getattr(func, '__name__', 'target'),
                 type(exc).__name__,
             )
             time.sleep(wait_seconds)
@@ -225,6 +225,22 @@ def _map_summary_error(exc: Exception) -> tuple[str, str]:
         'AI summary generation is temporarily unavailable. Please retry the summary later.',
     )
     return message, code
+
+
+# PR-review error codes that mean "AI quota/rate limit exhausted": the run must
+# PAUSE (leave the remaining items unprocessed for Continue), not mark them failed.
+_PAUSE_ERROR_CODES = frozenset({
+    'AI_ALL_PROVIDERS_CAPPED',
+    'AI_RATE_LIMITED',
+    'AI_SERVICE_UNAVAILABLE',
+})
+
+_PAUSE_MESSAGE = 'AI quota or rate limit reached. Run paused; use Continue after the limit resets.'
+
+
+def _is_pause_exception(exc: Exception) -> bool:
+    """True when an exception means AI quota/rate limit (pause) rather than a hard failure."""
+    return isinstance(exc, (ai_client.AIRateLimitError, ai_client.AIServiceUnavailableError))
 
 
 def _safe_refund_daily_budget(reservation_key: str | None, amount: int = 1) -> None:
@@ -754,6 +770,8 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
     failed_prs: list[dict] = []
     cached_pr_count = 0
     ai_pr_success_count = 0
+    paused = False
+    pause_reason = None
 
     # Reserve one daily AI budget slot per health check run after access is verified.
     reservation_key = ai_client.reserve_daily_budget(1)
@@ -831,10 +849,27 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                 if ok:
                     pr_reviews.append(entry)
                     ai_pr_success_count += 1
+                elif entry.get('code') in _PAUSE_ERROR_CODES:
+                    # Quota/rate limit: pause; the remaining PRs resume on Continue.
+                    paused = True
+                    pause_reason = _PAUSE_MESSAGE
+                    logger.warning(
+                        '[RepoHealthAgent] Pausing PR review at #%s (code=%s)',
+                        pr_number, entry.get('code'),
+                    )
+                    break
                 else:
                     failed_prs.append(entry)
                 completed += 1
             except Exception as exc:
+                if _is_pause_exception(exc):
+                    paused = True
+                    pause_reason = _PAUSE_MESSAGE
+                    logger.warning(
+                        '[RepoHealthAgent] Pausing PR review at #%s (%s)',
+                        pr_number, type(exc).__name__,
+                    )
+                    break
                 logger.warning(
                     '[RepoHealthAgent] AI review failed for PR #%s: %s',
                     pr_number, type(exc).__name__
@@ -872,6 +907,9 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
     # Process issues in batches of ISSUE_BATCH_SIZE (15 per AI call)
     issue_summaries = []
     for batch_start in range(0, len(all_issues), ISSUE_BATCH_SIZE):
+        if paused:
+            # Paused earlier (quota/rate limit): leave the remaining issues unprocessed.
+            break
         batch = all_issues[batch_start:batch_start + ISSUE_BATCH_SIZE]
         if not batch:
             continue
@@ -927,6 +965,14 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                     }
                     issue_summaries.append(summary_entry)
         except Exception as exc:
+            if _is_pause_exception(exc):
+                paused = True
+                pause_reason = _PAUSE_MESSAGE
+                logger.warning(
+                    '[RepoHealthAgent] Pausing issue triage at batch_start=%d (%s)',
+                    batch_start, type(exc).__name__,
+                )
+                break
             logger.warning(
                 '[RepoHealthAgent] Issue triage batch failed (batch_start=%d): %s',
                 batch_start,
@@ -1033,12 +1079,17 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
         'summaryFallback': summary_fallback,
         'summaryError': summary_error,
         'summaryErrorCode': summary_error_code,
+        'paused': paused,
+        'pauseReason': pause_reason,
         'generatedAt': now.isoformat(),
     }
 
     db.save_health_report(repo_id, report_id, report, uid=uid)
 
-    _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Health report complete!', uid=uid)
+    if paused:
+        _report_progress(repo_id, job_id, progress_cb, 'paused', 100, pause_reason, uid=uid)
+    else:
+        _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Health report complete!', uid=uid)
     if job_id:
         db.clear_job_status(repo_id, job_id, uid=uid)
 

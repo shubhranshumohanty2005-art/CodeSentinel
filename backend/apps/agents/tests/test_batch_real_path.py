@@ -143,28 +143,42 @@ class RealRunPathBatchTests(unittest.TestCase):
         self.assertEqual(report['cachedPRCount'], 17)
         self.assertEqual(report['openPRCount'], 17)
 
-    def test_quota_running_out_still_completes_with_failures(self):
+    def test_quota_pauses_run_and_continue_processes_only_remaining(self):
+        """Quota exhaustion must PAUSE (not fail items); Continue reviews only what is left."""
         from apps.ai.ai_client import AllProvidersCappedError
 
-        prs = [_make_pr(i, sha=f'sha-{i}') for i in range(1, 4)]
+        prs = [_make_pr(i, sha=f'sha-{i}') for i in range(1, 6)]  # 5 PRs
+        calls = {'n': 0}
 
-        def capped(pr, diff, **kwargs):
-            raise AllProvidersCappedError('quota exhausted')
-
-        def generate_capped(prompt, **kwargs):
-            if prompt.startswith('Triage these'):
+        def summarize_then_cap(diff, **kwargs):
+            calls['n'] += 1
+            if calls['n'] > 2:
                 raise AllProvidersCappedError('quota exhausted')
-            return {'content': 'Health Score: 50/100 (fallback)', 'provider': 'nvidia'}
+            return _make_diff_summary(risk_level='low')
 
-        with _RunHarness(
-            prs, [_issue(1)], summarize_side_effect=capped, generate_side_effect=generate_capped,
-        ):
-            report = repo_health_agent.run('octo/mcp-hub', 'user-1')
+        # Run 1: two reviews succeed, then quota is exhausted.
+        with patch.object(repo_health_agent.time, 'sleep'), \
+             _RunHarness(prs, [], summarize_side_effect=summarize_then_cap):
+            report1 = repo_health_agent.run('octo/mcp-hub', 'user-1')
 
-        # Quota exhaustion is handled gracefully: no crash, PRs marked failed.
-        self.assertIsNotNone(report)
-        self.assertEqual(report['openPRCount'], 0)
-        self.assertEqual(report['failedPRCount'], 3)
+        self.assertTrue(report1['paused'])
+        self.assertIsNotNone(report1['pauseReason'])
+        # The paused PR and everything after it are NOT marked failed.
+        self.assertEqual(report1['failedPRCount'], 0)
+        self.assertEqual({r['number'] for r in report1['prReviews']}, {1, 2})
+
+        # Continue: the two done reviews are saved; only the remaining 3 are reviewed.
+        saved_map = {
+            (i, f'sha-{i}'): {'number': i, 'headSha': f'sha-{i}', 'summary': 'ok', 'risk_level': 'low'}
+            for i in (1, 2)
+        }
+        with _RunHarness(prs, [], saved_map=saved_map) as h2:
+            report2 = repo_health_agent.run('octo/mcp-hub', 'user-1')
+
+        self.assertFalse(report2['paused'])
+        self.assertEqual(h2.mock_summarize.call_count, 3)  # only remaining PRs 3,4,5
+        self.assertEqual({r['number'] for r in report2['prReviews']}, {1, 2, 3, 4, 5})
+        self.assertEqual(report2['failedPRCount'], 0)
 
     def test_two_tabs_second_run_is_lock_contended(self):
         from apps.agents.batch_state import acquire_run_lock, release_run_lock

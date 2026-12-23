@@ -1,0 +1,71 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
+name: Cleanup Stale Runs
+
+# Deletes expired batch run state and old health reports (Firestore TTL policy):
+#   - incomplete runs: 7 days after last activity (expireAt)
+#   - finished reports: 90 days after completion (expireAt)
+# Runs the Django management command `cleanup_stale_runs`.
+
+on:
+  schedule:
+    # Daily at 03:00 UTC
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cleanup-runs
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Delete expired run states and health reports
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check secret configuration
+        id: config
+        shell: bash
+        env:
+          HAS_SA: ${{ secrets.FIREBASE_ADMIN_SA_JSON != '' }}
+        run: |
+          if [ "${HAS_SA}" != "true" ]; then
+            echo "::notice::FIREBASE_ADMIN_SA_JSON secret is not configured; skipping cleanup."
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout repository
+        if: steps.config.outputs.configured == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        if: steps.config.outputs.configured == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install backend dependencies
+        if: steps.config.outputs.configured == 'true'
+        shell: bash
+        run: |
+          cd backend
+          python -m pip install --no-cache-dir -r requirements.txt
+
+      - name: Run cleanup command
+        if: steps.config.outputs.configured == 'true'
+        shell: bash
+        env:
+          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+          DJANGO_DEBUG: "False"
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+          FIREBASE_ADMIN_SDK_JSON: ${{ secrets.FIREBASE_ADMIN_SA_JSON }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+        run: |
+          cd backend
+          python manage.py cleanup_stale_runs

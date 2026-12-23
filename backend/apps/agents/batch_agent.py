@@ -104,24 +104,33 @@ def run_batch_health(uid, repo_fulls, run_id=None, progress_cb=None):
             progress_cb=progress_cb,
         )
 
-        # Update run state with completion
+        # Quota/rate limit pauses the run instead of failing it; the remaining
+        # items resume on Continue.
+        paused = bool(result.get('paused'))
+        final_status = 'paused' if paused else 'completed'
+
+        # Update run state (paused keeps expireAt as-is so it is not reaped early)
         if db:
             ref = db.collection('users').document(uid).collection('repo_data').document(repo_id)\
                 .collection('run_states').document(run_id)
-            ref.update({
-                'status': 'completed',
+            update_fields = {
+                'status': final_status,
                 'updatedAt': datetime.now(timezone.utc).isoformat(),
-                'expireAt': datetime.now(timezone.utc).isoformat(),
-            })
+            }
+            if not paused:
+                update_fields['expireAt'] = datetime.now(timezone.utc).isoformat()
+            ref.update(update_fields)
 
         return {
-            'status': 'completed',
+            'status': final_status,
+            'paused': paused,
+            'pauseReason': result.get('pauseReason'),
             'completedRepos': 1,
             'totalRepos': 1,
             'totalPrs': result.get('totalPrs', 0),
             'totalIssues': result.get('totalIssues', 0),
             'results': result.get('results', {}),
-            'repoResults': [{'repoFullName': first_repo, 'status': 'completed', 'reportId': run_id}],
+            'repoResults': [{'repoFullName': first_repo, 'status': final_status, 'reportId': run_id}],
         }
 
     except Exception as exc:
