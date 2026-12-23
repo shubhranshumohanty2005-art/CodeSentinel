@@ -1470,8 +1470,63 @@ def _ai_mock_enabled() -> bool:
     return True
 
 
+AI_MOCK_FAIL_AFTER_ENV = 'AI_MOCK_FAIL_AFTER'
+_AI_MOCK_CALLS_KEY = 'ai_mock:calls'
+_AI_MOCK_FAIL_AFTER_KEY = 'ai_mock:fail_after'
+_mock_call_count = 0
+
+
+def _mock_bump_call() -> int:
+    """Increment the mock AI call counter (Redis so it spans processes, else in-memory)."""
+    global _mock_call_count
+    r = get_redis()
+    if r is not None:
+        try:
+            return int(r.incr(_AI_MOCK_CALLS_KEY))
+        except Exception:
+            pass
+    _mock_call_count += 1
+    return _mock_call_count
+
+
+def _mock_fail_after() -> int:
+    """Number of mock AI calls allowed before a simulated quota pause (0 = never)."""
+    r = get_redis()
+    if r is not None:
+        try:
+            raw = r.get(_AI_MOCK_FAIL_AFTER_KEY)
+            if raw:
+                return int(raw)
+        except Exception:
+            pass
+    try:
+        return int(os.getenv(AI_MOCK_FAIL_AFTER_ENV, '0') or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def reset_ai_mock_state(fail_after: int | None = None) -> None:
+    """Reset the mock call counter and (optionally) set the pause threshold. Local-only."""
+    global _mock_call_count
+    _mock_call_count = 0
+    r = get_redis()
+    if r is not None:
+        try:
+            r.delete(_AI_MOCK_CALLS_KEY)
+            if fail_after is None:
+                r.delete(_AI_MOCK_FAIL_AFTER_KEY)
+            else:
+                r.set(_AI_MOCK_FAIL_AFTER_KEY, int(fail_after))
+        except Exception:
+            pass
+
+
 def _mock_ai_response(prompt, system, json_mode):
     """Deterministic canned AI response for local UI walkthroughs (never in production)."""
+    count = _mock_bump_call()
+    limit = _mock_fail_after()
+    if limit and count > limit:
+        raise AllProvidersCappedError('Mock quota exhausted (local AI mock mode).')
     text = prompt or ''
     if text.startswith('Triage these'):
         content = '[]'
