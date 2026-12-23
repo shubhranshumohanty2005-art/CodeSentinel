@@ -26,7 +26,17 @@ export function getFailedPRs(report) {
 
 export function getHealthCounts(report) {
   if (!report || typeof report !== 'object') {
-    return { reviewed: 0, total: null, failed: 0, cached: 0 };
+    return {
+      reviewed: 0,
+      total: null,
+      failed: 0,
+      unreviewed: 0,
+      cached: 0,
+      issues: 0,
+      prsTruncated: false,
+      issuesTruncated: false,
+      selectionNote: '',
+    };
   }
 
   const failedList = getFailedPRs(report);
@@ -56,9 +66,41 @@ export function getHealthCounts(report) {
   }
 
   const total = toNonNegInt(report.totalOpenPRs);
+  const explicitUnreviewed = toNonNegInt(report.unreviewedPRCount);
+  const unreviewed = explicitUnreviewed ?? (total !== null ? Math.max(0, total - reviewed - failed) : 0);
   const cached = toNonNegInt(report.cachedPRCount) ?? 0;
+  const issues = toNonNegInt(report.totalOpenIssues) ?? toNonNegInt(report.openIssueCount) ?? 0;
+  const selectionNote = typeof report.prSelectionNote === 'string'
+    ? report.prSelectionNote.trim()
+    : '';
 
-  return { reviewed, total, failed, cached };
+  return {
+    reviewed,
+    total,
+    failed,
+    unreviewed,
+    cached,
+    issues,
+    prsTruncated: report.prsTruncated === true,
+    issuesTruncated: report.issuesTruncated === true,
+    selectionNote,
+  };
+}
+
+export function formatReviewedPRLabel(counts) {
+  if (!counts || typeof counts !== 'object') {
+    return '0 Open PRs Reviewed';
+  }
+  const reviewed = toNonNegInt(counts.reviewed) ?? 0;
+  const total = toNonNegInt(counts.total);
+  if (total === 0) {
+    return '0 Open PRs';
+  }
+  if (total !== null && (total > reviewed || counts.prsTruncated)) {
+    const totalLabel = counts.prsTruncated ? `${total}+` : String(total);
+    return `${reviewed} of ${totalLabel} open PRs reviewed`;
+  }
+  return 'Open PRs Reviewed';
 }
 
 export function isSummaryFallback(report) {

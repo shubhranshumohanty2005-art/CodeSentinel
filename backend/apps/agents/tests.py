@@ -730,3 +730,165 @@ class RepoHealthEndToEndTests(TestCase):
         self.assertEqual(rep5['aiProvider'], 'nvidia')
         self.assertEqual(rep5['cachedPRCount'], 2)
         self.assertEqual(rep5['openPRCount'], 2)
+
+
+class RepoHealthPaginationAndCountsTests(TestCase):
+    """Tests for true open PR/issue counts with pagination, sample selection, and prompt honesty."""
+
+    def test_17_open_prs_reviews_5_most_recently_updated_and_scopes_prompt(self):
+        prs = [
+            {
+                **_make_pr(i, title=f'PR {i}', sha=f'sha-{i}'),
+                'updated_at': f'2026-12-{i:02d}T12:00:00Z',
+            }
+            for i in range(1, 18)
+        ]
+        # Mix 3 real issues with PR entries so PRs are never counted as issues.
+        raw_issues = [
+            {'number': 100 + i, 'title': f'Issue {i}', 'labels': []} for i in range(1, 4)
+        ] + [
+            {'number': 1, 'title': 'PR as issue', 'pull_request': {'url': 'https://example.test/1'}},
+        ]
+
+        captured_prompt = {}
+
+        def fake_generate(prompt, **kwargs):
+            captured_prompt['text'] = prompt
+            return {'content': '### Health Score: 80/100', 'provider': 'nvidia'}
+
+        with patch.object(repo_health_agent.db, 'get_github_token', return_value='gho_tok'), \
+             patch.object(repo_health_agent.db, 'save_health_report', return_value=True), \
+             patch.object(repo_health_agent.db, 'update_job_status'), \
+             patch.object(repo_health_agent.db, 'clear_job_status'), \
+             patch.object(repo_health_agent.gh, 'list_pull_requests', return_value=prs), \
+             patch.object(repo_health_agent.gh, 'list_issues', return_value=raw_issues), \
+             patch.object(repo_health_agent.gh, 'get_pr_diff', return_value='diff --git a/a.py b/a.py\n+x = 1'), \
+             patch.object(repo_health_agent, 'summarize_diff', return_value=_make_diff_summary(risk_level='low')), \
+             patch.object(repo_health_agent, 'cache_get_json', return_value=None), \
+             patch.object(repo_health_agent, 'cache_set_json', return_value=True), \
+             patch.object(repo_health_agent.ai_client, 'reserve_daily_budget', return_value='rk'), \
+             patch.object(repo_health_agent.ai_client, 'refund_daily_budget'), \
+             patch.object(repo_health_agent.ai_client, 'generate', side_effect=fake_generate):
+            report = repo_health_agent.run('octo/mcp-hub', 'user-1')
+
+        self.assertEqual(report['openPRCount'], 5)
+        self.assertEqual(report['totalOpenPRs'], 17)
+        self.assertEqual(report['unreviewedPRCount'], 12)
+        self.assertEqual(report['failedPRCount'], 0)
+        self.assertFalse(report['prsTruncated'])
+        self.assertEqual(report['openIssueCount'], 3)
+        self.assertEqual(report['totalOpenIssues'], 3)
+        self.assertEqual(report['prSelectionMethod'], 'most_recently_updated')
+        self.assertIn('5 most recently updated open PRs out of 17', report['prSelectionNote'])
+        # Selected the 5 highest updated_at timestamps (PRs 13..17)
+        reviewed_numbers = {r['number'] for r in report['prReviews']}
+        self.assertEqual(reviewed_numbers, {13, 14, 15, 16, 17})
+
+        prompt = captured_prompt['text']
+        self.assertIn('Total open PRs: 17 (reviewed: 5, failed: 0, unreviewed: 12)', prompt)
+        self.assertIn('Total open issues (excluding PRs): 3', prompt)
+        self.assertIn('IMPORTANT SAMPLE SCOPE', prompt)
+        self.assertIn('Do NOT describe "all open PRs"', prompt)
+
+    def test_over_100_prs_and_mixed_issues_paginate_across_multiple_pages(self):
+        page1_prs = [
+            {**_make_pr(i, title=f'PR {i}', sha=f'sha-{i}'), 'updated_at': f'2026-11-01T00:{i % 60:02d}:00Z'}
+            for i in range(1, 101)
+        ]
+        page2_prs = [
+            {**_make_pr(i, title=f'PR {i}', sha=f'sha-{i}'), 'updated_at': '2026-12-23T00:00:00Z'}
+            for i in range(101, 126)
+        ]
+        # Page 1 of /issues contains 100 PRs (0 real issues), page 2 has 4 real issues + 2 PRs
+        page1_issues = [
+            {'number': i, 'title': f'PR {i}', 'pull_request': {'url': f'https://example.test/{i}'}}
+            for i in range(1, 101)
+        ]
+        page2_issues = [
+            {'number': 200 + i, 'title': f'Real issue {i}', 'labels': []} for i in range(1, 5)
+        ] + [
+            {'number': 101, 'title': 'PR 101', 'pull_request': {'url': 'https://example.test/101'}},
+            {'number': 102, 'title': 'PR 102', 'pull_request': {'url': 'https://example.test/102'}},
+        ]
+
+        def fake_list_prs(token, owner, repo, state='open', per_page=30, page=1, **kwargs):
+            return page1_prs if page == 1 else (page2_prs if page == 2 else [])
+
+        def fake_list_issues(token, owner, repo, state='open', per_page=30, page=1, **kwargs):
+            return page1_issues if page == 1 else (page2_issues if page == 2 else [])
+
+        with patch.object(repo_health_agent.db, 'get_github_token', return_value='gho_tok'), \
+             patch.object(repo_health_agent.db, 'save_health_report', return_value=True), \
+             patch.object(repo_health_agent.db, 'update_job_status'), \
+             patch.object(repo_health_agent.db, 'clear_job_status'), \
+             patch.object(repo_health_agent.gh, 'list_pull_requests', side_effect=fake_list_prs) as mock_prs, \
+             patch.object(repo_health_agent.gh, 'list_issues', side_effect=fake_list_issues) as mock_issues, \
+             patch.object(repo_health_agent.gh, 'get_pr_diff', return_value='diff --git a/a.py b/a.py\n+x = 1'), \
+             patch.object(repo_health_agent, 'summarize_diff', return_value=_make_diff_summary(risk_level='low')), \
+             patch.object(repo_health_agent, 'cache_get_json', return_value=None), \
+             patch.object(repo_health_agent, 'cache_set_json', return_value=True), \
+             patch.object(repo_health_agent.ai_client, 'reserve_daily_budget', return_value='rk'), \
+             patch.object(repo_health_agent.ai_client, 'refund_daily_budget'), \
+             patch.object(
+                 repo_health_agent.ai_client,
+                 'generate',
+                 return_value={'content': '### Health Score: 70/100', 'provider': 'nvidia'},
+             ):
+            report = repo_health_agent.run('octo/huge-repo', 'user-1')
+
+        self.assertEqual(mock_prs.call_count, 2)
+        self.assertEqual(mock_issues.call_count, 2)
+        self.assertEqual(report['totalOpenPRs'], 125)
+        self.assertEqual(report['openPRCount'], 5)
+        self.assertEqual(report['unreviewedPRCount'], 120)
+        self.assertFalse(report['prsTruncated'])
+        self.assertEqual(report['openIssueCount'], 4)
+        self.assertEqual(report['totalOpenIssues'], 4)
+        self.assertFalse(report['issuesTruncated'])
+
+    def test_zero_open_prs_reports_cleanly_without_sample_warning(self):
+        captured_prompt = {}
+
+        def fake_generate(prompt, **kwargs):
+            captured_prompt['text'] = prompt
+            return {'content': '### Health Score: 100/100', 'provider': 'nvidia'}
+
+        with patch.object(repo_health_agent.db, 'get_github_token', return_value='gho_tok'), \
+             patch.object(repo_health_agent.db, 'save_health_report', return_value=True), \
+             patch.object(repo_health_agent.db, 'update_job_status'), \
+             patch.object(repo_health_agent.db, 'clear_job_status'), \
+             patch.object(repo_health_agent.gh, 'list_pull_requests', return_value=[]), \
+             patch.object(repo_health_agent.gh, 'list_issues', return_value=[]), \
+             patch.object(repo_health_agent, 'summarize_diff') as mock_sum, \
+             patch.object(repo_health_agent.ai_client, 'reserve_daily_budget', return_value='rk'), \
+             patch.object(repo_health_agent.ai_client, 'refund_daily_budget'), \
+             patch.object(repo_health_agent.ai_client, 'generate', side_effect=fake_generate):
+            report = repo_health_agent.run('octo/empty-repo', 'user-1')
+
+        mock_sum.assert_not_called()
+        self.assertEqual(report['openPRCount'], 0)
+        self.assertEqual(report['totalOpenPRs'], 0)
+        self.assertEqual(report['unreviewedPRCount'], 0)
+        self.assertEqual(report['openIssueCount'], 0)
+        self.assertEqual(report['prSelectionNote'], 'No open PRs found.')
+        self.assertNotIn('IMPORTANT SAMPLE SCOPE', captured_prompt['text'])
+
+    def test_truncation_flag_set_when_max_pages_full(self):
+        full_page = [{'number': i, 'title': f'PR {i}'} for i in range(1, 101)]
+        with patch.object(gh, 'list_pull_requests', return_value=full_page):
+            items, truncated = gh.list_all_pull_requests('tok', 'octo', 'mega', per_page=100, max_pages=2)
+        self.assertEqual(len(items), 200)
+        self.assertTrue(truncated)
+
+    def test_fallback_summary_scopes_score_to_reviewed_sample(self):
+        summary = repo_health_agent.build_fallback_summary(
+            'octo/mcp-hub',
+            [{'number': 17, 'title': 'Bump foo', 'risk_level': 'low'}],
+            [],
+            [],
+            total_open_prs=17,
+            unreviewed_pr_count=16,
+            total_open_issues=0,
+        )
+        self.assertIn('scoped to reviewed sample; 16 PR(s) unreviewed', summary)
+        self.assertIn('reviewed 1 of 17 open PR(s)', summary)

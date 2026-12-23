@@ -333,12 +333,44 @@ def get_file_content(token, owner, repo, path, ref="main"):
 
 # ── Pull Request Operations ───────────────────────────────────
 
-def list_pull_requests(token, owner, repo, state="open"):
+def list_pull_requests(token, owner, repo, state="open", per_page=30, page=1, sort=None, direction=None):
     """List pull requests for a repository."""
     clean_owner = validate_github_owner_or_repo(owner, 'owner')
     clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    bounded_per_page = max(1, min(100, int(per_page)))
+    bounded_page = max(1, int(page))
     url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/pulls"
-    return _cached_get(url, token, {"state": state, "per_page": 30})
+    params = {"state": state, "per_page": bounded_per_page}
+    if bounded_page > 1:
+        params["page"] = bounded_page
+    if sort:
+        params["sort"] = str(sort)
+    if direction:
+        params["direction"] = str(direction)
+    return _cached_get(url, token, params)
+
+
+def list_all_pull_requests(token, owner, repo, state="open", per_page=100, max_pages=10):
+    """
+    Paginate through all pull requests (up to `max_pages` pages of `per_page`).
+
+    Returns `(pull_requests, truncated)` where `truncated` is True when the final
+    fetched page was completely full (meaning additional pages may exist).
+    """
+    bounded_per_page = max(1, min(100, int(per_page)))
+    bounded_max_pages = max(1, int(max_pages))
+    items = []
+    truncated = False
+    for page in range(1, bounded_max_pages + 1):
+        batch = list_pull_requests(
+            token, owner, repo, state=state, per_page=bounded_per_page, page=page,
+        ) or []
+        items.extend(batch)
+        if len(batch) < bounded_per_page:
+            break
+        if page == bounded_max_pages:
+            truncated = True
+    return items, truncated
 
 
 def get_pull_request(token, owner, repo, pr_number):
@@ -420,12 +452,41 @@ def post_pr_review(token, owner, repo, pr_number, body, comments=None, event="CO
 
 # ── Issue Operations ──────────────────────────────────────────
 
-def list_issues(token, owner, repo, state="open", per_page=30):
+def list_issues(token, owner, repo, state="open", per_page=30, page=1):
     """List issues for a repository."""
     clean_owner = validate_github_owner_or_repo(owner, 'owner')
     clean_repo = validate_github_owner_or_repo(repo, 'repo')
+    bounded_per_page = max(1, min(100, int(per_page)))
+    bounded_page = max(1, int(page))
     url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}/issues"
-    return _cached_get(url, token, {"state": state, "per_page": per_page})
+    params = {"state": state, "per_page": bounded_per_page}
+    if bounded_page > 1:
+        params["page"] = bounded_page
+    return _cached_get(url, token, params)
+
+
+def list_all_issues(token, owner, repo, state="open", per_page=100, max_pages=10):
+    """
+    Paginate through all non-PR issues (up to `max_pages` pages of `per_page`).
+
+    Uses the unfiltered batch size to detect the final page so mixed PR entries
+    on GitHub's /issues endpoint never truncate real issue counts prematurely.
+    Returns `(issues, truncated)`.
+    """
+    bounded_per_page = max(1, min(100, int(per_page)))
+    bounded_max_pages = max(1, int(max_pages))
+    items = []
+    truncated = False
+    for page in range(1, bounded_max_pages + 1):
+        batch = list_issues(
+            token, owner, repo, state=state, per_page=bounded_per_page, page=page,
+        ) or []
+        items.extend(i for i in batch if isinstance(i, dict) and 'pull_request' not in i)
+        if len(batch) < bounded_per_page:
+            break
+        if page == bounded_max_pages:
+            truncated = True
+    return items, truncated
 
 
 def get_issue(token, owner, repo, issue_number):
