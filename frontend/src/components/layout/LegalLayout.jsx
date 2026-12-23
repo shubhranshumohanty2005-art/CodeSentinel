@@ -5,6 +5,7 @@ import { useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../../utils/markdownSafety';
 
 const SAFE_MARKDOWN_COMPONENTS = {
@@ -113,6 +114,7 @@ export default function LegalLayout({ title, lastUpdated, sections = [] }) {
               <ReactMarkdown
                 urlTransform={safeMarkdownUrlTransform}
                 components={SAFE_MARKDOWN_COMPONENTS}
+                remarkPlugins={[remarkGfm]}
               >
                 {s.body}
               </ReactMarkdown>
