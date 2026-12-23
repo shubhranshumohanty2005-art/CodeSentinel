@@ -23,7 +23,12 @@ export function readAiConsent(uid, storage = defaultStorage()) {
     const raw = storage.getItem(getConsentStorageKey(uid));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (parsed && parsed.consented === true && parsed.version && parsed.timestamp) {
+    if (
+      parsed
+      && parsed.consented === true
+      && parsed.version === AI_CONSENT_VERSION
+      && parsed.timestamp
+    ) {
       return parsed;
     }
     return null;

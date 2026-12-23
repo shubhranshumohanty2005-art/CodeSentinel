@@ -45,6 +45,23 @@ test('per-user consent persists version and timestamp and isolates users', () =>
   assert.equal(readAiConsent('user-a', storage), null);
 });
 
+test('readAiConsent rejects consent saved under an older AI_CONSENT_VERSION', () => {
+  const storage = createMemoryStorage();
+  storage.setItem(
+    'cs_ai_consent:legacy-user',
+    JSON.stringify({
+      consented: true,
+      version: '2026-12-04',
+      timestamp: '2026-12-04T00:00:00.000Z',
+    }),
+  );
+  assert.equal(readAiConsent('legacy-user', storage), null);
+
+  const fresh = writeAiConsent('legacy-user', true, storage);
+  assert.equal(fresh.version, AI_CONSENT_VERSION);
+  assert.equal(readAiConsent('legacy-user', storage)?.consented, true);
+});
+
 test('clearAllAiConsent removes all uid keys and legacy consent key', () => {
   const storage = createMemoryStorage();
   storage.setItem('cs_ai_diff_consent', 'true');
