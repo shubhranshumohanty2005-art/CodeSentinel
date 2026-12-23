@@ -15,6 +15,7 @@ import threading
 import time
 from django.http import JsonResponse
 from django.conf import settings
+from apps.core.local_dev import local_dev_enabled
 from apps.core.redis_client import cache_delete, cache_get_json, cache_set_json
 from apps.core.timing import timed
 
@@ -322,11 +323,15 @@ class FirebaseAuthMiddleware:
             request.firebase_token = None
             return self.get_response(request)
 
+        # Local-only auth bypass: requires an explicit opt-in flag, DEBUG/TESTING,
+        # and no hosting-platform markers. Never active in production / on Render.
+        local_auth = local_dev_enabled('LOCAL_DEV_AUTH')
+
         try:
             require_revocation_check = normalized_path in SENSITIVE_PATHS
             decoded_token = verify_firebase_token(token, check_revoked=require_revocation_check)
             if decoded_token is None:
-                if settings.DEBUG:
+                if local_auth:
                     request.user_id = 'dev-user'
                     request.firebase_token = None
                     return self.get_response(request)
@@ -337,7 +342,7 @@ class FirebaseAuthMiddleware:
 
             uid = decoded_token.get('uid') if isinstance(decoded_token, dict) else None
             if not isinstance(uid, str) or not uid.strip():
-                if settings.DEBUG:
+                if local_auth:
                     request.user_id = 'dev-user'
                     request.firebase_token = None
                     return self.get_response(request)
@@ -354,7 +359,7 @@ class FirebaseAuthMiddleware:
         except Exception as e:
             status_code, code, message = _classify_token_error(e)
             logger.warning(f"Firebase token verification failed (code={code}): {e}")
-            if settings.DEBUG:
+            if local_auth:
                 request.user_id = 'dev-user'
                 request.firebase_token = None
                 return self.get_response(request)

@@ -583,6 +583,10 @@ def get_github_token(uid):
     L2 (Redis encrypted-payload) caching so Firestore + Fernet decrypt
     do not run on every request.
     """
+    from apps.core.local_dev import local_dev_enabled
+    if local_dev_enabled('LOCAL_FAKE_GITHUB'):
+        # Local-only: a fake token paired with the fake GitHub client.
+        return 'local-fake-github-token'
     now = time.time()
     with _gh_token_cache_lock:
         entry = _gh_token_cache.get(uid)

@@ -441,6 +441,56 @@ def batch_run_cancel_view(request, run_id):
 
 
 @api_view(['GET'])
+def repo_health_estimate_view(request):
+    """GET /api/agents/repo-health/estimate/?repo=owner/name
+
+    Returns the batch estimate (counts, cached reviews, AI calls, batches,
+    remaining quota) computed with GitHub + cache only - no AI calls.
+    """
+    try:
+        uid = getattr(request, 'user_id', None)
+        if not uid:
+            return Response({'error': 'Not authenticated'}, status=401)
+
+        rl_result = enforce_rate_limit(request, 'GLOBAL', key_prefix='repo_health_estimate', user_id=uid)
+        if not rl_result.allowed:
+            return rl_result.error_response
+
+        repo_full = request.query_params.get('repo', '')
+        try:
+            owner, repo_name, _ = parse_repo_full_name(repo_full)
+        except InputValidationError as exc:
+            response = safe_error_response(
+                exc, request=request, code='INVALID_INPUT',
+                default_message='Invalid repository name.', status_code=400,
+                context='repo_health_estimate',
+            )
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        try:
+            estimate = repo_health_agent.build_repo_health_estimate(uid, f'{owner}/{repo_name}')
+        except PermissionError:
+            response = Response(
+                {
+                    'error': 'GitHub token not found. Please sign out and sign in again to re-authorize.',
+                    'code': 'GITHUB_TOKEN_MISSING',
+                    'reconnect': True,
+                },
+                status=401,
+            )
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        response = Response(estimate)
+        apply_rate_limit_headers(response, rl_result)
+        return response
+    except Exception:
+        logger.exception('Unexpected error in repo_health_estimate_view')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
+
+
+@api_view(['GET'])
 def get_health_report_view(request, repo_id):
     """GET /api/agents/repo-health/report/<repo_id>/"""
     try:

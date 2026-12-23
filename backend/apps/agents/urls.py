@@ -7,6 +7,7 @@ from . import views
 
 urlpatterns = [
     path('repo-health/run/', views.run_health_agent_view, name='run_health_agent'),
+    path('repo-health/estimate/', views.repo_health_estimate_view, name='repo_health_estimate'),
     path('repo-health/batch/run/', views.batch_run_health_agent_view, name='batch_run_health_agent'),
     path('repo-health/batch/run/<str:run_id>/', views.batch_run_status_view, name='batch_run_status'),
     path('repo-health/batch/run/<str:run_id>/cancel/', views.batch_run_cancel_view, name='batch_run_cancel'),

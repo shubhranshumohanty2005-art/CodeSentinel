@@ -444,6 +444,10 @@ export function runBatchHealth(uid, repo_fulls, opts) {
   return apiClient.post('/api/agents/repo-health/batch/run/', payload);
 }
 
+export function getBatchEstimate(repo) {
+  return apiClient.get('/api/agents/repo-health/estimate/', { params: { repo } });
+}
+
 export function getBatchRunStatus(run_id) {
   return apiClient.get(`/api/agents/repo-health/batch/run/${run_id}/`);
 }

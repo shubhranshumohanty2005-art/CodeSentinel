@@ -371,6 +371,50 @@ def _format_compact_issue_lines(issue_summaries: list[dict]) -> list[str]:
     return lines
 
 
+def build_repo_health_estimate(uid: str, repo_full: str) -> dict:
+    """Estimate the batch cost for a repo WITHOUT making any AI calls.
+
+    Fetches open PRs/issues (GitHub) and checks the review cache (Redis) only.
+    """
+    owner, _, repo_name = repo_full.partition('/')
+    token = db.get_github_token(uid)
+    if not token:
+        raise PermissionError('GitHub token not found.')
+
+    prs, prs_truncated = gh.list_all_pull_requests(token, owner, repo_name)
+    issues, issues_truncated = gh.list_all_issues(token, owner, repo_name)
+
+    cached_reviews = 0
+    for pr in prs:
+        head_sha = _extract_head_sha(pr)
+        if head_sha and get_cached_pr_review(repo_full, int(pr['number']), head_sha):
+            cached_reviews += 1
+
+    pr_count = len(prs)
+    issue_count = len(issues)
+    uncached_prs = max(0, pr_count - cached_reviews)
+    issue_calls = (issue_count + ISSUE_BATCH_SIZE - 1) // ISSUE_BATCH_SIZE if issue_count else 0
+    ai_calls = uncached_prs + issue_calls + 1  # +1 for the summary
+    batches = ((pr_count + PR_BATCH_SIZE - 1) // PR_BATCH_SIZE if pr_count else 0) + issue_calls
+
+    guard = ai_client.get_ai_guard_status()
+    remaining_quota = max(0, int(guard.get('daily_budget', 0)) - int(guard.get('daily_used', 0)))
+
+    return {
+        'repoFullName': repo_full,
+        'openPRs': pr_count,
+        'openIssues': issue_count,
+        'cachedReviews': cached_reviews,
+        'uncachedPRs': uncached_prs,
+        'aiCalls': ai_calls,
+        'batches': batches,
+        'remainingQuota': remaining_quota,
+        'quotaExhausted': bool(guard.get('quota_exhausted')),
+        'prsTruncated': bool(prs_truncated),
+        'issuesTruncated': bool(issues_truncated),
+    }
+
+
 def _select_pr_targets(all_prs: list[dict], limit: int = PR_BATCH_SIZE) -> tuple[list[dict], str]:
     """Order PRs for review (most recently updated first) and describe the plan.
 

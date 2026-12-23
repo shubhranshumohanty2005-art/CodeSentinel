@@ -181,6 +181,15 @@ test('Dashboard.jsx calls batch run/status/cancel and resumes after refresh', ()
   assert.match(dashboardSrc, /clearPersistedBatchRun\(\)/);
 });
 
+test('local dev auth is gated behind a dev build and explicit flag', () => {
+  const src = fs.readFileSync(new URL('../firebase.js', import.meta.url), 'utf8');
+  // Requires BOTH a dev build (import.meta.env.DEV) and an explicit flag.
+  assert.match(src, /import\.meta\.env\.DEV && import\.meta\.env\.VITE_LOCAL_DEV_AUTH === 'true'/);
+  assert.match(src, /connectAuthEmulator/);
+  // The local sign-in throws when not enabled.
+  assert.match(src, /if \(!LOCAL_DEV_AUTH\)/);
+});
+
 test('ReactMarkdown renders health summary Markdown safely without executing or emitting raw HTML', () => {
   const md = [
     '### Health Score: 78/100',

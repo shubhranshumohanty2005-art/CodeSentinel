@@ -2,7 +2,15 @@
 // Proprietary and confidential. See LICENSE and TERMS.md.
 
 import { initializeApp } from 'firebase/app';
-import { getAuth, GithubAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  getAuth,
+  GithubAuthProvider,
+  signInWithPopup,
+  signOut,
+  connectAuthEmulator,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+} from 'firebase/auth';
 import { getDatabase, ref, onValue } from 'firebase/database';
 
 const firebaseConfig = {
@@ -18,6 +26,27 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const rtdb = getDatabase(app);
+
+// Local-only auth: requires a dev build AND an explicit opt-in flag. In a
+// production build import.meta.env.DEV is false, so this can never activate.
+export const LOCAL_DEV_AUTH = Boolean(import.meta.env.DEV && import.meta.env.VITE_LOCAL_DEV_AUTH === 'true');
+
+if (LOCAL_DEV_AUTH) {
+  connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+}
+
+// Tiny local sign-in used when GitHub OAuth can't work against the emulator.
+export async function signInLocalDev(email = 'dev@local.test', password = 'devpassword123') {
+  if (!LOCAL_DEV_AUTH) {
+    throw new Error('Local dev sign-in is disabled (not a local dev build).');
+  }
+  try {
+    return await signInWithEmailAndPassword(auth, email, password);
+  } catch {
+    // Seeded user may not exist yet - create it on first use.
+    return await createUserWithEmailAndPassword(auth, email, password);
+  }
+}
 
 export const OAUTH_SCOPE_MODES = {
   public_repo: {

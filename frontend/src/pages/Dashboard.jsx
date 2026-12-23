@@ -13,7 +13,7 @@ import ConsentCheckbox from '../components/shared/ConsentCheckbox';
 import { useAuth } from '../hooks/useAuth';
 import { useRepos } from '../hooks/useRepos';
 import { useAiConsent } from '../hooks/useAiConsent';
-import { runHealthAgent, runBatchHealth, getBatchRunStatus, cancelBatchRun } from '../api/client';
+import { runHealthAgent, runBatchHealth, getBatchEstimate, getBatchRunStatus, cancelBatchRun } from '../api/client';
 import { formatReviewedPRLabel, getFailedPRs, getFallbackNoticeText, getHealthCounts, isSummaryFallback } from '../utils/repoHealth';
 import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../utils/markdownSafety';
 import { AI_CONSENT_VERSION } from '../utils/aiConsent';
@@ -146,12 +146,31 @@ export default function Dashboard() {
     setBatchConsentVersionOld(false);
     setFieldErrors({});
 
-    // Ask to confirm: a batch reviews every open PR and issue (many AI calls).
+    // Show the approved estimate (counts, cached, AI calls, batches, quota) before
+    // confirming. The estimate endpoint makes NO AI calls.
+    let estimateText = '';
+    try {
+      const estRes = await getBatchEstimate(selectedRepo);
+      const d = estRes.data || {};
+      estimateText = [
+        '',
+        '',
+        `Estimate for ${selectedRepo}:`,
+        `- ${d.openPRs} open PRs, ${d.openIssues} open issues`,
+        `- ${d.cachedReviews} cached reviews (${d.uncachedPRs} PRs need AI)`,
+        `- ~${d.aiCalls} AI calls across ${d.batches} batches (incl. summary)`,
+        `- Remaining AI quota: ${d.remainingQuota}${d.quotaExhausted ? ' (exhausted - run will pause)' : ''}`,
+      ].join('\n');
+    } catch {
+      estimateText = '';
+    }
+
     const proceed = typeof window === 'undefined'
       ? true
       : window.confirm(
-        'This will review ALL open PRs and issues for the selected repo. '
-        + 'It can use many AI calls and may take a while. Continue?',
+        'This will review ALL open PRs and issues for the selected repo.'
+        + estimateText
+        + '\n\nContinue?',
       );
     if (!proceed) return;
 

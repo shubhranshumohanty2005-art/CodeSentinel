@@ -122,6 +122,37 @@ class RealRunPathBatchTests(unittest.TestCase):
         self.assertEqual(report['openPRCount'], 17)
         self.assertEqual(report['unreviewedPRCount'], 0)
 
+    def test_estimate_counts_without_ai_calls(self):
+        prs = [_make_pr(i, sha=f'sha-{i}') for i in range(1, 18)]     # 17 PRs
+        issues = [_issue(i) for i in range(1, 33)]                    # 32 issues
+        with patch.object(repo_health_agent.db, 'get_github_token', return_value='t'), \
+             patch.object(repo_health_agent.gh, 'list_all_pull_requests', return_value=(prs, False)), \
+             patch.object(repo_health_agent.gh, 'list_all_issues', return_value=(issues, False)), \
+             patch.object(
+                 repo_health_agent, 'get_cached_pr_review',
+                 side_effect=lambda full, num, sha: {'summary': 'x'} if num <= 2 else None,
+             ), \
+             patch.object(
+                 repo_health_agent.ai_client, 'get_ai_guard_status',
+                 return_value={'daily_budget': 10, 'daily_used': 4, 'quota_exhausted': False},
+             ), \
+             patch.object(repo_health_agent, 'summarize_diff') as mock_summarize, \
+             patch.object(repo_health_agent.ai_client, 'generate') as mock_generate:
+            est = repo_health_agent.build_repo_health_estimate('u', 'octo/app')
+
+        self.assertEqual(est['openPRs'], 17)
+        self.assertEqual(est['openIssues'], 32)
+        self.assertEqual(est['cachedReviews'], 2)
+        self.assertEqual(est['uncachedPRs'], 15)
+        # 15 uncached PR + ceil(32/15)=3 issue + 1 summary = 19
+        self.assertEqual(est['aiCalls'], 19)
+        # ceil(17/5)=4 PR batches + 3 issue batches
+        self.assertEqual(est['batches'], 7)
+        self.assertEqual(est['remainingQuota'], 6)
+        # No AI calls were made to compute the estimate.
+        mock_summarize.assert_not_called()
+        mock_generate.assert_not_called()
+
     def test_250_issues_use_17_issue_calls(self):
         prs = []
         issues = [_issue(i) for i in range(1, 251)]                       # 250 issues

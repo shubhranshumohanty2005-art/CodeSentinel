@@ -70,6 +70,18 @@ if (-not (Test-Port 8085)) {
   Write-Host 'Firebase emulators already running (8085).'
 }
 
+# 2b) Seed a local test user in the Auth emulator (email/password)
+try {
+  $seed = @{
+    email = 'dev@local.test'; password = 'devpassword123'; returnSecureToken = $true
+  } | ConvertTo-Json
+  Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signUp?key=demo' `
+    -ContentType 'application/json' -Body $seed | Out-Null
+  Write-Host 'Seeded Auth emulator user dev@local.test.'
+} catch {
+  Write-Host 'Auth user already exists or emulator not ready (sign-in will create it on first use).'
+}
+
 # 3) Backend (Django) with AI mock mode and emulator-backed services
 $backendEnv = @{
   DJANGO_SECRET_KEY       = 'local-dev-only-not-a-secret'
@@ -82,6 +94,8 @@ $backendEnv = @{
   FIREBASE_RTDB_URL       = 'http://127.0.0.1:9000?ns=demo-codesentinel'
   REDIS_URL               = 'redis://127.0.0.1:6379/0'
   AI_MOCK_MODE            = '1'
+  LOCAL_DEV_AUTH          = '1'
+  LOCAL_FAKE_GITHUB       = '1'
   NVIDIA_API_KEY          = 'local-dummy'
   GEMINI_API_KEY          = 'local-dummy'
   GROQ_API_KEY            = 'local-dummy'
@@ -100,6 +114,7 @@ if (-not (Test-Port 8000)) {
 
 # 4) Frontend (Vite)
 $frontendEnv = @{
+  VITE_LOCAL_DEV_AUTH = 'true'
   VITE_API_BASE_URL = 'http://127.0.0.1:8000/api'
   VITE_FIREBASE_API_KEY = 'demo-api-key'
   VITE_FIREBASE_AUTH_DOMAIN = 'demo-codesentinel.firebaseapp.com'
