@@ -4,7 +4,7 @@ import React from 'react';
 import { renderToString } from 'react-dom/server';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { safeMarkdownUrlTransform, isExternalHttpUrl } from './markdownSafety.js';
+import { safeMarkdownUrlTransform, isExternalHttpUrl, stripMarkdownFence, fixHeadingSpacing } from './markdownSafety.js';
 import { AI_CONSENT_VERSION } from './aiConsent.js';
 
 test('safeMarkdownUrlTransform allows https, http, mailto, hash fragments, and safe relative paths', () => {
@@ -82,4 +82,40 @@ See https://github.com/octo/app for details.
   assert.ok(html.includes('<input type="checkbox" disabled=""'), 'Should render unchecked task list');
   assert.ok(html.includes('<del>strikethrough</del>'), 'Should render strikethrough');
   assert.ok(html.includes('<a href="https://github.com/octo/app">'), 'Should render autolink');
+});
+
+test('stripMarkdownFence strips outer markdown code fence', () => {
+  assert.equal(
+    stripMarkdownFence('```markdown\n# Hello\n\nSome text.\n```'),
+    '# Hello\n\nSome text.'
+  );
+  assert.equal(
+    stripMarkdownFence('```\n# Hello\n\nSome text.\n```'),
+    '# Hello\n\nSome text.'
+  );
+  assert.equal(stripMarkdownFence('# Hello\n\nSome text.'), '# Hello\n\nSome text.');
+  assert.equal(stripMarkdownFence('```markdown\n# Only opening fence\n'), '```markdown\n# Only opening fence\n');
+  assert.equal(stripMarkdownFence(''), '');
+});
+
+test('stripMarkdownFence does not affect inner code blocks', () => {
+  const input = 'Here is inline `code`.\n\n```\nconst x = 1;\n```\n\nMore text.';
+  assert.equal(stripMarkdownFence(input), input);
+});
+
+test('fixHeadingSpacing adds space after # markers', () => {
+  assert.equal(fixHeadingSpacing('###Heading'), '### Heading');
+  assert.equal(fixHeadingSpacing('#Heading'), '# Heading');
+  assert.equal(fixHeadingSpacing('##  Heading'), '##  Heading');
+  assert.equal(fixHeadingSpacing('### Heading'), '### Heading');
+  assert.equal(fixHeadingSpacing('Not a heading'), 'Not a heading');
+  assert.equal(fixHeadingSpacing('   Indented code'), '   Indented code');
+});
+
+test('stripMarkdownFence + fixHeadingSpacing work together', () => {
+  const input = '```markdown\n###Heading\n\nSome **bold** text.\n\n- [x] Task\n```';
+  const stripped = stripMarkdownFence(input);
+  assert.equal(stripped, '###Heading\n\nSome **bold** text.\n\n- [x] Task');
+  const fixed = fixHeadingSpacing(stripped);
+  assert.equal(fixed, '### Heading\n\nSome **bold** text.\n\n- [x] Task');
 });
