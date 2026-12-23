@@ -9,6 +9,7 @@ import GlassCard from '../components/layout/GlassCard';
 import { ProgressBar } from '../components/shared/Loader';
 import EmptyState from '../components/shared/EmptyState';
 import SkeletonLoader from '../components/shared/SkeletonLoader';
+import { isExternalHttpUrl, safeMarkdownUrlTransform, stripMarkdownFence, fixHeadingSpacing } from '../utils/markdownSafety';
 import RepoSelect from '../components/shared/RepoSelect';
 import ErrorNotice from '../components/shared/ErrorNotice';
 import ConsentCheckbox from '../components/shared/ConsentCheckbox';
@@ -16,7 +17,6 @@ import { generateDocs, commitDocs } from '../api/client';
 import { useJobStatus } from '../hooks/useJobStatus';
 import { useRepos } from '../hooks/useRepos';
 import { useAiConsent } from '../hooks/useAiConsent';
-import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../utils/markdownSafety';
 
 const SAFE_MARKDOWN_COMPONENTS = {
   a: ({ href, children }) => {
@@ -240,13 +240,13 @@ export default function DocsGenerator() {
               {actionMsg.text}
             </p>
           )}
-          <div className="p-4 bg-navy-800 rounded-xl border border-white/5 prose prose-invert prose-sm max-w-none overflow-auto max-h-[600px]">
+          <div className="p-4 bg-navy-800 rounded-xl border border-white/5 markdown-prose overflow-auto max-h-[600px]">
             <ReactMarkdown
               urlTransform={safeMarkdownUrlTransform}
               components={SAFE_MARKDOWN_COMPONENTS}
               remarkPlugins={[remarkGfm]}
             >
-              {result.content}
+              {fixHeadingSpacing(stripMarkdownFence(result.content))}
             </ReactMarkdown>
           </div>
           <p className="text-xs text-white/30 mt-2">AI Provider: {result.aiProvider}</p>

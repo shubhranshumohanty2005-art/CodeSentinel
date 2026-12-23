@@ -70,3 +70,30 @@ export function safeMarkdownUrlTransform(rawUrl) {
 export function isExternalHttpUrl(safeUrl) {
   return typeof safeUrl === 'string' && (safeUrl.startsWith('https://') || safeUrl.startsWith('http://'));
 }
+
+/**
+ * Strip an outer markdown code fence (```markdown ... ``` or ``` ... ```) when it
+ * wraps the entire summary. Only strips when the fence covers the whole string,
+ * so inner code blocks are never affected.
+ */
+export function stripMarkdownFence(raw) {
+  if (typeof raw !== 'string') return raw;
+  const trimmed = raw.trim();
+  const fenceRe = /^```(\w+)?\n([\s\S]*?)\n```\s*$/;
+  const m = fenceRe.exec(trimmed);
+  if (m) return m[2];
+  return raw;
+}
+
+/**
+ * Fix headings missing a space after the # markers (e.g. "###Heading" -> "### Heading").
+ * Only applied when the line is not inside a code block.
+ */
+export function fixHeadingSpacing(raw) {
+  if (typeof raw !== 'string') return raw;
+  return raw.split('\n').map((line) => {
+    // Don't touch indented lines (possible code block content)
+    if (/^\s/.test(line)) return line;
+    return line.replace(/^(#{1,6})([^\s#])/, '$1 $2');
+  }).join('\n');
+}

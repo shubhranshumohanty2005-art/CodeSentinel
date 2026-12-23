@@ -22,7 +22,7 @@ import {
   getHealthCounts,
   isSummaryFallback,
 } from '../utils/repoHealth';
-import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../utils/markdownSafety';
+import { isExternalHttpUrl, safeMarkdownUrlTransform, stripMarkdownFence, fixHeadingSpacing } from '../utils/markdownSafety';
 
 const SAFE_MARKDOWN_COMPONENTS = {
   a: ({ href, children }) => {
@@ -330,17 +330,13 @@ export default function Dashboard() {
                   </div>
                 )}
 
-                <div className="text-sm text-white/75 prose prose-invert prose-sm max-w-none
-                                prose-headings:text-white prose-headings:font-semibold prose-headings:mt-3 prose-headings:mb-1.5
-                                prose-p:my-1.5 prose-ul:my-1.5 prose-ol:my-1.5 prose-li:my-0.5
-                                prose-code:text-accent prose-code:bg-white/10 prose-code:px-1 prose-code:py-0.5 prose-code:rounded
-                                prose-a:text-accent prose-a:no-underline hover:prose-a:underline">
+                <div className="text-sm text-white/75 markdown-prose max-w-none">
                   <ReactMarkdown
                     urlTransform={safeMarkdownUrlTransform}
                     components={SAFE_MARKDOWN_COMPONENTS}
                     remarkPlugins={[remarkGfm]}
                   >
-                    {healthReport.healthSummary || ''}
+                    {fixHeadingSpacing(stripMarkdownFence(healthReport.healthSummary || ''))}
                   </ReactMarkdown>
                 </div>
               </div>
