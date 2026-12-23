@@ -402,6 +402,7 @@ class DataLifecycleIsolationTests(TestCase):
              patch.object(db, '_get_firestore_client', return_value=self.fake_fs), \
              patch.object(db, '_get_rtdb_ref', return_value=self.fake_rtdb), \
              patch.object(redis_client, '_redis_client', self.fake_redis), \
+             patch.object(redis_client, 'get_redis', return_value=self.fake_redis), \
              patch.object(redis_client, '_redis_down_until', 0.0):
             resp = Client().delete('/api/auth/data/delete/', HTTP_AUTHORIZATION='Bearer tok-a')
 
