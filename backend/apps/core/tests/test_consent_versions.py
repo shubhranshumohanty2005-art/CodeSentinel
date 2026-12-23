@@ -3,11 +3,11 @@
 
 """Tests for AI consent version logic and rollout behavior."""
 
-import pytest
+import unittest
 from apps.core.validation import AI_CONSENT_VERSION, VALID_CONSENT_VERSIONS, require_ai_consent
 
 
-class TestConsentVersion:
+class TestConsentVersion(unittest.TestCase):
     """Test consent version rollout behavior."""
 
     def test_current_version_is_2026_12_23(self):
@@ -43,10 +43,11 @@ class TestConsentVersion:
             'ai_consent_version': '2026-12-04',
         }
         # With require_current_version=True, old versions are rejected
-        with pytest.raises(Exception) as excinfo:
+        with self.assertRaises(Exception) as ctx:
             require_ai_consent(data, require_current_version=True)
         # The error should be about invalid version
-        assert 'invalid' in str(excinfo.value).lower() or 'valid' in str(excinfo.value).lower()
+        msg = str(ctx.exception).lower()
+        self.assertTrue('invalid' in msg or 'valid' in msg)
 
     def test_require_ai_consent_without_consent(self):
         """Missing consent should raise ConsentRequiredError."""
@@ -71,7 +72,7 @@ class TestConsentVersion:
         raise AssertionError('Should have raised ConsentRequiredError')
 
 
-class TestConsentRollout:
+class TestConsentRollout(unittest.TestCase):
     """Test the consent rollout logic across old and new users."""
 
     def test_new_user_requires_current_version(self):
@@ -96,5 +97,5 @@ class TestConsentRollout:
             'ai_consent': True,
             'ai_consent_version': '2026-12-04',
         }
-        with pytest.raises((ConsentRequiredError, InputValidationError)):
+        with self.assertRaises((ConsentRequiredError, InputValidationError)):
             require_ai_consent(data, require_current_version=True)

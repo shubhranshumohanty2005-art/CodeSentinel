@@ -735,7 +735,7 @@ class RepoHealthEndToEndTests(TestCase):
 class RepoHealthPaginationAndCountsTests(TestCase):
     """Tests for true open PR/issue counts with pagination, sample selection, and prompt honesty."""
 
-    def test_17_open_prs_reviews_5_most_recently_updated_and_scopes_prompt(self):
+    def test_17_open_prs_reviews_all_in_batches_of_5(self):
         prs = [
             {
                 **_make_pr(i, title=f'PR {i}', sha=f'sha-{i}'),
@@ -771,27 +771,25 @@ class RepoHealthPaginationAndCountsTests(TestCase):
              patch.object(repo_health_agent.ai_client, 'generate', side_effect=fake_generate):
             report = repo_health_agent.run('octo/mcp-hub', 'user-1')
 
-        self.assertEqual(report['openPRCount'], 5)
+        # ALL 17 open PRs are reviewed (1 AI call each, grouped 5 per batch).
+        self.assertEqual(report['openPRCount'], 17)
         self.assertEqual(report['totalOpenPRs'], 17)
-        self.assertEqual(report['unreviewedPRCount'], 12)
+        self.assertEqual(report['unreviewedPRCount'], 0)
         self.assertEqual(report['failedPRCount'], 0)
         self.assertFalse(report['prsTruncated'])
         self.assertEqual(report['openIssueCount'], 3)
         self.assertEqual(report['totalOpenIssues'], 3)
         self.assertEqual(report['prSelectionMethod'], 'most_recently_updated')
-        self.assertIn('5 most recently updated open PRs out of 17', report['prSelectionNote'])
-        # Selected the 5 highest updated_at timestamps (PRs 13..17)
+        self.assertIn('Processing all 17 open PRs in batches of 5', report['prSelectionNote'])
         reviewed_numbers = {r['number'] for r in report['prReviews']}
-        self.assertEqual(reviewed_numbers, {13, 14, 15, 16, 17})
+        self.assertEqual(reviewed_numbers, set(range(1, 18)))
 
         prompt = captured_prompt['text']
-        self.assertIn('Total open PRs: 17 (reviewed: 5, failed: 0, unreviewed: 12)', prompt)
+        self.assertIn('Total open PRs: 17 (reviewed: 17, failed: 0, unreviewed: 0)', prompt)
         self.assertIn('Total open issues (excluding PRs): 3', prompt)
-        self.assertIn('IMPORTANT SAMPLE SCOPE', prompt)
-        self.assertIn('Do NOT describe "all open PRs"', prompt)
 
-    def test_resume_reviews_next_batch_when_latest_prs_already_saved(self):
-        """After the top-5 PRs are saved, the next run reviews the following batch (progress)."""
+    def test_saved_reviews_reused_and_remaining_prs_still_reviewed(self):
+        """Saved reviews are reused (no repeat AI call) while the rest are still reviewed."""
         prs = [
             {
                 **_make_pr(i, title=f'PR {i}', sha=f'sha-{i}'),
@@ -826,13 +824,13 @@ class RepoHealthPaginationAndCountsTests(TestCase):
              ):
             report = repo_health_agent.run('octo/mcp-hub', 'user-1')
 
-        # 5 previously-saved + 5 newly reviewed = 10 reviewed this run.
+        # 5 previously-saved (reused) + 12 newly reviewed = all 17 reviewed.
         reviewed_numbers = {r['number'] for r in report['prReviews']}
-        self.assertEqual(reviewed_numbers, set(range(8, 18)))
+        self.assertEqual(reviewed_numbers, set(range(1, 18)))
         self.assertEqual(report['cachedPRCount'], 5)
-        self.assertEqual(report['unreviewedPRCount'], 7)
-        # Exactly PR_BATCH_SIZE new AI reviews this run.
-        self.assertEqual(mock_sum.call_count, 5)
+        self.assertEqual(report['unreviewedPRCount'], 0)
+        # The 5 saved PRs are NOT re-reviewed by AI; only the other 12 are.
+        self.assertEqual(mock_sum.call_count, 12)
 
     def test_over_100_prs_and_mixed_issues_paginate_across_multiple_pages(self):
         page1_prs = [
@@ -883,8 +881,8 @@ class RepoHealthPaginationAndCountsTests(TestCase):
         self.assertEqual(mock_prs.call_count, 2)
         self.assertEqual(mock_issues.call_count, 2)
         self.assertEqual(report['totalOpenPRs'], 125)
-        self.assertEqual(report['openPRCount'], 5)
-        self.assertEqual(report['unreviewedPRCount'], 120)
+        self.assertEqual(report['openPRCount'], 125)
+        self.assertEqual(report['unreviewedPRCount'], 0)
         self.assertFalse(report['prsTruncated'])
         self.assertEqual(report['openIssueCount'], 4)
         self.assertEqual(report['totalOpenIssues'], 4)
@@ -937,7 +935,7 @@ class RepoHealthPaginationAndCountsTests(TestCase):
         self.assertIn('scoped to reviewed sample; 16 PR(s) unreviewed', summary)
         self.assertIn('reviewed 1 of 17 open PR(s)', summary)
 
-    def test_out_of_order_prs_request_updated_desc_and_select_latest_five(self):
+    def test_out_of_order_prs_request_updated_desc_and_order_all_targets(self):
         # Deliberately out-of-order across 2 pages; PRs #3, #105, #7, #102, #1 have newest updated_at
         page1 = [
             {**_make_pr(1, sha='s1'), 'updated_at': '2026-12-20T10:00:00Z'},
@@ -966,8 +964,10 @@ class RepoHealthPaginationAndCountsTests(TestCase):
         self.assertFalse(truncated)
         self.assertEqual(seen_kwargs, [(1, 100, 'updated', 'desc'), (2, 100, 'updated', 'desc')])
         targets, note = repo_health_agent._select_pr_targets(all_prs, limit=5)
-        self.assertEqual([t['number'] for t in targets], [3, 105, 7, 102, 1])
-        self.assertIn('5 most recently updated open PRs out of 102', note)
+        # All PRs are targets, ordered most-recently-updated first.
+        self.assertEqual(len(targets), 102)
+        self.assertEqual([t['number'] for t in targets[:5]], [3, 105, 7, 102, 1])
+        self.assertIn('Processing all 102 open PRs in batches of 5', note)
 
     def test_later_page_rate_limit_or_deadline_marks_partial_count(self):
         full_page = [{'number': i, 'title': f'PR {i}'} for i in range(1, 101)]

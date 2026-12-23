@@ -444,14 +444,12 @@ export function runBatchHealth(uid, repo_fulls, opts) {
   return apiClient.post('/api/agents/repo-health/batch/run/', payload);
 }
 
-// eslint-disable no-unused-vars
 export function getBatchRunStatus(run_id) {
-  return apiClient.get(`/api/agents/repo-health/batch/status/${run_id}/`);
+  return apiClient.get(`/api/agents/repo-health/batch/run/${run_id}/`);
 }
 
-// eslint-disable no-unused-vars
 export function cancelBatchRun(run_id) {
-  return apiClient.post(`/api/agents/repo-health/batch/cancel/${run_id}/`);
+  return apiClient.post(`/api/agents/repo-health/batch/run/${run_id}/cancel/`);
 }
 
 export default apiClient;

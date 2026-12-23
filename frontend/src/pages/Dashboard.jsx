@@ -39,6 +39,25 @@ const SAFE_MARKDOWN_COMPONENTS = {
 import { markOnce } from '../utils/perf';
 import { preloadRoute } from '../utils/routePreload';
 
+// Persist the active batch run id so a page refresh can resume it.
+const BATCH_RUN_STORAGE_KEY = 'cs_batch_run_id';
+
+function persistBatchRun(runId) {
+  try {
+    if (runId) localStorage.setItem(BATCH_RUN_STORAGE_KEY, runId);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearPersistedBatchRun() {
+  try {
+    localStorage.removeItem(BATCH_RUN_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 const tools = [
   { to: '/pr-review', icon: '🔍', title: 'PR Reviewer', description: 'Analyze pull requests for bugs, style, and security issues', color: '#00D4FF' },
   { to: '/security-scan', icon: '🔐', title: 'Security Scanner', description: 'Scan PRs for exposed secrets, risky patterns, and dependency CVEs', color: '#EF4444' },
@@ -127,6 +146,15 @@ export default function Dashboard() {
     setBatchConsentVersionOld(false);
     setFieldErrors({});
 
+    // Ask to confirm: a batch reviews every open PR and issue (many AI calls).
+    const proceed = typeof window === 'undefined'
+      ? true
+      : window.confirm(
+        'This will review ALL open PRs and issues for the selected repo. '
+        + 'It can use many AI calls and may take a while. Continue?',
+      );
+    if (!proceed) return;
+
     setIsBatchMode(true);
     setBatchRepoCount(1);
     setBatchEstimatedTime(0);
@@ -169,10 +197,6 @@ export default function Dashboard() {
             const status = p[3] || 'running';
             const message = p[4] || '';
             setBatchProgress({ status, percent, message });
-            // Auto-trigger next batch when current completes
-            if (status === 'done' || status === 'completed') {
-              handleRunBatchHealth();
-            }
           },
           requireCurrentVersion: true,
         }
@@ -180,6 +204,7 @@ export default function Dashboard() {
       
       setBatchProgress(prev => prev ? { ...prev, status: res.status, percent: 100, message: `Batch complete (${res.completedRepos}/${res.totalRepos} repos)` } : null);
       setBatchRunId(res.runId || runId);
+      persistBatchRun(res.runId || runId);
       
       // Auto-fetch status after a delay to show final status
       if (res.status === 'completed') {
@@ -198,12 +223,10 @@ export default function Dashboard() {
     try {
       const res = await getBatchRunStatus(batchRunId);
       setBatchProgress(prev => prev ? { ...prev, status: res.status, percent: res.percent || 100, message: res.message || '' } : null);
-      if (res.status === 'completed' || res.status === 'cancelled') {
+      if (res.status === 'completed' || res.status === 'cancelled' || res.status === 'failed') {
         setIsBatchMode(false);
-        // Auto-trigger next batch after completion
-        setTimeout(() => {
-          handleRunBatchHealth();
-        }, 2000);
+        setBatchRunId(null);
+        clearPersistedBatchRun();
       }
     } catch (e) {
       console.error('Failed to fetch batch status:', e);
@@ -230,6 +253,36 @@ export default function Dashboard() {
       markOnce('dashboard-repos-dropdown-render');
     }
   }, [reposLoading, repos.length]);
+
+  // Resume an in-flight batch run after a page refresh.
+  useEffect(() => {
+    let saved = null;
+    try {
+      saved = localStorage.getItem(BATCH_RUN_STORAGE_KEY);
+    } catch {
+      saved = null;
+    }
+    if (!saved) return;
+    setBatchRunId(saved);
+    setIsBatchMode(true);
+    setBatchProgress({ status: 'running', percent: 0, message: 'Resuming previous batch run...' });
+    getBatchRunStatus(saved)
+      .then((res) => {
+        setBatchProgress({
+          status: res.status,
+          percent: res.percent || 0,
+          message: res.message || 'Resumed',
+        });
+        if (res.status === 'completed' || res.status === 'cancelled' || res.status === 'failed') {
+          setIsBatchMode(false);
+          setBatchRunId(null);
+          clearPersistedBatchRun();
+        }
+      })
+      .catch(() => {
+        // Leave the run id in place so the user can retry or cancel manually.
+      });
+  }, []);
 
   const renderRepoControls = () => {
     if (reposLoading) {
@@ -390,6 +443,24 @@ export default function Dashboard() {
             <div className="mb-3 text-xs text-accent animate-pulse">{healthProgress}</div>
           )}
 
+          {!isBatchMode && (
+            <div className="mb-4 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleRunBatchHealth}
+                disabled={!selectedRepo || healthLoading}
+                className="btn-ghost text-xs py-1.5 px-3 border border-accent/40 text-accent hover:bg-accent/10 disabled:opacity-50"
+              >
+                Review all PRs &amp; issues (batch)
+              </button>
+              {batchEstimatedTime > 0 && (
+                <span className="text-xs text-white/50">
+                  Estimated ~{batchEstimatedTime}s for {batchRepoCount} repo(s)
+                </span>
+              )}
+            </div>
+          )}
+
           {isBatchMode && (
             <div className="mb-4 flex gap-2">
               <button
@@ -400,6 +471,7 @@ export default function Dashboard() {
                       setBatchProgress({ status: 'cancelled', percent: 100, message: 'Batch cancelled' });
                       setIsBatchMode(false);
                       setBatchRunId(null);
+                      clearPersistedBatchRun();
                     });
                   }
                 }}

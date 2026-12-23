@@ -356,18 +356,11 @@ def _format_compact_issue_lines(issue_summaries: list[dict]) -> list[str]:
 
 
 def _select_pr_targets(all_prs: list[dict], limit: int = PR_BATCH_SIZE) -> tuple[list[dict], str]:
-    """Select PRs for review, sorted by most recently updated.
+    """Order PRs for review (most recently updated first) and describe the plan.
 
-    Returns the selected PRs (up to `limit` most recently updated) and a
-    descriptive note about the selection.
-
-    When total <= limit: all PRs are reviewed, note says "Reviewed all N open PR(s)".
-    When total > limit: only the `limit` most recently updated PRs are selected
-    for review; the note says "Reviewed N most recently updated open PRs out of M".
-    PRs not in the selected set are unreviewed.
-
-    The returned list is always the top `min(total, limit)` most recently updated
-    PRs, suitable for use as the actual review target set.
+    ALL open PRs are returned as review targets; ``limit`` is only the batch
+    size used to group AI calls (PR_BATCH_SIZE per batch, 1 AI call per PR).
+    Nothing is left unreviewed.
     """
     total = len(all_prs)
     if total == 0:
@@ -377,12 +370,11 @@ def _select_pr_targets(all_prs: list[dict], limit: int = PR_BATCH_SIZE) -> tuple
         key=lambda p: str(p.get('updated_at') or p.get('created_at') or ''),
         reverse=True,
     )
-    selected = ordered[:limit]  # top N most recently updated
     if total <= limit:
         note = f'Reviewed all {total} open PR(s).'
     else:
-        note = f'Reviewed {limit} most recently updated open PRs out of {total}.'
-    return selected, note
+        note = f'Processing all {total} open PRs in batches of {limit}.'
+    return ordered, note
 
 
 def build_compact_summary_prompt(
@@ -757,7 +749,7 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
     all_prs = prs or []
     total_open_prs = len(all_prs)
     total_open_issues = len(issues or [])
-    pr_targets, pr_selection_note = _select_pr_targets(all_prs, PR_BATCH_SIZE)
+    _, pr_selection_note = _select_pr_targets(all_prs, PR_BATCH_SIZE)
     pr_reviews: list[dict] = []
     failed_prs: list[dict] = []
     cached_pr_count = 0
@@ -797,10 +789,9 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                 'code': 'NOT_CACHED',
             })
     elif all_prs:
-        # Review all open PRs in most-recently-updated order, reusing cached/saved
-        # reviews, but cap UNcached AI reviews to PR_BATCH_SIZE per run so that
-        # successive runs advance through the backlog (resume) instead of
-        # re-reviewing the same top-N forever.
+        # Review ALL open PRs in most-recently-updated order, reusing cached/saved
+        # reviews. Uncached PRs are reviewed with 1 AI call each, grouped in
+        # batches of PR_BATCH_SIZE for progress checkpoints.
         saved_map = _load_saved_pr_reviews_map(repo_id, uid)
         ordered_prs = sorted(
             all_prs,
@@ -833,10 +824,6 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                 completed += 1
                 continue
 
-            if ai_reviews_this_run >= PR_BATCH_SIZE:
-                # This run's batch of uncached PRs is done; the remainder resumes next run.
-                break
-
             try:
                 ok, entry = _review_single_pr(
                     token, owner, repo_name, pr, chain_timeout=15.0
@@ -865,6 +852,14 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                 completed += 1
             finally:
                 ai_reviews_this_run += 1
+                # Batch checkpoint every PR_BATCH_SIZE AI reviews (progress only;
+                # all PRs are still reviewed in this run).
+                if ai_reviews_this_run % PR_BATCH_SIZE == 0:
+                    _report_progress(
+                        repo_id, job_id, progress_cb, 'calling_ai', 25,
+                        f'Reviewed {ai_reviews_this_run} PRs so far (batch of {PR_BATCH_SIZE})...',
+                        uid=uid,
+                    )
 
         # Report progress for AI-reviewed selected PRs
         if completed > 0 or cached_pr_count > 0:

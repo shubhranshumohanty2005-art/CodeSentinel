@@ -4,6 +4,7 @@
 """Tests for the Repo Health Agent batch processing infrastructure."""
 
 from datetime import datetime, timezone, timedelta
+import unittest
 from unittest.mock import MagicMock, patch
 
 from apps.agents.batch_state import (
@@ -19,7 +20,7 @@ from apps.agents.batch_state import (
 from apps.agents.batch_agent import PR_BATCH_SIZE, ISSUE_BATCH_SIZE, MAX_RETRIES_PER_ITEM
 
 
-class TestBatchConstants:
+class TestBatchConstants(unittest.TestCase):
     """Test batch processing constants."""
 
     def test_default_pr_batch_size(self):
@@ -35,7 +36,7 @@ class TestBatchConstants:
         assert MAX_RETRIES_PER_ITEM == 3
 
 
-class TestBatchStateManagement:
+class TestBatchStateManagement(unittest.TestCase):
     """Test Firestore run state management."""
 
     @patch('apps.agents.batch_state.db')
@@ -163,7 +164,7 @@ class TestBatchStateManagement:
         assert is_lock_stale(None) is True
 
 
-class TestBatchAgentConstants:
+class TestBatchAgentConstants(unittest.TestCase):
     """Test batch agent processing constants."""
 
     def test_pr_batch_size_default(self):
@@ -179,7 +180,7 @@ class TestBatchAgentConstants:
         assert MAX_RETRIES_PER_ITEM == 3
 
 
-class TestConsentBehaviorInBatch:
+class TestConsentBehaviorInBatch(unittest.TestCase):
     """Test consent version behavior during batch runs."""
 
     def test_batch_run_requires_current_consent_version(self):

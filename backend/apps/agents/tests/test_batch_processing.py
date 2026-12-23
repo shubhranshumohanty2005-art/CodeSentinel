@@ -1,9 +1,9 @@
-# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+﻿# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
 # Proprietary and confidential. See LICENSE and TERMS.md.
 
 """Tests for batch processing of PRs and issues in the Repo Health Agent."""
 
-import pytest
+import unittest
 
 from apps.agents.repo_health_agent import (
     PR_BATCH_SIZE,
@@ -16,7 +16,7 @@ from apps.agents.repo_health_agent import (
 )
 
 
-class TestBatchConstants:
+class TestBatchConstants(unittest.TestCase):
     """Test batch processing constants."""
 
     def test_pr_batch_size_default(self):
@@ -32,7 +32,7 @@ class TestBatchConstants:
         assert MAX_RETRIES_PER_ITEM == 3
 
 
-class TestSelectPrTargets:
+class TestSelectPrTargets(unittest.TestCase):
     """Test PR target selection with PR_BATCH_SIZE."""
 
     def test_select_all_when_fewer_than_limit(self):
@@ -46,15 +46,14 @@ class TestSelectPrTargets:
         assert 'all' in note.lower()
 
     def test_select_limit_when_more_than_limit(self):
-        """If total PRs > limit, only the `limit` most recently updated are selected per run."""
+        """If total PRs > limit, ALL are still returned (limit is only the batch size)."""
         all_prs = [
             {'number': i, 'updated_at': f'2026-01-{j:02d}T00:00:00Z'}
             for j, i in enumerate(range(10, 20), start=10)
         ]
         targets, note = _select_pr_targets(all_prs, PR_BATCH_SIZE)
-        # Capped at PR_BATCH_SIZE per run; remaining PRs are reviewed on subsequent runs
-        assert len(targets) == PR_BATCH_SIZE
-        assert f'out of {len(all_prs)}' in note
+        assert len(targets) == len(all_prs)
+        assert 'batches of 5' in note
         # Most recent PR should be in the results
         assert targets[0]['number'] == 19  # most recent
 
@@ -65,7 +64,7 @@ class TestSelectPrTargets:
         assert 'No open PRs' in note
 
 
-class TestRetryLogic:
+class TestRetryLogic(unittest.TestCase):
     """Test retry logic with MAX_RETRIES_PER_ITEM."""
 
     def test_retry_success_on_second_attempt(self):
@@ -90,7 +89,7 @@ class TestRetryLogic:
             counter[0] += 1
             raise ValueError('permanent error')
 
-        with pytest.raises(ValueError, match='permanent error'):
+        with self.assertRaisesRegex(ValueError, 'permanent error'):
             _retry_with_max_attempts(always_fail, max_retries=MAX_RETRIES_PER_ITEM)
 
         assert counter[0] == MAX_RETRIES_PER_ITEM
@@ -108,7 +107,7 @@ class TestRetryLogic:
         assert counter[0] == 1
 
 
-class TestIssueBatchProcessing:
+class TestIssueBatchProcessing(unittest.TestCase):
     """Test issues processed in batches of ISSUE_BATCH_SIZE."""
 
     def test_issue_batch_pattern_with_34_issues(self):
@@ -147,7 +146,7 @@ class TestIssueBatchProcessing:
         assert batches == [1]
 
 
-class TestBuildCompactSummaryPromptScoping:
+class TestBuildCompactSummaryPromptScoping(unittest.TestCase):
     """Test build_compact_summary_prompt scopes correctly to reviewed sample."""
 
     def test_sample_warning_when_unreviewed_prs_exist(self):
@@ -215,7 +214,7 @@ class TestBuildCompactSummaryPromptScoping:
         assert 'scoped to reviewed sample' in summary.lower() or 'unreviewed' in summary.lower()
 
 
-class TestBuildFallbackSummaryScope:
+class TestBuildFallbackSummaryScope(unittest.TestCase):
     """Test fallback summary shows proper scoping."""
 
     def test_fallback_summary_scope_suffix(self):
@@ -241,7 +240,7 @@ class TestBuildFallbackSummaryScope:
         assert 'PRs' in summary
 
 
-class TestStagedSummaryPartialVsFull:
+class TestStagedSummaryPartialVsFull(unittest.TestCase):
     """Test staged summary shows partial vs full score."""
 
     def test_partial_score_when_fewer_prs_reviewed(self):
@@ -295,7 +294,7 @@ class TestStagedSummaryPartialVsFull:
         assert 'unreviewed' not in summary.lower() or 'scoped' not in summary.lower()
 
 
-class TestAiCallPerUncachedPr:
+class TestAiCallPerUncachedPr(unittest.TestCase):
     """Test that PR review uses PR_BATCH_SIZE correctly with 1 AI call per uncached PR."""
 
     def test_pr_batch_size_is_5(self):
@@ -303,15 +302,14 @@ class TestAiCallPerUncachedPr:
         assert PR_BATCH_SIZE == 5
 
     def test_select_targets_with_batch_size(self):
-        """_select_pr_targets caps at PR_BATCH_SIZE and notes the remainder."""
+        """_select_pr_targets returns all PRs, noting they are processed in batches."""
         all_prs = [
             {'number': i, 'updated_at': '2026-01-01T00:00:00Z'}
             for i in range(1, 10)  # 9 PRs
         ]
         targets, note = _select_pr_targets(all_prs, PR_BATCH_SIZE)
-        # Capped at PR_BATCH_SIZE per run
-        assert len(targets) == PR_BATCH_SIZE
-        assert f'out of {len(all_prs)}' in note
+        assert len(targets) == len(all_prs)
+        assert 'batches of 5' in note
 
     def test_all_prs_selected_when_fewer_than_batch(self):
         """When PRs < batch size, all should be selected."""

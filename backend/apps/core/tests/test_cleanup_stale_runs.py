@@ -4,10 +4,11 @@
 """Tests for the cleanup_stale_runs management command."""
 
 from datetime import datetime, timezone, timedelta
+import unittest
 from unittest.mock import MagicMock, patch
 
 
-class TestCleanupStaleRuns:
+class TestCleanupStaleRuns(unittest.TestCase):
     """Test the cleanup_stale_runs management command."""
 
     @patch('apps.core.management.commands.cleanup_stale_runs._get_firestore_client')
