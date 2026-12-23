@@ -1000,3 +1000,63 @@ class RepoHealthPaginationAndCountsTests(TestCase):
         self.assertEqual(mock_prs.call_count, 1)
         self.assertEqual(len(prs_dl), 100)
         self.assertTrue(dl_trunc)
+
+
+class BatchRunApiTests(TestCase):
+    """API-level tests for /api/agents/repo-health/batch/run/ (two tabs, resume)."""
+
+    def _stack(self, stack, acquire=True):
+        from apps.core.validation import AI_CONSENT_VERSION
+        stack.enter_context(patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-batch'}))
+        stack.enter_context(patch('apps.agents.views.enforce_rate_limit', return_value=_ALLOWED_RL))
+        for throttle in (
+            'AIGenerationHourlyThrottle', 'AIGenerationDailyThrottle',
+            'AIGenerationIPHourlyThrottle', 'IPBurstRateThrottle',
+        ):
+            stack.enter_context(patch(f'apps.core.throttling.{throttle}.allow_request', return_value=True))
+        stack.enter_context(patch('apps.core.firestore_client.get_github_token', return_value='gho_valid'))
+        stack.enter_context(patch('apps.agents.views.create_run_state', return_value='run-1'))
+        stack.enter_context(patch('apps.agents.views.acquire_run_lock', return_value=acquire))
+        stack.enter_context(patch('apps.agents.views.release_run_lock'))
+        stack.enter_context(patch('apps.agents.views.batch_agent.run_batch_health', return_value={
+            'status': 'completed', 'completedRepos': 1, 'totalRepos': 1,
+            'totalPrs': 0, 'totalIssues': 0, 'results': {},
+        }))
+        return AI_CONSENT_VERSION
+
+    def _post(self, client, version, addr):
+        return client.post(
+            '/api/agents/repo-health/batch/run/',
+            data=json.dumps({'repos': ['octo/app'], 'ai_consent': True, 'ai_consent_version': version}),
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer tok',
+            REMOTE_ADDR=addr,
+        )
+
+    def test_second_tab_gets_409_when_run_lock_held(self):
+        """A second tab (lock already held) must be rejected with 409."""
+        with ExitStack() as stack:
+            version = self._stack(stack, acquire=False)
+            resp = self._post(Client(), version, '10.50.0.1')
+        self.assertEqual(resp.status_code, 409, resp.content)
+
+    def test_resume_status_returns_saved_run(self):
+        """After a run starts, GET status returns the persisted run (resume)."""
+        client = Client()
+        with ExitStack() as stack:
+            version = self._stack(stack, acquire=True)
+            resp = self._post(client, version, '10.50.0.2')
+            self.assertEqual(resp.status_code, 200, resp.content)
+            run_id = resp.json()['runId']
+            self.assertEqual(run_id, 'run-1')
+            stack.enter_context(patch('apps.agents.views.get_run_state', return_value={
+                'runId': 'run-1', 'status': 'paused', 'expireAt': '2026-12-30T00:00:00Z',
+                'processedRepos': 0, 'totalRepos': 1, 'totalPrs': 0, 'totalIssues': 0, 'error': None,
+            }))
+            status_resp = client.get(
+                f'/api/agents/repo-health/batch/run/{run_id}/',
+                HTTP_AUTHORIZATION='Bearer tok',
+                REMOTE_ADDR='10.50.0.3',
+            )
+        self.assertEqual(status_resp.status_code, 200, status_resp.content)
+        self.assertEqual(status_resp.json()['status'], 'paused')

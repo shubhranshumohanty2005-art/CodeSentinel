@@ -48,6 +48,9 @@ _INTERNAL_ERROR_PAYLOAD = {'error': 'An internal server error occurred.', 'code'
 
 _RUN_ALLOWED_FIELDS = frozenset({
     'repo',
+    'repos',
+    'total_prs',
+    'total_issues',
     'ai_consent',
     'ai_consent_version',
     'ai_consent_at',
@@ -209,7 +212,6 @@ def batch_run_health_agent_view(request):
         try:
             data = reject_unknown_fields(request.data, _RUN_ALLOWED_FIELDS, allow_empty=False)
             require_ai_consent(data, require_current_version=True)
-            owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
             if 'summary_only' in data and not isinstance(data['summary_only'], bool):
                 raise InputValidationError('summary_only must be a boolean')
         except ConsentRequiredError as exc:
@@ -259,7 +261,19 @@ def batch_run_health_agent_view(request):
 
         # Use first repo as lock scope
         first_repo_full = repo_fulls[0]
-        first_owner, first_repo_name, first_repo_id = parse_repo_full_name(first_repo_full)
+        try:
+            first_owner, first_repo_name, first_repo_id = parse_repo_full_name(first_repo_full)
+        except InputValidationError as exc:
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository name or request payload.',
+                status_code=400,
+                context='batch_run_health_agent',
+            )
+            apply_rate_limit_headers(response, rl_result)
+            return response
 
         run_id = create_run_state(
             uid=uid,

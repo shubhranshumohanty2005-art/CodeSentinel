@@ -1441,6 +1441,56 @@ def _execute_generate(
     )
 
 
+AI_MOCK_MODE_ENV = 'AI_MOCK_MODE'
+
+# Env vars set only by real hosting platforms. Their presence hard-disables mock mode
+# so it can never be enabled in production, even if AI_MOCK_MODE is exported by mistake.
+_PRODUCTION_ENV_MARKERS = ('RENDER', 'RENDER_EXTERNAL_URL', 'K_SERVICE', 'WEBSITE_SITE_NAME')
+
+
+def _is_production_environment() -> bool:
+    return any(os.getenv(marker) for marker in _PRODUCTION_ENV_MARKERS)
+
+
+def _ai_mock_enabled() -> bool:
+    """True only for a local/dev/test process with AI_MOCK_MODE set.
+
+    Refuses to enable in production (hosting-platform markers) or when DEBUG/TESTING
+    is off, so the mocked AI path cannot be turned on in a real deployment.
+    """
+    raw = (os.getenv(AI_MOCK_MODE_ENV) or '').strip().lower()
+    if raw not in ('1', 'true', 'yes', 'on'):
+        return False
+    if _is_production_environment():
+        logger.error('AI_MOCK_MODE is set but refused: production environment detected.')
+        return False
+    if not (getattr(settings, 'DEBUG', False) or getattr(settings, 'TESTING', False)):
+        logger.error('AI_MOCK_MODE is set but refused: DEBUG/TESTING is off.')
+        return False
+    return True
+
+
+def _mock_ai_response(prompt, system, json_mode):
+    """Deterministic canned AI response for local UI walkthroughs (never in production)."""
+    text = prompt or ''
+    if text.startswith('Triage these'):
+        content = '[]'
+    elif json_mode or 'json' in (system or '').lower():
+        content = json.dumps({
+            'summary': 'Mock review: no significant issues found.',
+            'risk_level': 'low',
+            'change_type': 'other',
+            'key_changes': [],
+            'severity': 'P3',
+            'reasoning': 'mocked',
+            'suggested_labels': [],
+            'health_score': 100,
+        })
+    else:
+        content = '### Health Score: 100/100\n\nMock summary (local AI mock mode).'
+    return {'content': content, 'provider': 'mock', 'model': 'mock', 'attempts': 0}
+
+
 def generate(
     prompt,
     system=None,
@@ -1459,6 +1509,8 @@ def generate(
     Tries NVIDIA NIM -> Gemini -> Groq in order.
     Returns a dict: { "content": str, "provider": str, "model": str, "attempts": int }
     """
+    if _ai_mock_enabled():
+        return _mock_ai_response(prompt, system, json_mode)
     return _execute_generate(
         prompt,
         system=system,

@@ -32,13 +32,19 @@ jobs:
         shell: bash
         env:
           HAS_SA: ${{ secrets.FIREBASE_ADMIN_SA_JSON != '' }}
+          HAS_PROJECT: ${{ vars.FIREBASE_PROJECT_ID != '' }}
+          HAS_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY != '' }}
         run: |
-          if [ "${HAS_SA}" != "true" ]; then
-            echo "::notice::FIREBASE_ADMIN_SA_JSON secret is not configured; skipping cleanup."
+          missing=""
+          [ "${HAS_SA}" = "true" ] || missing="${missing} FIREBASE_ADMIN_SA_JSON(secret)"
+          [ "${HAS_PROJECT}" = "true" ] || missing="${missing} FIREBASE_PROJECT_ID(vars)"
+          [ "${HAS_SECRET_KEY}" = "true" ] || missing="${missing} DJANGO_SECRET_KEY(secret)"
+          if [ -n "${missing}" ]; then
+            echo "::error::Cleanup cannot run - missing configuration:${missing}"
             echo "configured=false" >> "${GITHUB_OUTPUT}"
-          else
-            echo "configured=true" >> "${GITHUB_OUTPUT}"
+            exit 1
           fi
+          echo "configured=true" >> "${GITHUB_OUTPUT}"
 
       - name: Checkout repository
         if: steps.config.outputs.configured == 'true'
