@@ -33,17 +33,12 @@ from apps.core.view_helpers import (
 )
 from . import repo_health_agent, batch_agent
 from .batch_state import (
-    STATUS_QUEUED,
-    STATUS_RUNNING,
-    STATUS_COMPLETED,
-    STATUS_FAILED,
     STATUS_CANCELLED,
     create_run_state,
     get_run_state,
     update_run_state,
     acquire_run_lock,
     release_run_lock,
-    is_lock_stale,
 )
 
 
@@ -198,7 +193,7 @@ def run_health_agent_view(request):
 def batch_run_health_agent_view(request):
     """
     POST /api/agents/repo-health/batch/run/
-    Body: { "repos": ["owner/name1", "owner/name2"], "ai_consent": true, "ai_consent_version": "2026-12-24" }
+    Body: { "repos": ["owner/name1", "owner/name2"], "ai_consent": true, "ai_consent_version": "2026-12-23" }
     Starts a batch health check across multiple repositories.
     Returns a run_id that can be used to check progress via GET.
     """
@@ -215,12 +210,8 @@ def batch_run_health_agent_view(request):
             data = reject_unknown_fields(request.data, _RUN_ALLOWED_FIELDS, allow_empty=False)
             require_ai_consent(data, require_current_version=True)
             owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
-            if 'summary_only' in data:
-                if not isinstance(data['summary_only'], bool):
-                    raise InputValidationError('summary_only must be a boolean')
-                summary_only = data['summary_only']
-            else:
-                summary_only = False
+            if 'summary_only' in data and not isinstance(data['summary_only'], bool):
+                raise InputValidationError('summary_only must be a boolean')
         except ConsentRequiredError as exc:
             response = safe_error_response(
                 exc,
@@ -347,6 +338,9 @@ def batch_run_health_agent_view(request):
         })
         apply_rate_limit_headers(response, rl_result)
         return response
+    except Exception:
+        logger.exception('Unexpected error in batch_run_health_agent_view')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
 
 
 @api_view(['GET'])
@@ -434,3 +428,39 @@ def batch_run_cancel_view(request, run_id):
 
 @api_view(['GET'])
 def get_health_report_view(request, repo_id):
+    """GET /api/agents/repo-health/report/<repo_id>/"""
+    try:
+        uid = getattr(request, 'user_id', None)
+        if not uid:
+            return Response({'error': 'Not authenticated'}, status=401)
+
+        rl_result = enforce_rate_limit(request, 'GLOBAL', key_prefix='repo_health_report', user_id=uid)
+        if not rl_result.allowed:
+            return rl_result.error_response
+
+        try:
+            clean_repo_id = validate_repo_id(repo_id)
+        except InputValidationError as exc:
+            response = safe_error_response(
+                exc,
+                request=request,
+                code='INVALID_INPUT',
+                default_message='Invalid repository ID.',
+                status_code=400,
+                context='agents.get_health_report',
+            )
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        report = db.get_latest_health_report(clean_repo_id, uid=uid)
+        if not report:
+            response = Response({'error': 'Report not found'}, status=404)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        response = Response({'report': report})
+        apply_rate_limit_headers(response, rl_result)
+        return response
+    except Exception:
+        logger.exception('Unexpected error in get_health_report_view')
+        return Response(_INTERNAL_ERROR_PAYLOAD, status=500)

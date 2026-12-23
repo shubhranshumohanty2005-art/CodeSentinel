@@ -14,8 +14,9 @@ import { useAuth } from '../hooks/useAuth';
 import { useRepos } from '../hooks/useRepos';
 import { useAiConsent } from '../hooks/useAiConsent';
 import { runHealthAgent, runBatchHealth, getBatchRunStatus, cancelBatchRun } from '../api/client';
-import { formatReviewedPRLabel, getFailedPRs, getHealthCounts, isSummaryFallback } from '../utils/repoHealth';
+import { formatReviewedPRLabel, getFailedPRs, getFallbackNoticeText, getHealthCounts, isSummaryFallback } from '../utils/repoHealth';
 import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../utils/markdownSafety';
+import { AI_CONSENT_VERSION } from '../utils/aiConsent';
 import { ProgressBar } from '../components/shared/Loader';
 
 const SAFE_MARKDOWN_COMPONENTS = {
@@ -418,7 +419,7 @@ export default function Dashboard() {
               {isBatchMode && (
                 <button
                   type="button"
-                  onClick={handleRunHealth}
+                  onClick={() => handleRunHealth()}
                   disabled={healthLoading}
                   className="btn-ghost text-xs py-1.5 px-3 border border-gray-400 text-white/50 disabled:opacity-50"
                 >
@@ -488,7 +489,7 @@ export default function Dashboard() {
                           );
                         })}
                       </ul>
-                    ))}
+                    )}
                   </div>
                 )}
 

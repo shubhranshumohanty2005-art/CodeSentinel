@@ -40,18 +40,6 @@ const SAFE_MARKDOWN_COMPONENTS = {
  *   • SEO: sets document.title
  *   • Re-consent check for batch operations
  */
- *
- * Props:
- *   title        – page heading
- *   lastUpdated  – ISO date string shown under the title
- *   sections     – array of { id, title, body } objects
- *
- * Features:
- *   • Table of contents with anchor links
- *   • Smooth-scroll to section on click
- *   • Print-friendly styling (see index.css @media print block)
- *   • SEO: sets document.title
- */
 export default function LegalLayout({ title, lastUpdated, sections = [] }) {
   useEffect(() => {
     document.title = `${title} — CodeSentinel`;

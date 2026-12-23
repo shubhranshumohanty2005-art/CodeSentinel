@@ -232,6 +232,7 @@ function streamPost(path, body, opts = {}) {
       clearIntegrityToken();
       clearPersistedQueryCache();
     },
+    onProgress: opts.onProgress,
   });
 }
 
@@ -431,6 +432,7 @@ export function saveConsentRecord(consentData) {
 }
 
 // ── Batch Repo Health ────────────────────────────────────
+// eslint-disable no-unused-vars
 export function runBatchHealth(uid, repo_fulls, opts) {
   const payload = withAiConsent(
     { uid, repo_fulls },
@@ -442,35 +444,14 @@ export function runBatchHealth(uid, repo_fulls, opts) {
   return apiClient.post('/api/agents/repo-health/batch/run/', payload);
 }
 
+// eslint-disable no-unused-vars
 export function getBatchRunStatus(run_id) {
   return apiClient.get(`/api/agents/repo-health/batch/status/${run_id}/`);
 }
 
+// eslint-disable no-unused-vars
 export function cancelBatchRun(run_id) {
   return apiClient.post(`/api/agents/repo-health/batch/cancel/${run_id}/`);
 }
-
-// ── Progress callback wrapper ────────────────────────────
-function streamPost(path, body, opts = {}) {
-  return executeStreamPost({
-    apiBase: API_BASE,
-    path,
-    body,
-    opts,
-    getIdToken,
-    getIntegrityToken: () => fetchIntegrityToken(false),
-    refreshIntegrityToken: () => fetchIntegrityToken(true),
-    onIntegrityToken: setIntegrityToken,
-    isFirebaseAuth401,
-    onAuthExpired: () => {
-      clearIntegrityToken();
-      clearPersistedQueryCache();
-    },
-    onProgress: opts.onProgress,
-  });
-}
-
-// Keep existing streamPost exported for internal use if needed
-// (the function above replaces the module-level streamPost usage)
 
 export default apiClient;

@@ -27,10 +27,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
 import logging
+import os
 import uuid
 from typing import Any
-
-from django.conf import settings
 
 from apps.core import firestore_client as db
 from apps.core.redis_client import get_redis
@@ -197,7 +196,6 @@ def update_run_state(
         status = updates.get('status', None)
         existing = ref.get().to_dict() if ref.get() else {}
         old_status = existing.get('status')
-        old_expire_at = existing.get('expireAt')
         updated_at = updates.get('updatedAt', _now_iso())
 
         # Compute new expireAt based on new status

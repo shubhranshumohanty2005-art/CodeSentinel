@@ -6,7 +6,7 @@ Repo Health Agent — Custom Autonomous Agent with bounded parallel PR/issue
 processing, access-scoped per-PR caching, compact summary prompts, quota
 accounting, and graceful non-AI fallback.
 """
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import logging
 import os
@@ -363,7 +363,7 @@ def _select_pr_targets(all_prs: list[dict], limit: int = PR_BATCH_SIZE) -> tuple
 
     When total <= limit: all PRs are reviewed, note says "Reviewed all N open PR(s)".
     When total > limit: only the `limit` most recently updated PRs are selected
-    for review; the note says "Reviewed most recently updated N of M open PRs".
+    for review; the note says "Reviewed N most recently updated open PRs out of M".
     PRs not in the selected set are unreviewed.
 
     The returned list is always the top `min(total, limit)` most recently updated
@@ -381,7 +381,7 @@ def _select_pr_targets(all_prs: list[dict], limit: int = PR_BATCH_SIZE) -> tuple
     if total <= limit:
         note = f'Reviewed all {total} open PR(s).'
     else:
-        note = f'Reviewed most recently updated {limit} of {total} open PRs.'
+        note = f'Reviewed {limit} most recently updated open PRs out of {total}.'
     return selected, note
 
 
@@ -797,99 +797,80 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                 'code': 'NOT_CACHED',
             })
     elif all_prs:
-        # Only review the selected PR targets (most recently updated, up to PR_BATCH_SIZE)
-        # PRs not in the selected set are unreviewed; they contribute to totalOpenPRs
-        # but not to openPRCount.
-        selected_pr_numbers = {pr['number'] for pr in pr_targets}
+        # Review all open PRs in most-recently-updated order, reusing cached/saved
+        # reviews, but cap UNcached AI reviews to PR_BATCH_SIZE per run so that
+        # successive runs advance through the backlog (resume) instead of
+        # re-reviewing the same top-N forever.
+        saved_map = _load_saved_pr_reviews_map(repo_id, uid)
+        ordered_prs = sorted(
+            all_prs,
+            key=lambda p: str(p.get('updated_at') or p.get('created_at') or ''),
+            reverse=True,
+        )
 
-        # Build a map of PR number -> (headSha, cached review) for selected PRs
-        selected_pr_cache: dict[int, tuple[str, dict | None]] = {}
-        for pr in pr_targets:
-            pr_number = int(pr['number'])
-            head_sha = _extract_head_sha(pr)
-            if head_sha:
-                cached = get_cached_pr_review(repo_full, pr_number, head_sha) if head_sha else None
-                if cached:
-                    selected_pr_cache[pr_number] = (head_sha, cached)
-                else:
-                    # Also check saved map for selected PRs
-                    saved_map = _load_saved_pr_reviews_map(repo_id, uid)
-                    saved = saved_map.get((pr_number, head_sha)) if head_sha else None
-                    if saved:
-                        selected_pr_cache[pr_number] = (head_sha, saved)
-            else:
-                # PR without headSHA; check saved map
-                saved_map = _load_saved_pr_reviews_map(repo_id, uid)
-                saved = saved_map.get((pr_number, '')) if True else None
-                if saved:
-                    selected_pr_cache[pr_number] = ('', saved)
-
-        # Process selected PRs: cached first, then AI review for uncached
         completed = 0
-        for pr in pr_targets:
+        ai_reviews_this_run = 0
+        for pr in ordered_prs:
             pr_number = int(pr['number'])
             head_sha = _extract_head_sha(pr)
 
-            if pr_number not in selected_pr_cache:
-                # This PR is in the selected set but not in cache/saved map
-                # We'll need to review it via AI
-                pass
+            # Prefer the short-lived cache, then the durable saved map.
+            cached_review = get_cached_pr_review(repo_full, pr_number, head_sha) if head_sha else None
+            if cached_review is None:
+                cached_review = saved_map.get((pr_number, head_sha if head_sha else ''))
 
-            if pr_number in selected_pr_cache and selected_pr_cache[pr_number][1] is not None:
-                # Use cached/saved review
-                _, cached_review = selected_pr_cache[pr_number]
-                # Ensure the review has the correct number and headSha
+            if cached_review is not None:
                 sanitized = _sanitize_pr_review(
-                    {**cached_review, 'number': pr_number, 'headSha': head_sha if head_sha else cached_review.get('headSha', '')},
+                    {
+                        **cached_review,
+                        'number': pr_number,
+                        'headSha': head_sha if head_sha else cached_review.get('headSha', ''),
+                    },
                     cached=True,
                 )
                 pr_reviews.append(sanitized)
                 cached_pr_count += 1
                 completed += 1
-            else:
-                # Review via AI (uncached selected PR)
-                # Find the original PR dict for _review_single_pr
-                original_pr = next((p for p in all_prs if int(p['number']) == pr_number), None)
-                if original_pr is None:
-                    logger.warning(
-                        '[RepoHealthAgent] Selected PR #%d not found in fetched PRs', pr_number
-                    )
-                    continue
+                continue
 
-                pr_number_int = int(original_pr['number'])
-                head_sha = _extract_head_sha(original_pr)
-                try:
-                    ok, entry = _review_single_pr(
-                        token, owner, repo_name, original_pr, chain_timeout=15.0
-                    )
-                    if ok:
-                        pr_reviews.append(entry)
-                        ai_pr_success_count += 1
-                    else:
-                        failed_prs.append(entry)
-                    completed += 1
-                except Exception as exc:
-                    logger.warning(
-                        '[RepoHealthAgent] AI review failed for selected PR #%s: %s',
-                        pr_number, type(exc).__name__
-                    )
-                    failed_prs.append({
-                        'number': pr_number,
-                        'title': sanitize_inline_metadata(original_pr.get('title', ''), max_len=200),
-                        'url': str(original_pr.get('html_url', '') or ''),
-                        'author': sanitize_inline_metadata(
-                            (original_pr.get('user') or {}).get('login', 'unknown'), max_len=100,
-                        ) or 'unknown',
-                        'error': 'AI review failed for selected PR.',
-                        'code': 'AI_REVIEW_FAILED',
-                    })
-                    completed += 1
+            if ai_reviews_this_run >= PR_BATCH_SIZE:
+                # This run's batch of uncached PRs is done; the remainder resumes next run.
+                break
+
+            try:
+                ok, entry = _review_single_pr(
+                    token, owner, repo_name, pr, chain_timeout=15.0
+                )
+                if ok:
+                    pr_reviews.append(entry)
+                    ai_pr_success_count += 1
+                else:
+                    failed_prs.append(entry)
+                completed += 1
+            except Exception as exc:
+                logger.warning(
+                    '[RepoHealthAgent] AI review failed for PR #%s: %s',
+                    pr_number, type(exc).__name__
+                )
+                failed_prs.append({
+                    'number': pr_number,
+                    'title': sanitize_inline_metadata(pr.get('title', ''), max_len=200),
+                    'url': str(pr.get('html_url', '') or ''),
+                    'author': sanitize_inline_metadata(
+                        (pr.get('user') or {}).get('login', 'unknown'), max_len=100,
+                    ) or 'unknown',
+                    'error': 'AI review failed for PR.',
+                    'code': 'AI_REVIEW_FAILED',
+                })
+                completed += 1
+            finally:
+                ai_reviews_this_run += 1
 
         # Report progress for AI-reviewed selected PRs
         if completed > 0 or cached_pr_count > 0:
             _report_progress(
                 repo_id, job_id, progress_cb, 'calling_ai', 25,
-                f'Reviewed {completed} selected PRs (cached: {cached_pr_count})...', uid=uid,
+                f'Reviewed {completed} PRs (cached: {cached_pr_count}, new: {ai_reviews_this_run})...', uid=uid,
             )
 
     all_issues = issues or []
@@ -940,7 +921,10 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                         'number': original['number'],
                         'title': original.get('title', ''),
                         'url': original.get('html_url', ''),
-                        'labels': item.get('suggested_labels', [lbl.get('name', '') for lbl in original.get('labels', [])]),
+                        'labels': item.get(
+                            'suggested_labels',
+                            [lbl.get('name', '') for lbl in original.get('labels', [])],
+                        ),
                         'state': original.get('state', 'open'),
                         'created_at': original.get('created_at', ''),
                         'ai_triage_severity': item.get('severity', 'P3'),

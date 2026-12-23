@@ -11,11 +11,12 @@ import SkeletonLoader from '../components/shared/SkeletonLoader';
 import RepoSelect from '../components/shared/RepoSelect';
 import ErrorNotice from '../components/shared/ErrorNotice';
 import ConsentCheckbox from '../components/shared/ConsentCheckbox';
-import { generateDocs, commitDocs, runBatchHealth, getBatchRunStatus, cancelBatchRun } from '../api/client';
+import { generateDocs, commitDocs } from '../api/client';
 import { useJobStatus } from '../hooks/useJobStatus';
 import { useRepos } from '../hooks/useRepos';
 import { useAiConsent } from '../hooks/useAiConsent';
 import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../utils/markdownSafety';
+import { AI_CONSENT_VERSION } from '../utils/aiConsent';
 
 const SAFE_MARKDOWN_COMPONENTS = {
   a: ({ href, children }) => {

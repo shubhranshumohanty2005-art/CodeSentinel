@@ -3,7 +3,6 @@
 
 """Tests for the Repo Health Agent batch processing infrastructure."""
 
-import pytest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -16,13 +15,8 @@ from apps.agents.batch_state import (
     is_lock_stale,
     DEFAULT_PR_BATCH_SIZE,
     DEFAULT_ISSUE_BATCH_SIZE,
-    DEFAULT_MAX_RETRIES,
-    STATUS_QUEUED,
-    STATUS_RUNNING,
-    STATUS_COMPLETED,
-    STATUS_FAILED,
 )
-from apps.agents.batch_agent import run_batch_health, PR_BATCH_SIZE, ISSUE_BATCH_SIZE, MAX_RETRIES_PER_ITEM
+from apps.agents.batch_agent import PR_BATCH_SIZE, ISSUE_BATCH_SIZE, MAX_RETRIES_PER_ITEM
 
 
 class TestBatchConstants:
@@ -49,10 +43,9 @@ class TestBatchStateManagement:
         """Creating a run state should set proper initial values."""
         mock_firestore = MagicMock()
         mock_db._get_firestore_client.return_value = mock_firestore
-        
-        mock_doc_ref = MagicMock()
+
         mock_firestore.collection.return_value.document.return_value.collection.return_value.set.return_value = None
-        
+
         result = create_run_state(
             uid='test-user-123',
             repo_id='test-repo',
@@ -60,7 +53,7 @@ class TestBatchStateManagement:
             total_prs=10,
             total_issues=25,
         )
-        
+
         assert result is not None
         assert result['status'] == 'queued'
         assert result['repoId'] == 'test-repo'
@@ -77,7 +70,7 @@ class TestBatchStateManagement:
         """Getting a run state should return the stored dict."""
         mock_firestore = MagicMock()
         mock_db._get_firestore_client.return_value = mock_firestore
-        
+
         mock_doc = MagicMock()
         mock_doc.exists = True
         mock_doc.to_dict.return_value = {
@@ -86,14 +79,15 @@ class TestBatchStateManagement:
             'totalPrs': 5,
             'totalIssues': 10,
         }
-        mock_firestore.collection.return_value.document.return_value.collection.return_value.get.return_value = mock_doc
-        
+        mock_firestore.collection.return_value.document.return_value.collection.return_value \
+            .document.return_value.collection.return_value.document.return_value.get.return_value = mock_doc
+
         result = get_run_state(
             uid='test-user-123',
             repo_id='test-repo',
             run_id='batch_test123',
         )
-        
+
         assert result is not None
         assert result['status'] == 'running'
         assert result['totalPrs'] == 5
@@ -103,53 +97,55 @@ class TestBatchStateManagement:
         """Updating a run state should succeed."""
         mock_firestore = MagicMock()
         mock_db._get_firestore_client.return_value = mock_firestore
-        
-        mock_doc_ref = MagicMock()
-        mock_firestore.collection.return_value.document.return_value.collection.return_value.document.return_value.update.return_value = None
-        
+
+        mock_firestore.collection.return_value.document.return_value.collection.return_value \
+            .document.return_value.update.return_value = None
+
         result = update_run_state(
             uid='test-user-123',
             repo_id='test-repo',
             run_id='batch_test123',
             updates={'status': 'completed', 'error': None},
         )
-        
+
         assert result is True
 
-    @patch('apps.agents.batch_state.db')
-    def test_acquire_run_lock(self, mock_db):
+    @patch('apps.agents.batch_state.update_run_state', return_value=True)
+    @patch('apps.agents.batch_state.get_redis')
+    def test_acquire_run_lock(self, mock_get_redis, _mock_update):
         """Acquiring a distributed lock should work."""
         mock_redis = MagicMock()
-        mock_db.get_redis.return_value = mock_redis
-        
-        mock_redis.set.return_value = 'holder123'
-        
+        mock_get_redis.return_value = mock_redis
+
+        mock_redis.set.return_value = True
+
         result = acquire_run_lock(
             uid='test-user-123',
             repo_id='test-repo',
             run_id='batch_test123',
             holder_id='test:holder123',
         )
-        
+
         assert result is True
         mock_redis.set.assert_called_with('batch_lock:test-repo:batch_test123', 'test:holder123', nx=True, ex=300)
 
-    @patch('apps.agents.batch_state.db')
-    def test_release_run_lock(self, mock_db):
+    @patch('apps.agents.batch_state.update_run_state', return_value=True)
+    @patch('apps.agents.batch_state.get_redis')
+    def test_release_run_lock(self, mock_get_redis, _mock_update):
         """Releasing a distributed lock should work."""
         mock_redis = MagicMock()
-        mock_db.get_redis.return_value = mock_redis
-        
+        mock_get_redis.return_value = mock_redis
+
         # Lua script that atomically checks and deletes
         mock_redis.eval.return_value = 1  # Script returned 1 = deleted
-        
+
         result = release_run_lock(
             uid='test-user-123',
             repo_id='test-repo',
             run_id='batch_test123',
             holder_id='test:holder123',
         )
-        
+
         assert result is True
         mock_redis.eval.assert_called()
 
@@ -158,11 +154,11 @@ class TestBatchStateManagement:
         """Stale lock detection should work."""
         # Expired lock (in the past) should be stale
         assert is_lock_stale('2026-01-01T00:00:00') is True  # Past date
-        
+
         # Future lock should not be stale
         future = (datetime.now(timezone.utc) + timedelta(seconds=300)).isoformat()
         assert is_lock_stale(future) is False
-        
+
         # None lock should not be stale (free to acquire)
         assert is_lock_stale(None) is True
 
@@ -189,7 +185,7 @@ class TestConsentBehaviorInBatch:
     def test_batch_run_requires_current_consent_version(self):
         """Batch runs should require the current consent version."""
         from apps.core.validation import AI_CONSENT_VERSION, require_ai_consent
-        
+
         # Current version should be accepted
         data = {
             'ai_consent': True,
@@ -200,19 +196,24 @@ class TestConsentBehaviorInBatch:
 
     def test_old_version_rejected_for_batch(self):
         """Old consent versions should be rejected for batch runs."""
-        from apps.core.validation import VALID_CONSENT_VERSIONS, AI_CONSENT_VERSION
-        
+        from apps.core.validation import (
+            AI_CONSENT_VERSION,
+            ConsentRequiredError,
+            InputValidationError,
+            VALID_CONSENT_VERSIONS,
+            require_ai_consent,
+        )
+
         old_versions = [v for v in VALID_CONSENT_VERSIONS if v != AI_CONSENT_VERSION]
+        assert old_versions, 'Expected at least one older consent version for rollout'
         for old_ver in old_versions:
             data = {
                 'ai_consent': True,
                 'ai_consent_version': old_ver,
             }
-            # With require_current_version=True, old versions should be rejected
+            # With require_current_version=True, old versions must be rejected
             try:
                 require_ai_consent(data, require_current_version=True)
-                # If we get here, it was accepted (rollout window)
-                pass
-            except Exception:
-                # Expected - old version rejected for batch
-                pass
+            except (ConsentRequiredError, InputValidationError):
+                continue
+            raise AssertionError(f'Old consent version {old_ver} was accepted for a batch run')

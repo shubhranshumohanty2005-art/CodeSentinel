@@ -3,7 +3,6 @@
 
 """Tests for the cleanup_stale_runs management command."""
 
-import pytest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -29,14 +28,6 @@ class TestCleanupStaleRuns:
         mock_run_doc = MagicMock()
         mock_run_doc.id = 'stale-run'
 
-        # Set up the Firestore hierarchy
-        collection_chain = [
-            mock_firestore.collection('users').document('test-uid'),
-            mock_firestore.collection('users').document('test-uid').collection('repo_data'),
-            mock_firestore.collection('users').document('test-uid').collection('repo_data').document('test-repo'),
-            mock_firestore.collection('users').document('test-uid').collection('repo_data').document('test-repo').collection('run_states'),
-        ]
-
         # Mock the run state document reference
         mock_run_doc_ref = MagicMock()
         mock_run_doc_ref.to_dict.return_value = {
@@ -50,7 +41,8 @@ class TestCleanupStaleRuns:
         mock_collection.stream.return_value = [mock_run_doc]
 
         # Set up the full chain
-        mock_firestore.collection('users').document('test-uid').collection('repo_data').document('test-repo').collection('run_states').stream.return_value = [mock_run_doc]
+        mock_firestore.collection('users').document('test-uid').collection('repo_data') \
+            .document('test-repo').collection('run_states').stream.return_value = [mock_run_doc]
 
         cmd = Command()
 
@@ -109,9 +101,6 @@ class TestCleanupStaleRuns:
         mock_get_client.return_value = mock_firestore
 
         # Test cutoff calculation directly
-        from apps.core.management.commands.cleanup_stale_runs import Command
-
-        cmd = Command()
         now = datetime.now()
         cutoff = now - timedelta(days=7)
 
@@ -141,12 +130,7 @@ class TestCleanupStaleRuns:
     @patch('apps.core.management.commands.cleanup_stale_runs._get_firestore_client')
     def test_no_expire_at_skips_deletion(self, mock_get_client):
         """Runs without expireAt should be skipped."""
-        # Test that missing expireAt is handled correctly
-        from apps.core.management.commands.cleanup_stale_runs import Command
-
-        cmd = Command()
         # Verify the logic: if no expireAt, skip deletion
-        now = datetime.now()
         expire_at = None
 
         # When expireAt is None, the run should be skipped
@@ -155,10 +139,6 @@ class TestCleanupStaleRuns:
     @patch('apps.core.management.commands.cleanup_stale_runs._get_firestore_client')
     def test_invalid_expire_at_format_skips(self, mock_get_client):
         """Runs with invalid expireAt format should be skipped."""
-        # Test that invalid expireAt format is handled correctly
-        from apps.core.management.commands.cleanup_stale_runs import Command
-
-        cmd = Command()
         # Verify the logic: if expireAt has invalid format, skip deletion
         import re
         # Invalid format should not match ISO format
@@ -167,9 +147,6 @@ class TestCleanupStaleRuns:
     @patch('apps.core.management.commands.cleanup_stale_runs._get_firestore_client')
     def test_expire_at_future_dates_skipped(self, mock_get_client):
         """Runs with future-dated expireAt should be skipped."""
-        from apps.core.management.commands.cleanup_stale_runs import Command
-
-        cmd = Command()
         now = datetime.now()
 
         # Future expireAt should be rejected
@@ -188,14 +165,12 @@ class TestCleanupStaleRuns:
 
         # Verify the command has the expected arguments defined
         # by checking the parser is created properly
-        import inspect
         # Check that add_arguments method exists and has the expected args
         assert hasattr(cmd, 'add_arguments'), "Command should have add_arguments method"
 
     @patch('apps.core.management.commands.cleanup_stale_runs._get_firestore_client')
     def test_account_deletion_cascade(self, mock_get_client):
         """Test that account deletion cascades to run states."""
-        from apps.core.firestore_client import delete_user_data
 
         mock_firestore = MagicMock()
         mock_get_client.return_value = mock_firestore

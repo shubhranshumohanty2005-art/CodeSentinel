@@ -4,11 +4,8 @@
 """Tests for batch processing of PRs and issues in the Repo Health Agent."""
 
 import pytest
-from unittest.mock import patch, MagicMock
-import json
 
 from apps.agents.repo_health_agent import (
-    run,
     PR_BATCH_SIZE,
     ISSUE_BATCH_SIZE,
     MAX_RETRIES_PER_ITEM,
@@ -16,7 +13,6 @@ from apps.agents.repo_health_agent import (
     _retry_with_max_attempts,
     build_compact_summary_prompt,
     build_fallback_summary,
-    summarize_diff,
 )
 
 
@@ -50,16 +46,15 @@ class TestSelectPrTargets:
         assert 'all' in note.lower()
 
     def test_select_limit_when_more_than_limit(self):
-        """If total PRs > limit, all are reviewed in batches of limit."""
+        """If total PRs > limit, only the `limit` most recently updated are selected per run."""
         all_prs = [
             {'number': i, 'updated_at': f'2026-01-{j:02d}T00:00:00Z'}
             for j, i in enumerate(range(10, 20), start=10)
         ]
         targets, note = _select_pr_targets(all_prs, PR_BATCH_SIZE)
-        # All PRs are reviewed (not capped at batch size)
-        assert len(targets) == len(all_prs)
-        # Note should indicate all are reviewed or processed in batches
-        assert 'all' in note.lower() or 'Reviewed' in note or 'batch' in note.lower()
+        # Capped at PR_BATCH_SIZE per run; remaining PRs are reviewed on subsequent runs
+        assert len(targets) == PR_BATCH_SIZE
+        assert f'out of {len(all_prs)}' in note
         # Most recent PR should be in the results
         assert targets[0]['number'] == 19  # most recent
 
@@ -75,11 +70,6 @@ class TestRetryLogic:
 
     def test_retry_success_on_second_attempt(self):
         """Function should succeed on second attempt."""
-        attempts = 0
-        func = lambda: (attempts := attempts + 1) or (_ for _ in ()).throw(
-            ValueError('fail') if attempts < 2 else 'success'
-        )
-        # Simpler test
         counter = [0]
 
         def failing_func():
@@ -206,7 +196,6 @@ class TestBuildCompactSummaryPromptScoping:
 
     def test_partial_score_scoping(self):
         """Health score should be scoped to reviewed sample when unreviewed PRs exist."""
-        from apps.agents.repo_health_agent import build_fallback_summary
 
         pr_reviews = [{'number': 1, 'risk_level': 'high'}]
         failed_prs = []
@@ -231,7 +220,6 @@ class TestBuildFallbackSummaryScope:
 
     def test_fallback_summary_scope_suffix(self):
         """Fallback summary should include scope suffix when unreviewed PRs exist."""
-        from apps.agents.repo_health_agent import build_fallback_summary
 
         pr_reviews = [{'number': 1, 'risk_level': 'medium'}]
         failed_prs = []
@@ -258,7 +246,6 @@ class TestStagedSummaryPartialVsFull:
 
     def test_partial_score_when_fewer_prs_reviewed(self):
         """Health score should reflect only reviewed PRs when some are unreviewed."""
-        from apps.agents.repo_health_agent import build_fallback_summary
 
         # Review 2 out of 5 PRs, 2 are unreviewed
         pr_reviews = [
@@ -283,7 +270,6 @@ class TestStagedSummaryPartialVsFull:
 
     def test_full_score_when_all_prs_reviewed(self):
         """Health score should not have scoping note when all PRs are reviewed."""
-        from apps.agents.repo_health_agent import build_fallback_summary
 
         # Review all 5 PRs, 0 unreviewed
         pr_reviews = [
@@ -317,16 +303,15 @@ class TestAiCallPerUncachedPr:
         assert PR_BATCH_SIZE == 5
 
     def test_select_targets_with_batch_size(self):
-        """_select_pr_targets returns all PRs for batch processing."""
+        """_select_pr_targets caps at PR_BATCH_SIZE and notes the remainder."""
         all_prs = [
             {'number': i, 'updated_at': '2026-01-01T00:00:00Z'}
             for i in range(1, 10)  # 9 PRs
         ]
         targets, note = _select_pr_targets(all_prs, PR_BATCH_SIZE)
-        # All PRs are reviewed (not capped at batch size)
-        assert len(targets) == len(all_prs)
-        # Note should indicate all are reviewed or processed in batches
-        assert 'all' in note.lower() or 'Reviewed' in note or 'batch' in note.lower()
+        # Capped at PR_BATCH_SIZE per run
+        assert len(targets) == PR_BATCH_SIZE
+        assert f'out of {len(all_prs)}' in note
 
     def test_all_prs_selected_when_fewer_than_batch(self):
         """When PRs < batch size, all should be selected."""

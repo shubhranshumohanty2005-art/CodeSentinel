@@ -145,9 +145,9 @@ def validate_schema(data, schema, *, allow_empty=False, strict=True):
     return validated
 
 
-AI_CONSENT_VERSION = '2026-12-24'
+AI_CONSENT_VERSION = '2026-12-23'
 
-VALID_CONSENT_VERSIONS = frozenset({'2026-12-04', '2026-12-23', '2026-12-24'})
+VALID_CONSENT_VERSIONS = frozenset({'2026-12-04', '2026-12-23'})
 
 
 def require_object_body(data, *, allow_empty=True):
@@ -305,7 +305,7 @@ def require_ai_consent(data, require_current_version=False):
     Args:
         data: Request payload dict.
         require_current_version: If True, only the current AI_CONSENT_VERSION
-            ('2026-12-24') is accepted. This is intended for batch runs.
+            ('2026-12-23') is accepted. This is intended for batch runs.
             Normal routes accept any valid version during rollout.
 
     Returns:
@@ -324,7 +324,7 @@ def require_ai_consent(data, require_current_version=False):
     raw_at = data.get('ai_consent_at')
 
     # Determine the consent version: use provided version or default to current
-    # New users get AI_CONSENT_VERSION = '2026-12-24'; old users keep their version
+    # New users get AI_CONSENT_VERSION = '2026-12-23'; old users keep their version
     # during rollout, so we only apply the current version requirement when
     # require_current_version=True.
     if raw_version is not None:
@@ -342,7 +342,7 @@ def require_ai_consent(data, require_current_version=False):
     )
 
     # Always validate that the version is in the set of valid versions.
-    # During rollout, old versions (2026-12-04, 2026-12-23) are accepted for
+    # During rollout, old versions (2026-12-04) are accepted for
     # normal routes; batch runs require the current version.
     if version not in VALID_CONSENT_VERSIONS:
         raise InputValidationError(
@@ -352,7 +352,7 @@ def require_ai_consent(data, require_current_version=False):
         )
 
     # If require_current_version is True (batch runs), only the current version
-    # '2026-12-24' is accepted. Old valid versions are rejected, forcing re-consent.
+    # '2026-12-23' is accepted. Old valid versions are rejected, forcing re-consent.
     if require_current_version and version != AI_CONSENT_VERSION:
         raise InputValidationError(
             f"AI consent version '{version}' is not the current version. "

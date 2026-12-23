@@ -790,6 +790,50 @@ class RepoHealthPaginationAndCountsTests(TestCase):
         self.assertIn('IMPORTANT SAMPLE SCOPE', prompt)
         self.assertIn('Do NOT describe "all open PRs"', prompt)
 
+    def test_resume_reviews_next_batch_when_latest_prs_already_saved(self):
+        """After the top-5 PRs are saved, the next run reviews the following batch (progress)."""
+        prs = [
+            {
+                **_make_pr(i, title=f'PR {i}', sha=f'sha-{i}'),
+                'updated_at': f'2026-12-{i:02d}T12:00:00Z',
+            }
+            for i in range(1, 18)
+        ]
+        # Already-reviewed (saved) reviews for the 5 most recently updated PRs (13..17).
+        saved_map = {
+            (i, f'sha-{i}'): {'number': i, 'headSha': f'sha-{i}', 'summary': f'PR {i} ok', 'risk_level': 'low'}
+            for i in range(13, 18)
+        }
+
+        with patch.object(repo_health_agent.db, 'get_github_token', return_value='gho_tok'), \
+             patch.object(repo_health_agent.db, 'save_health_report', return_value=True), \
+             patch.object(repo_health_agent.db, 'update_job_status'), \
+             patch.object(repo_health_agent.db, 'clear_job_status'), \
+             patch.object(repo_health_agent.gh, 'list_pull_requests', return_value=prs), \
+             patch.object(repo_health_agent.gh, 'list_issues', return_value=[]), \
+             patch.object(repo_health_agent.gh, 'get_pr_diff', return_value='diff --git a/a.py b/a.py\n+x = 1'), \
+             patch.object(repo_health_agent, '_load_saved_pr_reviews_map', return_value=saved_map), \
+             patch.object(
+                 repo_health_agent, 'summarize_diff', return_value=_make_diff_summary(risk_level='low')
+             ) as mock_sum, \
+             patch.object(repo_health_agent, 'cache_get_json', return_value=None), \
+             patch.object(repo_health_agent, 'cache_set_json', return_value=True), \
+             patch.object(repo_health_agent.ai_client, 'reserve_daily_budget', return_value='rk'), \
+             patch.object(repo_health_agent.ai_client, 'refund_daily_budget'), \
+             patch.object(
+                 repo_health_agent.ai_client, 'generate',
+                 return_value={'content': 'Health Score: 80/100', 'provider': 'nvidia'},
+             ):
+            report = repo_health_agent.run('octo/mcp-hub', 'user-1')
+
+        # 5 previously-saved + 5 newly reviewed = 10 reviewed this run.
+        reviewed_numbers = {r['number'] for r in report['prReviews']}
+        self.assertEqual(reviewed_numbers, set(range(8, 18)))
+        self.assertEqual(report['cachedPRCount'], 5)
+        self.assertEqual(report['unreviewedPRCount'], 7)
+        # Exactly PR_BATCH_SIZE new AI reviews this run.
+        self.assertEqual(mock_sum.call_count, 5)
+
     def test_over_100_prs_and_mixed_issues_paginate_across_multiple_pages(self):
         page1_prs = [
             {**_make_pr(i, title=f'PR {i}', sha=f'sha-{i}'), 'updated_at': f'2026-11-01T00:{i % 60:02d}:00Z'}
