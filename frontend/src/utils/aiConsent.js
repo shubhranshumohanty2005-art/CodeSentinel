@@ -5,7 +5,7 @@
  * Pure per-user AI data-sharing consent persistence and form validation helpers.
  */
 
-export const AI_CONSENT_VERSION = '2026-12-04';
+export const AI_CONSENT_VERSION = '2026-12-23';
 export const CONSENT_KEY_PREFIX = 'cs_ai_consent:';
 const LEGACY_CONSENT_KEY = 'cs_ai_diff_consent';
 
@@ -23,7 +23,12 @@ export function readAiConsent(uid, storage = defaultStorage()) {
     const raw = storage.getItem(getConsentStorageKey(uid));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (parsed && parsed.consented === true && parsed.version && parsed.timestamp) {
+    if (
+      parsed
+      && parsed.consented === true
+      && parsed.version === AI_CONSENT_VERSION
+      && parsed.timestamp
+    ) {
       return parsed;
     }
     return null;

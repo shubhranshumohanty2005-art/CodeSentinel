@@ -142,6 +142,16 @@ class GithubDiffSummarizerSkillTests(TestCase):
         call_args = mock_generate.call_args
         self.assertIn("PR #42", call_args[0][0])
 
+    @patch('apps.ai.skills.github_diff_summarizer.generate_json')
+    def test_summarize_diff_forwards_charge_quota_false(self, mock_generate):
+        """Test charge_quota=False is forwarded to generate_json to prevent double charging."""
+        mock_generate.return_value = {'data': {'summary': 'ok'}, 'provider': 'nvidia'}
+
+        from apps.ai.skills.github_diff_summarizer import summarize_diff
+        summarize_diff("diff content", context="PR #9", charge_quota=False)
+
+        self.assertEqual(mock_generate.call_args.kwargs.get('charge_quota'), False)
+
 
 class FirestoreClientTests(TestCase):
     """Test Firestore client helper functions."""

@@ -11,20 +11,26 @@ breaker for failing providers, and fails fast to the next healthy provider.
 """
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import functools
 import inspect
 import json
 import logging
+import math
 import os
+import random
+import re
 import sys
 import threading
 import time
+import uuid
 from django.conf import settings
 from apps.ai.guardrails import (
     AIInvalidOutputError,
     MAX_PROMPT_CHARS,
     MAX_SYSTEM_CHARS,
     clamp_max_tokens,
+    redact_text_secrets,
     sanitize_ai_json_strings,
     sanitize_prompt_text,
 )
@@ -36,6 +42,7 @@ from apps.ai.provider_quota import (
 )
 from apps.core.http_safety import get_outbound_timeout
 from apps.core.in_flight import build_safe_call_key, deduped_cached_call
+from apps.core.logging_utils import hash_uid
 from apps.core.redis_client import get_redis
 from apps.core.timing import timed
 from apps.core.usage import get_protective_max_tokens, is_protective_mode, record_ai_call
@@ -62,6 +69,54 @@ CIRCUIT_OPEN_SECONDS = int(os.getenv("AI_CIRCUIT_OPEN_SECONDS", "60"))
 def get_chain_timeout() -> float:
     """Return the overall AI fallback chain deadline in seconds (bounded [1.0, 60.0])."""
     return get_outbound_timeout("AI_CHAIN_TIMEOUT", 25.0)
+
+
+def get_max_retries_per_provider() -> int:
+    """Return max retry attempts per retryable AI provider failure (clamped [0, 2])."""
+    raw = os.getenv("AI_MAX_RETRIES_PER_PROVIDER", "1")
+    try:
+        retries = int(str(raw).strip())
+    except (TypeError, ValueError):
+        retries = 1
+    return max(0, min(2, retries))
+
+
+def _get_bounded_int_env(name: str, default: int, *, min_value: int, max_value: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(min_value, min(max_value, value))
+
+
+def get_max_attempts_per_call() -> int:
+    """Return max upstream provider attempts permitted in a single generate() call."""
+    return _get_bounded_int_env("AI_MAX_ATTEMPTS_PER_CALL", 6, min_value=1, max_value=12)
+
+
+def get_max_attempts_per_user_daily() -> int:
+    """Return max upstream provider attempts per user per UTC day (includes failures/retries)."""
+    return _get_bounded_int_env("AI_MAX_PROVIDER_ATTEMPTS_PER_USER_DAILY", 120, min_value=1, max_value=2000)
+
+
+def get_max_attempts_global_daily() -> int:
+    """Return max total upstream provider attempts per UTC day (includes failures/retries)."""
+    return _get_bounded_int_env("AI_MAX_PROVIDER_ATTEMPTS_GLOBAL_DAILY", 1200, min_value=1, max_value=20000)
+
+
+def _get_fallback_worker_budget(total_budget: int) -> int:
+    """Split an integer budget across Gunicorn workers for safe in-memory fallback."""
+    if total_budget <= 1:
+        return max(1, total_budget)
+    raw_workers = os.getenv("GUNICORN_WORKERS", "2")
+    try:
+        workers = max(1, int(str(raw_workers).strip()))
+    except (TypeError, ValueError):
+        workers = 2
+    return max(1, total_budget // workers)
 
 
 def get_ai_cache_ttl() -> int:
@@ -106,11 +161,98 @@ class AIServiceUnavailableError(RuntimeError):
         self.code = 'AI_SERVICE_UNAVAILABLE'
 
 
+class AIAllProvidersFailedError(RuntimeError):
+    """Raised when the AI fallback chain fails due to non-quota or mixed provider errors."""
+
+    def __init__(
+        self,
+        message,
+        *,
+        attempts=None,
+        code='AI_ALL_PROVIDERS_FAILED',
+        status_code=503,
+        retry_after=None,
+    ):
+        super().__init__(message)
+        self.attempts = list(attempts or [])
+        self.code = code
+        self.status_code = int(status_code)
+        self.retry_after = int(retry_after) if retry_after is not None else None
+
+
 _concurrency_lock = threading.Lock()
 _concurrency_cap = None
 _concurrency_sem = None
 _budget_lock = threading.Lock()
 _local_daily_budget = {}
+_refunded_reservations = set()
+_MAX_REFUNDED_CACHE = 4096
+_attempts_lock = threading.Lock()
+_local_attempt_counts = {}
+
+
+def reset_local_attempt_counters() -> None:
+    """Clear in-memory provider-attempt counters and reservation refund set (intended for tests)."""
+    with _attempts_lock:
+        _local_attempt_counts.clear()
+    with _budget_lock:
+        _refunded_reservations.clear()
+
+
+def _increment_attempt_counter(key: str, limit: int) -> bool:
+    """
+    Atomically increment a non-refundable provider-attempt counter (48h TTL).
+
+    Falls back to a bounded per-worker in-memory counter if Redis is unavailable
+    so outages never allow unlimited upstream provider attempts.
+    """
+    r = get_redis()
+    if r is not None:
+        try:
+            count = int(r.incr(key))
+            if count == 1:
+                r.expire(key, 48 * 3600)
+            return count <= limit
+        except Exception as exc:
+            logger.warning(
+                "AI attempt counter Redis fallback (%s); using bounded local cap",
+                type(exc).__name__,
+            )
+
+    local_limit = _get_fallback_worker_budget(limit)
+    with _attempts_lock:
+        cur = int(_local_attempt_counts.get(key, 0)) + 1
+        _local_attempt_counts[key] = cur
+        return cur <= local_limit
+
+
+def _consume_provider_attempt(uid: str | None) -> None:
+    """
+    Enforce separate global and per-user daily caps on raw upstream provider attempts.
+
+    These counters are NEVER refunded on failure, so retries, failing PR reviews,
+    and Retry summary loops remain strictly bounded.
+    """
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    global_limit = get_max_attempts_global_daily()
+    global_key = f"ai_attempts:global:{day}"
+    if not _increment_attempt_counter(global_key, global_limit):
+        raise AIRateLimitError(
+            "Daily AI provider attempt capacity reached. Please try again after UTC midnight.",
+            retry_after=seconds_until_utc_midnight(),
+            code="AI_ATTEMPT_LIMIT_EXCEEDED",
+        )
+
+    uid_hash = hash_uid(uid) if uid else None
+    if uid_hash:
+        user_limit = get_max_attempts_per_user_daily()
+        user_key = f"ai_attempts:u:{uid_hash}:{day}"
+        if not _increment_attempt_counter(user_key, user_limit):
+            raise AIRateLimitError(
+                "You have reached your daily AI attempt limit. Please try again after UTC midnight.",
+                retry_after=seconds_until_utc_midnight(),
+                code="AI_ATTEMPT_LIMIT_EXCEEDED",
+            )
 
 
 def _get_ai_semaphore():
@@ -128,39 +270,123 @@ def _check_kill_switch():
         raise AIServiceUnavailableError()
 
 
-def _consume_daily_budget():
+def reserve_daily_budget(amount: int = 1) -> str | None:
+    """
+    Atomically reserve `amount` slots from the global UTC daily AI budget.
+
+    Rolls back the increment when the budget is exceeded. Falls back to a
+    bounded per-worker in-memory counter when Redis is unavailable or errors
+    (never allowing unlimited unbudgeted use). Returns an opaque idempotent
+    reservation token encoding the backing store (`key|backend|uuid`).
+    """
+    delta = max(0, int(amount))
     budget = int(os.getenv("AI_DAILY_GLOBAL_BUDGET", "400"))
-    if budget <= 0:
-        return
+    if budget <= 0 or delta == 0:
+        return None
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     key = f"ai_usage:daily:{day}"
+    resv_id = uuid.uuid4().hex
     r = get_redis()
-    if r:
+    if r is not None:
         try:
-            count = r.incr(key)
-            if count == 1:
+            count = int(r.incrby(key, delta)) if delta != 1 else int(r.incr(key))
+            if count == delta:
                 r.expire(key, 48 * 3600)
             if count > budget:
+                try:
+                    rolled = int(r.decrby(key, delta))
+                    if rolled < 0:
+                        r.setex(key, 48 * 3600, "0")
+                except Exception as rollback_exc:
+                    logger.warning("Daily AI budget rollback failed: %s", type(rollback_exc).__name__)
                 raise AIRateLimitError(
                     "High demand right now — daily free AI quota reached. Please try again in ~60 minutes.",
                     retry_after=3600,
                     code="AI_DAILY_BUDGET_EXCEEDED",
                 )
-            return
+            return f"{key}|redis|{resv_id}"
         except AIRateLimitError:
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "Daily AI budget Redis reserve failed (%s); using bounded local fallback",
+                type(exc).__name__,
+            )
 
+    local_budget = _get_fallback_worker_budget(budget) if r is not None else budget
     with _budget_lock:
-        cur = _local_daily_budget.get(key, 0) + 1
-        _local_daily_budget[key] = cur
-        if cur > budget:
+        cur = _local_daily_budget.get(key, 0) + delta
+        if cur > local_budget:
             raise AIRateLimitError(
                 "Daily AI processing budget reached. Please try again tomorrow.",
                 retry_after=3600,
                 code="AI_DAILY_BUDGET_EXCEEDED",
             )
+        _local_daily_budget[key] = cur
+        return f"{key}|local|{resv_id}"
+
+
+def _mark_reservation_refunded_local(resv_id: str) -> bool:
+    with _budget_lock:
+        if resv_id in _refunded_reservations:
+            return False
+        if len(_refunded_reservations) >= _MAX_REFUNDED_CACHE:
+            _refunded_reservations.clear()
+        _refunded_reservations.add(resv_id)
+        return True
+
+
+def refund_daily_budget(reservation_key: str | None, amount: int = 1) -> bool:
+    """
+    Refund a previously reserved daily global AI budget slot at most once.
+
+    Clamped at >= 0. Returns True if a refund was applied, False if skipped
+    (e.g., already refunded, invalid token, or zero amount).
+    """
+    if not reservation_key or not isinstance(reservation_key, str):
+        return False
+    delta = max(0, int(amount))
+    if delta == 0:
+        return False
+
+    parts = reservation_key.split("|")
+    if len(parts) == 3:
+        base_key, backend, resv_id = parts
+    elif len(parts) == 2:
+        base_key, resv_id = parts
+        backend = "redis" if get_redis() is not None else "local"
+    else:
+        base_key, backend, resv_id = reservation_key, ("redis" if get_redis() is not None else "local"), None
+
+    if resv_id and not _mark_reservation_refunded_local(resv_id):
+        return False
+
+    if backend == "redis":
+        r = get_redis()
+        if r is not None:
+            try:
+                if resv_id:
+                    claimed = r.set(f"ai_usage:refunded:{resv_id}", "1", nx=True, ex=48 * 3600)
+                    if not claimed:
+                        return False
+                new_val = int(r.decrby(base_key, delta))
+                if new_val < 0:
+                    r.setex(base_key, 48 * 3600, "0")
+                return True
+            except Exception as exc:
+                logger.warning("Daily AI budget Redis refund failed: %s", type(exc).__name__)
+                return False
+        return False
+
+    with _budget_lock:
+        cur = int(_local_daily_budget.get(base_key, 0))
+        _local_daily_budget[base_key] = max(0, cur - delta)
+        return True
+
+
+def _consume_daily_budget() -> str | None:
+    """Backward-compatible wrapper reserving 1 daily global AI budget slot."""
+    return reserve_daily_budget(1)
 
 
 @contextmanager
@@ -205,40 +431,79 @@ def get_ai_guard_status():
 
 _cb_lock = threading.Lock()
 _circuit_open_until = {}  # provider_name -> unix timestamp
+_circuit_open_info = {}  # provider_name -> {'category': str, 'status_code': int | None, 'until': float}
 
 _client_lock = threading.Lock()
 _sdk_clients = {}
 
 
-def _is_circuit_open(provider_name):
-    """Return True if the provider's circuit breaker is currently open."""
+def _get_circuit_open_info(provider_name):
+    """Return open circuit metadata dict (category, status_code, remaining_seconds), or None if closed."""
     now = time.time()
     with _cb_lock:
         until = _circuit_open_until.get(provider_name, 0.0)
         if until > now:
-            return True
+            meta = _circuit_open_info.get(provider_name) or {}
+            return {
+                'category': meta.get('category') or 'unknown',
+                'status_code': meta.get('status_code'),
+                'remaining_seconds': max(1, int(math.ceil(until - now))),
+            }
         if provider_name in _circuit_open_until and until <= now:
             _circuit_open_until.pop(provider_name, None)
+            _circuit_open_info.pop(provider_name, None)
 
     r = get_redis()
     if r:
         try:
-            if r.get(f"ai_cb:{provider_name}"):
-                return True
+            raw = r.get(f"ai_cb:{provider_name}")
+            if raw:
+                category = 'unknown'
+                status_code = None
+                if isinstance(raw, str) and ':' in raw:
+                    cat_part, status_part = raw.split(':', 1)
+                    if cat_part:
+                        category = cat_part
+                    if status_part.isdigit():
+                        status_code = int(status_part)
+                ttl = None
+                try:
+                    raw_ttl = r.ttl(f"ai_cb:{provider_name}")
+                    if isinstance(raw_ttl, int) and raw_ttl > 0:
+                        ttl = raw_ttl
+                except Exception:
+                    ttl = None
+                return {
+                    'category': category,
+                    'status_code': status_code,
+                    'remaining_seconds': ttl,
+                }
         except Exception:
             pass
-    return False
+    return None
 
 
-def _open_circuit(provider_name, seconds=CIRCUIT_OPEN_SECONDS):
-    """Trip the circuit breaker for a failing provider."""
+def _is_circuit_open(provider_name):
+    """Return True if the provider's circuit breaker is currently open."""
+    return _get_circuit_open_info(provider_name) is not None
+
+
+def _open_circuit(provider_name, seconds=CIRCUIT_OPEN_SECONDS, *, category=None, status_code=None):
+    """Trip the circuit breaker for a failing provider and record its safe reason."""
     until = time.time() + seconds
+    safe_category = str(category or 'unknown')
+    safe_status = int(status_code) if isinstance(status_code, int) else None
     with _cb_lock:
         _circuit_open_until[provider_name] = until
+        _circuit_open_info[provider_name] = {
+            'category': safe_category,
+            'status_code': safe_status,
+            'until': until,
+        }
     r = get_redis()
     if r:
         try:
-            r.setex(f"ai_cb:{provider_name}", seconds, "1")
+            r.setex(f"ai_cb:{provider_name}", seconds, f"{safe_category}:{safe_status or 'none'}")
         except Exception:
             pass
 
@@ -247,6 +512,7 @@ def _reset_circuit(provider_name):
     """Close/reset the circuit breaker for a provider."""
     with _cb_lock:
         _circuit_open_until.pop(provider_name, None)
+        _circuit_open_info.pop(provider_name, None)
     r = get_redis()
     if r:
         try:
@@ -259,6 +525,7 @@ def reset_all_circuits():
     """Reset all provider circuit breakers (useful in tests or recovery)."""
     with _cb_lock:
         _circuit_open_until.clear()
+        _circuit_open_info.clear()
     for name, _ in PROVIDER_NAMES:
         _reset_circuit(name)
     invalidate_health_cache()
@@ -371,13 +638,14 @@ def _get_nvidia_client(api_key):
 
 
 def _get_gemini_client(api_key):
-    cache_key = ("gemini", api_key, PROVIDER_TIMEOUT)
+    timeout_ms = max(1000, int(round(PROVIDER_TIMEOUT * 1000)))
+    cache_key = ("gemini", api_key, timeout_ms)
     with _client_lock:
         if cache_key not in _sdk_clients:
             from google import genai
             _sdk_clients[cache_key] = genai.Client(
                 api_key=api_key,
-                http_options={'timeout': PROVIDER_TIMEOUT},
+                http_options={'timeout': timeout_ms},
             )
         return _sdk_clients[cache_key]
 
@@ -495,22 +763,264 @@ PROVIDER_NAMES = [
 ]
 
 
-def _should_trip_circuit(exc):
-    msg = str(exc).lower()
+# Strict error classification patterns (avoid bare substrings like "rate" in "deprecated").
+_RATE_LIMIT_RE = re.compile(
+    r'\brate[\s_-]?limit(ed|ing)?\b|\btoo many requests\b|\bquota exceeded\b|\bresource exhausted\b',
+    re.IGNORECASE,
+)
+_TIMEOUT_RE = re.compile(r'\btimed out\b|\bdeadline exceeded\b', re.IGNORECASE)
+_MODEL_ERROR_RE = re.compile(
+    r'\b(?:deprecated|deprecating|retired|decommissioned|model not found'
+    r'|does not exist|no such model|unknown model|invalid model)\b',
+    re.IGNORECASE,
+)
+_STATUS_PREFIX_RE = re.compile(
+    r'(?:\b(?:status(?:[_\s]+code)?|http|error(?:\s+code)?)\s*[:=]?\s*|^\s*)'
+    r'(400|401|403|404|413|422|429|500|502|503|504)\b',
+    re.IGNORECASE,
+)
+_STRONG_STATUS_RE = re.compile(r'\b(429|502|503|504)\b')
+_RETRY_AFTER_TEXT_RE = re.compile(r'\bretry[\s_-]?after[:=\s]+(\d+(?:\.\d+)?)\s*s?\b', re.IGNORECASE)
+
+_SERVER_ERROR_CLASSES = (
+    'internalservererror',
+    'serviceunavailable',
+    'badgateway',
+    'gatewaytimeout',
+)
+_AUTH_ERROR_CLASSES = ('authenticationerror', 'permissiondeniederror')
+_RATE_LIMIT_CLASSES = ('ratelimit', 'resourceexhausted')
+_DEFAULT_MODEL_NAMES = {
+    'nvidia': 'nvidia/nemotron-3.5-bolt-e4b',
+    'gemini': 'gemini-2.5-flash',
+    'groq': 'qwen/qwen3.8-27b',
+}
+_MODEL_ENV_VARS = {
+    'nvidia': 'NVIDIA_MODEL',
+    'gemini': 'GEMINI_MODEL',
+    'groq': 'GROQ_MODEL',
+}
+
+
+def _get_provider_model_name(provider_name: str) -> str:
+    """Return configured model name safely without triggering network discovery or requiring API keys."""
+    env_var = _MODEL_ENV_VARS.get(provider_name)
+    default_model = _DEFAULT_MODEL_NAMES.get(provider_name, 'unknown')
+    if not env_var:
+        return default_model
+    return os.getenv(env_var, '').strip() or default_model
+
+
+def _estimate_prompt_tokens(safe_prompt: str, safe_system: str | None = None) -> int:
+    total_chars = len(safe_prompt or '') + len(safe_system or '')
+    return max(1, (total_chars + 3) // 4) if total_chars > 0 else 0
+
+
+def _redact_error_text(raw_text: object, max_len: int = 240) -> str:
+    """Redact secrets (and configured provider keys) and truncate single-line error text."""
+    text = str(raw_text or '')
+    for setting_name in ('NVIDIA_API_KEY', 'GEMINI_API_KEY', 'GROQ_API_KEY'):
+        key_val = getattr(settings, setting_name, None)
+        if isinstance(key_val, str) and len(key_val) >= 6 and key_val in text:
+            text = text.replace(key_val, '[REDACTED]')
+    redacted = redact_text_secrets(text)
+    collapsed = re.sub(r'[\r\n\t]+', ' ', redacted).strip()
+    if max_len > 0 and len(collapsed) > max_len:
+        return f'{collapsed[:max_len - 3]}...'
+    return collapsed
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+    """Extract an HTTP status code (100-599) from an exception or its response object."""
+    candidates = [
+        getattr(exc, 'status_code', None),
+        getattr(exc, 'code', None),
+        getattr(getattr(exc, 'response', None), 'status_code', None),
+    ]
+    for val in candidates:
+        if isinstance(val, int) and not isinstance(val, bool) and 100 <= val <= 599:
+            return val
+    msg = str(exc or '')
+    match = _STATUS_PREFIX_RE.search(msg)
+    if match:
+        return int(match.group(1))
+    strong = _STRONG_STATUS_RE.search(msg)
+    if strong:
+        return int(strong.group(1))
+    return None
+
+
+def _parse_retry_after_value(raw: object) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return max(0, min(86400, int(math.ceil(raw))))
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return max(0, min(86400, int(math.ceil(float(text)))))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0, min(86400, int(math.ceil(delta))))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _extract_retry_after(exc: BaseException) -> int | None:
+    """Extract Retry-After delay in seconds from exception attributes or HTTP headers."""
+    direct = _parse_retry_after_value(getattr(exc, 'retry_after', None))
+    if direct is not None:
+        return direct
+    for headers in (getattr(getattr(exc, 'response', None), 'headers', None), getattr(exc, 'headers', None)):
+        if isinstance(headers, dict):
+            for k, v in headers.items():
+                if str(k).lower() == 'retry-after':
+                    parsed = _parse_retry_after_value(v)
+                    if parsed is not None:
+                        return parsed
+        elif headers is not None and hasattr(headers, 'get'):
+            for header_name in ('Retry-After', 'retry-after'):
+                val = headers.get(header_name)
+                if val is not None:
+                    parsed = _parse_retry_after_value(val)
+                    if parsed is not None:
+                        return parsed
+    match = _RETRY_AFTER_TEXT_RE.search(str(exc or ''))
+    if match:
+        return _parse_retry_after_value(match.group(1))
+    return None
+
+
+def _classify_provider_error(exc: BaseException) -> dict:
+    """
+    Strictly classify a provider exception without false-positive substring matches.
+
+    Returns dict with keys:
+      category, status_code, retry_after, retryable, trip_circuit, summary
+    """
+    msg = str(exc or '')
+    low = msg.lower()
     etype = type(exc).__name__.lower()
-    return (
-        "429" in msg
-        or "ratelimit" in etype
-        or "resourceexhausted" in etype
-        or "quota" in msg
-        or "timeout" in etype
-        or "timed out" in msg
-        or "500" in msg
-        or "502" in msg
-        or "503" in msg
-        or "504" in msg
-        or "connection" in etype
+    status_code = _extract_status_code(exc)
+    retry_after = _extract_retry_after(exc)
+    summary = _redact_error_text(msg, max_len=240)
+
+    def _result(category: str, *, retryable: bool, trip_circuit: bool) -> dict:
+        return {
+            'category': category,
+            'status_code': status_code,
+            'retry_after': retry_after,
+            'retryable': retryable,
+            'trip_circuit': trip_circuit,
+            'summary': summary,
+        }
+
+    if isinstance(exc, ValueError) and 'not configured' in low:
+        return _result('config_error', retryable=False, trip_circuit=False)
+    if 'returned empty content' in low:
+        return _result('empty_response', retryable=False, trip_circuit=False)
+    if (
+        status_code == 429
+        or any(cls in etype for cls in _RATE_LIMIT_CLASSES)
+        or _RATE_LIMIT_RE.search(msg)
+    ):
+        return _result('rate_limit', retryable=True, trip_circuit=True)
+    if status_code in (401, 403) or any(cls in etype for cls in _AUTH_ERROR_CLASSES):
+        return _result('auth_error', retryable=False, trip_circuit=True)
+    if status_code in (500, 502, 503, 504) or any(cls in etype for cls in _SERVER_ERROR_CLASSES):
+        return _result('server_error', retryable=True, trip_circuit=True)
+    if isinstance(exc, TimeoutError) or 'timeout' in etype or _TIMEOUT_RE.search(msg):
+        return _result('timeout', retryable=False, trip_circuit=True)
+    if status_code == 404 or _MODEL_ERROR_RE.search(msg):
+        return _result('model_error', retryable=False, trip_circuit=True)
+    if status_code in (400, 413, 422):
+        return _result('bad_request', retryable=False, trip_circuit=False)
+    return _result('unknown', retryable=False, trip_circuit=False)
+
+
+def _should_trip_circuit(exc):
+    return bool(_classify_provider_error(exc)['trip_circuit'])
+
+
+def _safe_log_error_body(error_category: str | None, status_code: int | None) -> str:
+    """Return a fixed, non-sensitive error label safe for structured logs (never raw upstream text)."""
+    if not error_category:
+        return ''
+    safe_cat = error_category if error_category in (
+        'rate_limit', 'timeout', 'server_error', 'model_error',
+        'auth_error', 'bad_request', 'empty_response', 'config_error', 'unknown',
+    ) else 'unknown'
+    if isinstance(status_code, int) and not isinstance(status_code, bool) and 100 <= status_code <= 599:
+        return f'{safe_cat} (HTTP {status_code})'
+    return safe_cat
+
+
+def _log_provider_attempt(
+    *,
+    provider_name: str,
+    model_name: str,
+    status_code: int | None,
+    error_category: str | None,
+    error_body: str,  # kept in signature for caller compatibility; never logged raw
+    latency_ms: int,
+    estimated_prompt_tokens: int,
+    attempt: int,
+    retry_after: int | None,
+    level: int = logging.INFO,
+) -> None:
+    """Emit structured per-attempt telemetry without secrets, prompts, or source code."""
+    del error_body
+    safe_error_body = _safe_log_error_body(error_category, status_code)
+    message = (
+        f"AI provider attempt provider={provider_name} model={model_name} "
+        f"attempt={attempt} status={status_code} category={error_category or 'ok'} "
+        f"latency_ms={latency_ms}"
     )
+    logger.log(
+        level,
+        message,
+        extra={
+            'event': 'ai_provider_attempt',
+            'provider': provider_name,
+            'model': model_name,
+            'status_code': status_code,
+            'error_category': error_category,
+            'error_body': safe_error_body,
+            'latency_ms': latency_ms,
+            'estimated_prompt_tokens': estimated_prompt_tokens,
+            'attempt': attempt,
+            'retry_after': retry_after,
+        },
+    )
+
+
+def _compute_retry_delay(attempt: int, retry_after: int | None, remaining_seconds: float) -> float | None:
+    """
+    Compute backoff sleep duration within remaining chain deadline.
+
+    Returns None when remaining time is insufficient to sleep and retry safely.
+    """
+    min_call_buffer = 0.1
+    max_sleep = remaining_seconds - min_call_buffer
+    if max_sleep <= 0.0:
+        return None
+    if retry_after is not None:
+        delay = float(max(0, retry_after))
+        if delay > max_sleep:
+            return None
+        return delay
+    base_delay = 0.5 * (2 ** (attempt - 1))
+    jitter = random.uniform(0.0, 0.25)
+    delay = base_delay + jitter
+    if delay >= max_sleep:
+        return None
+    return delay
 
 
 def _supports_max_tokens(fn):
@@ -553,114 +1063,305 @@ def _prepare_ai_request(prompt, system=None, max_tokens=None):
     return safe_prompt, safe_system, effective_cap
 
 
-def _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap):
-    """Execute the AI fallback chain with budget guard, concurrency limit, and chain deadline."""
-    _consume_daily_budget()
-    if uid:
-        cap_allowed, _used_chars, _char_limit = check_daily_output_cap(uid)
-        if not cap_allowed:
-            raise AIRateLimitError(
-                "Daily AI output quota reached. Please try again tomorrow.",
-                retry_after=3600,
-                code="AI_OUTPUT_CAP_EXCEEDED",
-            )
-    record_ai_call(uid=uid)
-
-    errors = []
-    rate_limited_count = 0
-    capped_providers = []
-    attempted_count = 0
-    _this_module = sys.modules[__name__]
-    all_providers = [(name, getattr(_this_module, fn_name)) for name, fn_name in PROVIDER_NAMES]
-
-    healthy = [(n, fn) for n, fn in all_providers if not _is_circuit_open(n)]
-    # If every circuit is open, try all providers anyway to allow recovery
-    providers = healthy if healthy else all_providers
-    chain_timeout = get_chain_timeout()
-    chain_deadline = time.monotonic() + chain_timeout
-
-    with _ai_concurrency_guard():
-        for provider_name, provider_fn in providers:
-            allowed, used, cap, retry_after = check_provider_available(provider_name)
-            if not allowed:
-                logger.info(
-                    "Skipping %s: daily quota cap reached (%d/%d, retry_after=%ds)",
-                    provider_name,
-                    used,
-                    cap,
-                    retry_after,
+def _run_provider_chain(
+    safe_prompt,
+    safe_system,
+    json_mode,
+    uid,
+    effective_cap,
+    charge_quota=True,
+    chain_timeout_override=None,
+):
+    """Execute the AI fallback chain with budget reserve/refund, retries, concurrency limit, and deadline."""
+    reservation_key = _consume_daily_budget() if charge_quota else None
+    succeeded = False
+    try:
+        if uid:
+            cap_allowed, _used_chars, _char_limit = check_daily_output_cap(uid)
+            if not cap_allowed:
+                raise AIRateLimitError(
+                    "Daily AI output quota reached. Please try again tomorrow.",
+                    retry_after=3600,
+                    code="AI_OUTPUT_CAP_EXCEEDED",
                 )
-                capped_providers.append(provider_name)
-                errors.append(f"{provider_name}: daily cap reached ({used}/{cap})")
-                continue
-            if attempted_count > 0 and time.monotonic() >= chain_deadline:
-                msg = f"AI chain deadline exceeded ({chain_timeout:.1f}s); aborting fallback before {provider_name}"
-                logger.warning(msg)
-                errors.append(msg)
-                break
-            attempted_count += 1
-            try:
-                logger.info(f"Trying AI provider: {provider_name}")
-                start = time.time()
-                with timed(f'ai_{provider_name}'):
-                    if effective_cap is not None and _supports_max_tokens(provider_fn):
-                        content = provider_fn(
-                            safe_prompt,
-                            system=safe_system,
-                            json_mode=json_mode,
-                            max_tokens=effective_cap,
+
+        errors = []
+        attempts_log = []
+        provider_final_category = {}
+        provider_retry_after = {}
+        capped_providers = []
+        attempted_providers = 0
+        total_attempts = 0
+        deadline_aborted = False
+        estimated_prompt_tokens = _estimate_prompt_tokens(safe_prompt, safe_system)
+        max_retries = get_max_retries_per_provider()
+
+        _this_module = sys.modules[__name__]
+        all_providers = [(name, getattr(_this_module, fn_name)) for name, fn_name in PROVIDER_NAMES]
+
+        healthy = []
+        skipped_circuits = []
+        for n, fn in all_providers:
+            cb_info = _get_circuit_open_info(n)
+            if cb_info is not None:
+                skipped_circuits.append((n, cb_info))
+            else:
+                healthy.append((n, fn))
+
+        if healthy:
+            for skipped_name, cb_info in skipped_circuits:
+                cat_label = cb_info.get('category') or 'unknown'
+                status_val = cb_info.get('status_code')
+                rem = cb_info.get('remaining_seconds')
+                logger.warning(
+                    "Skipping AI provider %s: circuit open (reason=%s, status=%s, remaining=%ss)",
+                    skipped_name,
+                    cat_label,
+                    status_val,
+                    rem,
+                    extra={
+                        'event': 'ai_provider_skipped',
+                        'provider': skipped_name,
+                        'reason': 'circuit_open',
+                        'circuit_category': cat_label,
+                        'status_code': status_val,
+                        'remaining_seconds': rem,
+                    },
+                )
+                errors.append(f"{skipped_name}: skipped (circuit open: {cat_label})")
+            providers = healthy
+        else:
+            logger.warning(
+                "All AI provider circuits are open (%s); probing all providers for recovery",
+                ", ".join(n for n, _ in skipped_circuits),
+                extra={
+                    'event': 'ai_provider_circuit_probe',
+                    'providers': [n for n, _ in skipped_circuits],
+                },
+            )
+            providers = all_providers
+
+        max_attempts_per_call = get_max_attempts_per_call()
+        default_chain_timeout = get_chain_timeout()
+        if chain_timeout_override is not None:
+            chain_timeout = max(1.0, min(default_chain_timeout, float(chain_timeout_override)))
+        else:
+            chain_timeout = default_chain_timeout
+        chain_deadline = time.monotonic() + chain_timeout
+
+        with _ai_concurrency_guard():
+            for provider_name, provider_fn in providers:
+                if total_attempts >= max_attempts_per_call:
+                    msg = (
+                        f"AI max attempts per call exceeded ({max_attempts_per_call}); "
+                        f"aborting before {provider_name}"
+                    )
+                    logger.warning(msg)
+                    errors.append(msg)
+                    break
+                allowed, used, cap, retry_after = check_provider_available(provider_name)
+                if not allowed:
+                    logger.info(
+                        "Skipping %s: daily quota cap reached (%d/%d, retry_after=%ds)",
+                        provider_name,
+                        used,
+                        cap,
+                        retry_after,
+                    )
+                    capped_providers.append(provider_name)
+                    errors.append(f"{provider_name}: daily cap reached ({used}/{cap})")
+                    continue
+                if attempted_providers > 0 and time.monotonic() >= chain_deadline:
+                    msg = f"AI chain deadline exceeded ({chain_timeout:.1f}s); aborting fallback before {provider_name}"
+                    logger.warning(msg)
+                    errors.append(msg)
+                    deadline_aborted = True
+                    break
+
+                attempted_providers += 1
+                model_name = _get_provider_model_name(provider_name)
+
+                for attempt in range(1, max_retries + 2):
+                    if total_attempts >= max_attempts_per_call:
+                        msg = (
+                            f"AI max attempts per call exceeded ({max_attempts_per_call}); "
+                            f"stopping retries for {provider_name}"
                         )
-                    else:
-                        content = provider_fn(safe_prompt, system=safe_system, json_mode=json_mode)
-                elapsed = time.time() - start
-                logger.info(f"AI provider {provider_name} responded in {elapsed:.2f}s")
-                _reset_circuit(provider_name)
-                record_provider_usage(provider_name)
-                record_output_chars(uid, len(content))
-                result = {
-                    "content": content,
-                    "provider": provider_name,
-                }
-                if uid and is_watermark_enabled():
-                    if not json_mode:
-                        result["content"] = embed_zero_width_watermark(content, uid)
-                    result["traceId"] = build_trace_id(uid)
-                return result
-            except ValueError as e:
-                logger.info(f"Skipping {provider_name}: {e}")
-                errors.append(f"{provider_name}: not configured")
-            except Exception as e:
-                error_msg = str(e)
-                error_type = type(e).__name__
-                logger.error(f"[{provider_name}] Exception: {error_type} - {error_msg}")
-                if _should_trip_circuit(e):
-                    _open_circuit(provider_name)
-                    invalidate_health_cache()
-                    logger.warning(f"Circuit breaker opened for {provider_name} ({CIRCUIT_OPEN_SECONDS}s)")
-                low = error_msg.lower()
-                if "429" in low or "rate" in low or "quota" in low or "resourceexhausted" in error_type.lower():
-                    rate_limited_count += 1
-                final_error_msg = f"{provider_name} failed: {error_type}: {error_msg}"
-                logger.warning(final_error_msg)
-                errors.append(final_error_msg)
+                        logger.warning(msg)
+                        errors.append(msg)
+                        break
+                    _consume_provider_attempt(uid)
+                    total_attempts += 1
+                    start_mono = time.monotonic()
+                    try:
+                        logger.info("Trying AI provider: %s (attempt %d)", provider_name, attempt)
+                        with timed(f'ai_{provider_name}'):
+                            if effective_cap is not None and _supports_max_tokens(provider_fn):
+                                content = provider_fn(
+                                    safe_prompt,
+                                    system=safe_system,
+                                    json_mode=json_mode,
+                                    max_tokens=effective_cap,
+                                )
+                            else:
+                                content = provider_fn(safe_prompt, system=safe_system, json_mode=json_mode)
+                        latency_ms = max(0, int(round((time.monotonic() - start_mono) * 1000)))
+                        _log_provider_attempt(
+                            provider_name=provider_name,
+                            model_name=model_name,
+                            status_code=200,
+                            error_category=None,
+                            error_body='',
+                            latency_ms=latency_ms,
+                            estimated_prompt_tokens=estimated_prompt_tokens,
+                            attempt=attempt,
+                            retry_after=None,
+                            level=logging.INFO,
+                        )
+                        _reset_circuit(provider_name)
+                        if charge_quota:
+                            record_ai_call(uid=uid)
+                        record_provider_usage(provider_name)
+                        record_output_chars(uid, len(content))
+                        succeeded = True
+                        result = {
+                            "content": content,
+                            "provider": provider_name,
+                            "model": model_name,
+                            "attempts": total_attempts,
+                        }
+                        if uid and is_watermark_enabled():
+                            if not json_mode:
+                                result["content"] = embed_zero_width_watermark(content, uid)
+                            result["traceId"] = build_trace_id(uid)
+                        return result
+                    except Exception as e:
+                        latency_ms = max(0, int(round((time.monotonic() - start_mono) * 1000)))
+                        info = _classify_provider_error(e)
+                        error_body = _redact_error_text(e, max_len=300)
+                        _log_provider_attempt(
+                            provider_name=provider_name,
+                            model_name=model_name,
+                            status_code=info['status_code'],
+                            error_category=info['category'],
+                            error_body=error_body,
+                            latency_ms=latency_ms,
+                            estimated_prompt_tokens=estimated_prompt_tokens,
+                            attempt=attempt,
+                            retry_after=info['retry_after'],
+                            level=logging.INFO if info['category'] == 'config_error' else logging.WARNING,
+                        )
+                        attempts_log.append({
+                            'provider': provider_name,
+                            'model': model_name,
+                            'attempt': attempt,
+                            'category': info['category'],
+                            'status_code': info['status_code'],
+                            'latency_ms': latency_ms,
+                            'retry_after': info['retry_after'],
+                        })
 
-    if providers and len(capped_providers) == len(providers):
-        retry_after = seconds_until_utc_midnight()
-        logger.warning(
-            "All AI providers skipped due to daily quota caps (%s; retry_after=%ds)",
-            ", ".join(capped_providers),
-            retry_after,
-        )
-        raise AllProvidersCappedError(retry_after=retry_after)
+                        if info['category'] == 'config_error':
+                            provider_final_category[provider_name] = 'config_error'
+                            errors.append(f"{provider_name}: not configured")
+                            break
 
-    error_summary = "; ".join(errors)
-    logger.error(f"All AI providers failed: {error_summary}")
-    if rate_limited_count > 0 and rate_limited_count == len(providers):
-        raise AIRateLimitError(
-            "High demand right now — please try again in 5 minutes.",
-            retry_after=300,
+                        can_retry = info['retryable'] and attempt <= max_retries
+                        if can_retry:
+                            remaining = chain_deadline - time.monotonic()
+                            sleep_seconds = _compute_retry_delay(attempt, info['retry_after'], remaining)
+                            if sleep_seconds is not None:
+                                if sleep_seconds > 0:
+                                    logger.info(
+                                        "Retrying %s after %.2fs (category=%s, status=%s, attempt=%d/%d)",
+                                        provider_name,
+                                        sleep_seconds,
+                                        info['category'],
+                                        info['status_code'],
+                                        attempt,
+                                        max_retries + 1,
+                                    )
+                                    time.sleep(sleep_seconds)
+                                continue
+                            logger.warning(
+                                "Skipping retry for %s: insufficient chain deadline remaining (%.2fs)",
+                                provider_name,
+                                max(0.0, remaining),
+                            )
+
+                        if info['trip_circuit']:
+                            _open_circuit(
+                                provider_name,
+                                category=info['category'],
+                                status_code=info['status_code'],
+                            )
+                            invalidate_health_cache()
+                            logger.warning(
+                                "Circuit breaker opened for %s (%ds, category=%s)",
+                                provider_name,
+                                CIRCUIT_OPEN_SECONDS,
+                                info['category'],
+                            )
+                        provider_final_category[provider_name] = info['category']
+                        if info['retry_after'] is not None:
+                            provider_retry_after[provider_name] = info['retry_after']
+                        status_label = f"HTTP {info['status_code']}" if info['status_code'] is not None else "no status"
+                        errors.append(f"{provider_name}: {info['category']} ({status_label})")
+                        break
+
+        if providers and len(capped_providers) == len(providers):
+            retry_after = seconds_until_utc_midnight()
+            logger.warning(
+                "All AI providers skipped due to daily quota caps (%s; retry_after=%ds)",
+                ", ".join(capped_providers),
+                retry_after,
+            )
+            raise AllProvidersCappedError(retry_after=retry_after)
+
+        error_summary = "; ".join(errors)
+        logger.error("All AI providers failed: %s", error_summary)
+
+        # Only claim high demand when EVERY non-capped provider in all_providers (not a
+        # shrunk circuit-breaker subset) was attempted and genuinely rate-limited.
+        non_capped_all = [name for name, _ in all_providers if name not in capped_providers]
+        all_genuinely_rate_limited = (
+            bool(non_capped_all)
+            and all(provider_final_category.get(name) == 'rate_limit' for name in non_capped_all)
         )
-    raise RuntimeError(f"All AI providers failed: {error_summary}")
+        if all_genuinely_rate_limited:
+            valid_retry_afters = [v for v in provider_retry_after.values() if isinstance(v, int) and v > 0]
+            retry_after = min(valid_retry_afters) if valid_retry_afters else 300
+            retry_after = max(60, min(3600, retry_after))
+            minutes = max(1, math.ceil(retry_after / 60))
+            minute_word = 'minute' if minutes == 1 else 'minutes'
+            raise AIRateLimitError(
+                f"High demand right now — please try again in {minutes} {minute_word}.",
+                retry_after=retry_after,
+            )
+
+        final_categories = set(provider_final_category.values())
+        if final_categories == {'timeout'}:
+            code = 'AI_TIMEOUT'
+            status_code = 504
+        elif final_categories == {'model_error'}:
+            code = 'AI_MODEL_ERROR'
+            status_code = 503
+        else:
+            code = 'AI_ALL_PROVIDERS_FAILED'
+            status_code = 503
+
+        if deadline_aborted and final_categories == {'timeout'}:
+            status_code = 504
+
+        raise AIAllProvidersFailedError(
+            f"All AI providers failed: {error_summary}",
+            attempts=attempts_log,
+            code=code,
+            status_code=status_code,
+        )
+    finally:
+        if charge_quota and not succeeded:
+            refund_daily_budget(reservation_key, 1)
 
 
 def _parse_json_result(result):
@@ -691,7 +1392,17 @@ def _parse_json_result(result):
     return parsed_result
 
 
-def _execute_generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None, use_cache=False, cache_ttl=None):
+def _execute_generate(
+    prompt,
+    system=None,
+    json_mode=False,
+    uid=None,
+    max_tokens=None,
+    use_cache=False,
+    cache_ttl=None,
+    charge_quota=True,
+    chain_timeout=None,
+):
     safe_prompt, safe_system, effective_cap = _prepare_ai_request(prompt, system=system, max_tokens=max_tokens)
     _check_kill_switch()
 
@@ -708,20 +1419,45 @@ def _execute_generate(prompt, system=None, json_mode=False, uid=None, max_tokens
         return deduped_cached_call(
             cache_key,
             ttl,
-            lambda: _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap),
+            lambda: _run_provider_chain(
+                safe_prompt,
+                safe_system,
+                json_mode,
+                uid,
+                effective_cap,
+                charge_quota=charge_quota,
+                chain_timeout_override=chain_timeout,
+            ),
         )
 
-    return _run_provider_chain(safe_prompt, safe_system, json_mode, uid, effective_cap)
+    return _run_provider_chain(
+        safe_prompt,
+        safe_system,
+        json_mode,
+        uid,
+        effective_cap,
+        charge_quota=charge_quota,
+        chain_timeout_override=chain_timeout,
+    )
 
 
-def generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None, use_cache=False):  # NOSONAR
+def generate(
+    prompt,
+    system=None,
+    json_mode=False,
+    uid=None,
+    max_tokens=None,
+    use_cache=False,
+    charge_quota=True,
+    chain_timeout=None,
+):  # NOSONAR
     """
     Generate AI response with kill-switch, global daily budget, bounded concurrency,
     secret redaction, input/output caps, automatic fallback chain, short timeout,
     overall chain deadline, circuit breaker, and protective token caps.
 
     Tries NVIDIA NIM -> Gemini -> Groq in order.
-    Returns a dict: { "content": str, "provider": str }
+    Returns a dict: { "content": str, "provider": str, "model": str, "attempts": int }
     """
     return _execute_generate(
         prompt,
@@ -730,10 +1466,20 @@ def generate(prompt, system=None, json_mode=False, uid=None, max_tokens=None, us
         uid=uid,
         max_tokens=max_tokens,
         use_cache=use_cache,
+        charge_quota=charge_quota,
+        chain_timeout=chain_timeout,
     )
 
 
-def generate_cached(prompt, system=None, json_mode=False, uid=None, max_tokens=None, ttl_seconds=None):
+def generate_cached(
+    prompt,
+    system=None,
+    json_mode=False,
+    uid=None,
+    max_tokens=None,
+    ttl_seconds=None,
+    charge_quota=True,
+):
     """Opt-in cached & singleflight-deduplicated wrapper around ``generate()``."""
     return _execute_generate(
         prompt,
@@ -743,10 +1489,11 @@ def generate_cached(prompt, system=None, json_mode=False, uid=None, max_tokens=N
         max_tokens=max_tokens,
         use_cache=True,
         cache_ttl=ttl_seconds,
+        charge_quota=charge_quota,
     )
 
 
-def generate_json(prompt, system=None, uid=None, max_tokens=None):
+def generate_json(prompt, system=None, uid=None, max_tokens=None, charge_quota=True, chain_timeout=None):
     """
     Convenience wrapper that requests JSON output, strictly parses a JSON object,
     and redacts any secrets before returning.
@@ -758,11 +1505,15 @@ def generate_json(prompt, system=None, uid=None, max_tokens=None):
         gen_kwargs["uid"] = uid
     if max_tokens is not None:
         gen_kwargs["max_tokens"] = max_tokens
+    if not charge_quota:
+        gen_kwargs["charge_quota"] = False
+    if chain_timeout is not None:
+        gen_kwargs["chain_timeout"] = chain_timeout
     result = generate(prompt, **gen_kwargs)
     return _parse_json_result(result)
 
 
-def generate_json_cached(prompt, system=None, uid=None, max_tokens=None, ttl_seconds=None):
+def generate_json_cached(prompt, system=None, uid=None, max_tokens=None, ttl_seconds=None, charge_quota=True):
     """
     Opt-in cached & singleflight-deduplicated wrapper for structured JSON AI responses.
 
@@ -782,7 +1533,9 @@ def generate_json_cached(prompt, system=None, uid=None, max_tokens=None, ttl_sec
     )
 
     def _invoke():
-        raw_result = _run_provider_chain(safe_prompt, safe_system, True, uid, effective_cap)
+        raw_result = _run_provider_chain(
+            safe_prompt, safe_system, True, uid, effective_cap, charge_quota=charge_quota
+        )
         return _parse_json_result(raw_result)
 
     return deduped_cached_call(cache_key, ttl, _invoke)
