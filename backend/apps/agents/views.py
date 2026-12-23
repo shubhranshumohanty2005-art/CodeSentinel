@@ -42,6 +42,7 @@ _RUN_ALLOWED_FIELDS = frozenset({
     'ai_consent',
     'ai_consent_version',
     'ai_consent_at',
+    'summary_only',
 })
 
 
@@ -55,7 +56,7 @@ _RUN_ALLOWED_FIELDS = frozenset({
 def run_health_agent_view(request):
     """
     POST /api/agents/repo-health/run/
-    Body: { "repo": "owner/name", "ai_consent": true }
+    Body: { "repo": "owner/name", "ai_consent": true, "summary_only": false }
     """
     try:
         uid = getattr(request, 'user_id', None)
@@ -70,6 +71,12 @@ def run_health_agent_view(request):
             data = reject_unknown_fields(request.data, _RUN_ALLOWED_FIELDS, allow_empty=False)
             require_ai_consent(data)
             owner, repo_name, repo_id = parse_repo_full_name(data.get('repo', ''))
+            if 'summary_only' in data:
+                if not isinstance(data['summary_only'], bool):
+                    raise InputValidationError('summary_only must be a boolean')
+                summary_only = data['summary_only']
+            else:
+                summary_only = False
         except ConsentRequiredError as exc:
             response = safe_error_response(
                 exc,
@@ -120,6 +127,7 @@ def run_health_agent_view(request):
                         progress_cb=lambda pct, st, msg: emit('progress', {
                             'job_id': job_id, 'status': st, 'percent': pct, 'message': msg,
                         }),
+                        summary_only=summary_only,
                     )
                     metrics.increment('analyses')
                     emit('result', {'report': report, 'job_id': job_id})
@@ -145,7 +153,7 @@ def run_health_agent_view(request):
         db.update_job_status(repo_id, job_id, 'queued', 0, 'Starting health agent...', uid=uid)
 
         try:
-            report = repo_health_agent.run(clean_full, uid, job_id)
+            report = repo_health_agent.run(clean_full, uid, job_id, summary_only=summary_only)
             metrics.increment('analyses')
             response = Response({'report': report, 'job_id': job_id})
             apply_rate_limit_headers(response, rl_result)

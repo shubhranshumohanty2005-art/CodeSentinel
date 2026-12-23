@@ -5,7 +5,7 @@
  * Pure per-user AI data-sharing consent persistence and form validation helpers.
  */
 
-export const AI_CONSENT_VERSION = '2026-12-04';
+export const AI_CONSENT_VERSION = '2026-12-23';
 export const CONSENT_KEY_PREFIX = 'cs_ai_consent:';
 const LEGACY_CONSENT_KEY = 'cs_ai_diff_consent';
 

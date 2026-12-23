@@ -13,6 +13,12 @@ import { useAuth } from '../hooks/useAuth';
 import { useRepos } from '../hooks/useRepos';
 import { useAiConsent } from '../hooks/useAiConsent';
 import { runHealthAgent } from '../api/client';
+import {
+  getFailedPRs,
+  getFallbackNoticeText,
+  getHealthCounts,
+  isSummaryFallback,
+} from '../utils/repoHealth';
 import { markOnce } from '../utils/perf';
 import { preloadRoute } from '../utils/routePreload';
 
@@ -33,9 +39,11 @@ export default function Dashboard() {
   const consentRef = useRef(null);
 
   const [healthLoading, setHealthLoading] = useState(false);
+  const [summaryRetrying, setSummaryRetrying] = useState(false);
   const [healthProgress, setHealthProgress] = useState(null);
   const [healthReport, setHealthReport] = useState(null);
   const [healthError, setHealthError] = useState(null);
+  const [lastSummaryOnly, setLastSummaryOnly] = useState(false);
   const [fieldErrors, setFieldErrors] = useState({});
 
   const { repos, loading: reposLoading, error: reposError, errorDetails: reposErrorDetails, fetchRepos } = useRepos();
@@ -49,7 +57,7 @@ export default function Dashboard() {
     }
   }, [reposLoading, repos.length]);
 
-  const handleRunHealth = async () => {
+  const handleRunHealth = async ({ summaryOnly = false } = {}) => {
     const nextErrors = {};
     if (!selectedRepo) {
       nextErrors.repo = 'Please select a repository before running the Health Agent.';
@@ -68,11 +76,14 @@ export default function Dashboard() {
 
     setFieldErrors({});
     setHealthError(null);
+    setLastSummaryOnly(summaryOnly);
     setHealthLoading(true);
-    setHealthProgress('Starting health agent...');
+    setSummaryRetrying(summaryOnly);
+    setHealthProgress(summaryOnly ? 'Retrying summary...' : 'Starting health agent...');
     try {
       const res = await runHealthAgent(selectedRepo, {
         consent: consentRecord,
+        summaryOnly,
         onProgress: (p) => setHealthProgress(`${p.message || p.status} (${p.percent || 0}%)`),
       });
       setHealthReport(res.data.report);
@@ -80,6 +91,7 @@ export default function Dashboard() {
       setHealthError(e);
     } finally {
       setHealthLoading(false);
+      setSummaryRetrying(false);
       setHealthProgress(null);
     }
   };
@@ -124,11 +136,11 @@ export default function Dashboard() {
         </select>
         <button
           type="button"
-          onClick={handleRunHealth}
+          onClick={() => handleRunHealth()}
           disabled={healthLoading}
           className="btn-accent text-sm py-1.5 px-4 disabled:opacity-50"
         >
-          {healthLoading ? 'Running...' : 'Run Health Check'}
+          {healthLoading && !summaryRetrying ? 'Running...' : 'Run Health Check'}
         </button>
       </>
     );
@@ -214,27 +226,92 @@ export default function Dashboard() {
 
           {healthError && (
             <div className="mb-4">
-              <ErrorNotice error={healthError} onRetry={handleRunHealth} compact />
+              <ErrorNotice
+                error={healthError}
+                onRetry={() => handleRunHealth({ summaryOnly: lastSummaryOnly })}
+                compact
+              />
             </div>
           )}
 
-          {healthReport && (
-            <div className="mt-4 p-4 bg-white/5 rounded-xl">
-              <div className="grid grid-cols-2 gap-4 mb-4">
-                <div className="text-center">
-                  <div className="text-3xl font-bold text-accent">{healthReport.openPRCount}</div>
-                  <div className="text-xs text-white/40">Open PRs Reviewed</div>
+          {healthReport && (() => {
+            const healthCounts = getHealthCounts(healthReport);
+            const failedPRs = getFailedPRs(healthReport);
+            const showFallbackNotice = isSummaryFallback(healthReport);
+            return (
+              <div className="mt-4 p-4 bg-white/5 rounded-xl">
+                <div className="grid grid-cols-2 gap-4 mb-4">
+                  <div className="text-center">
+                    <div className="text-3xl font-bold text-accent">{healthCounts.reviewed}</div>
+                    <div className="text-xs text-white/40">Open PRs Reviewed</div>
+                    {healthCounts.total !== null && healthCounts.total > healthCounts.reviewed && (
+                      <div className="text-[11px] text-white/45 mt-0.5">
+                        of {healthCounts.total} open
+                      </div>
+                    )}
+                    {healthCounts.cached > 0 && (
+                      <div className="text-[11px] text-white/40 mt-0.5">
+                        {healthCounts.cached} from cache
+                      </div>
+                    )}
+                  </div>
+                  <div className="text-center">
+                    <div className="text-3xl font-bold text-yellow-400">{healthReport.openIssueCount}</div>
+                    <div className="text-xs text-white/40">Open Issues</div>
+                  </div>
                 </div>
-                <div className="text-center">
-                  <div className="text-3xl font-bold text-yellow-400">{healthReport.openIssueCount}</div>
-                  <div className="text-xs text-white/40">Open Issues</div>
+
+                {healthCounts.failed > 0 && (
+                  <div
+                    role="status"
+                    className="mb-4 p-3 rounded-lg border border-amber-400/30 bg-amber-500/10 text-amber-100 text-xs"
+                  >
+                    <div className="font-medium text-amber-200 mb-1">
+                      {healthCounts.failed} PR {healthCounts.failed === 1 ? 'review' : 'reviews'} failed
+                    </div>
+                    {failedPRs.length > 0 && (
+                      <ul className="space-y-1 text-amber-100/85 list-disc list-inside">
+                        {failedPRs.map((pr, idx) => {
+                          const reason = pr?.error || pr?.reason || '';
+                          return (
+                            <li key={pr?.number ?? idx}>
+                              <span className="font-medium">#{pr?.number ?? '?'}</span>
+                              {pr?.title ? ` ${pr.title}` : ''}
+                              {reason ? ` — ${reason}` : ''}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {showFallbackNotice && (
+                  <div
+                    role="status"
+                    className="mb-4 p-3 rounded-lg border border-amber-400/30 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="text-xs text-amber-100/90 flex-1 min-w-[200px]">
+                      <span className="font-medium text-amber-200">Fallback summary: </span>
+                      {getFallbackNoticeText(healthReport)}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRunHealth({ summaryOnly: true })}
+                      disabled={healthLoading}
+                      className="btn-ghost text-xs py-1.5 px-3 border border-amber-400/40 text-amber-100 hover:bg-amber-500/20 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {summaryRetrying ? 'Retrying...' : 'Retry summary'}
+                    </button>
+                  </div>
+                )}
+
+                <div className="text-sm text-white/70 whitespace-pre-wrap">
+                  {healthReport.healthSummary}
                 </div>
               </div>
-              <div className="text-sm text-white/70 whitespace-pre-wrap">
-                {healthReport.healthSummary}
-              </div>
-            </div>
-          )}
+            );
+          })()}
         </GlassCard>
       </motion.div>
 

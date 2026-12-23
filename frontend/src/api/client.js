@@ -331,7 +331,8 @@ export function commitTest(repo, testPath, content, message) {
 
 // ── Agents ────────────────────────────────────────────
 export function runHealthAgent(repo, opts) {
-  const payload = withAiConsent({ repo }, opts);
+  const body = opts?.summaryOnly ? { repo, summary_only: true } : { repo };
+  const payload = withAiConsent(body, opts);
   if (opts?.onProgress) {
     return streamPost('/agents/repo-health/run/', payload, opts);
   }

@@ -97,6 +97,7 @@ export const privacyContent = {
   - **Repository list SWR cache** (\`repos_swr:{uid}\`): 5-minute fresh window / 30-minute (1,800 seconds) maximum retention, evicted immediately on disconnect or account deletion.
   - **SSE job recovery records** (\`job_rec:{uid}:{repoId}:{jobId}\`): 15 minutes (900 seconds), deleted on account deletion.
   - **Tool & AI result caches** (\`ai_cache:*:{uid}:*\`): 1 hour (3,600 seconds; changelog cache 30 minutes / 1,800 seconds), deleted on account deletion.
+  - **Repo Health PR review cache** (\`repo_health:pr_review:v*:{owner/repo}:{pr_number}:{head_sha}\`): redacted, structured PR summaries only (no raw diffs, code snippets, or secrets), keyed with the prompt version and reused only after verifying the requesting user's own GitHub token has access to that repository; expires automatically after up to 1 hour (3,600 seconds) and is not tied to individual user accounts.
   - **Public dependency caches** (\`osv:v1:*\`, \`dep_health:*\`): 24 hours (86,400 seconds; non-PII public package metadata only).
   - **Daily rate-limit/budget counters** (\`*:daily:{uid}:*\`, \`ai_usage:daily:*\`): 48 hours; **anonymous daily aggregate counters** (\`metrics:*\`): 7 days; **AI circuit breaker flags** (\`ai_cb:*\`): 60 seconds.
 - **Server logs & Sentry error tracking:**

@@ -260,6 +260,44 @@ def record_provider_usage(provider: str) -> int:
     return used
 
 
+def _decrement_provider_count(provider: str, amount: int = 1, now: datetime | None = None) -> int:
+    delta = max(0, int(amount))
+    if delta == 0:
+        return _read_provider_count(provider, now=now)
+
+    key = _quota_key(provider, now=now)
+    ttl = _quota_ttl_seconds(now=now)
+    r = get_redis()
+    if r is not None:
+        try:
+            new_val = int(r.decrby(key, delta))
+            if new_val < 0:
+                r.setex(key, ttl, '0')
+                return 0
+            return new_val
+        except Exception as exc:
+            logger.debug('Provider quota Redis refund failed open for %s: %s', provider, type(exc).__name__)
+            return 0
+
+    with _local_lock:
+        updated = max(0, int(_local_counts.get(key, 0)) - delta)
+        _local_counts[key] = updated
+        return updated
+
+
+def refund_provider_usage(provider: str, amount: int = 1) -> int:
+    """
+    Decrement today's UTC usage counter for `provider`, clamped at >= 0.
+
+    Invalidates the health summary cache and fails open when Redis errors.
+    """
+    name = _normalize_provider(provider)
+    now = _utc_now()
+    updated = _decrement_provider_count(name, amount=amount, now=now)
+    invalidate_health_cache()
+    return updated
+
+
 def _is_provider_circuit_open(provider: str) -> bool:
     try:
         from apps.ai.ai_client import _is_circuit_open

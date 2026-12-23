@@ -2,22 +2,212 @@
 # Proprietary and confidential. See LICENSE and TERMS.md.
 
 """
-Repo Health Agent — Custom Autonomous Agent with parallel PR/issue processing
-and diff filtering.
+Repo Health Agent — Custom Autonomous Agent with bounded parallel PR/issue
+processing, access-scoped per-PR caching, compact summary prompts, quota
+accounting, and graceful non-AI fallback.
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 import logging
-from datetime import datetime
-from apps.ai.ai_client import generate
+import os
+import time
+
+from apps.ai import ai_client
 from apps.ai.diff_utils import filter_and_cap_diff
-from apps.ai.skills.github_diff_summarizer import summarize_diff
-from apps.github_integration import github_client as gh
+from apps.ai.guardrails import (
+    ANTI_INJECTION_SYSTEM_NOTICE,
+    redact_text_secrets,
+    sanitize_inline_metadata,
+    wrap_untrusted_data,
+)
+from apps.ai.skills.github_diff_summarizer import (
+    SKILL_VERSION as PR_REVIEW_PROMPT_VERSION,
+    summarize_diff,
+)
 from apps.core import firestore_client as db
+from apps.core.redis_client import cache_get_json, cache_set_json
+from apps.core.usage import record_ai_call
+from apps.github_integration import github_client as gh
 
 logger = logging.getLogger(__name__)
 
 MAX_PRS_TO_REVIEW = 5
 MAX_ISSUES_TO_TRIAGE = 10
+MAX_PR_CONCURRENCY = 2
+DEFAULT_PR_CACHE_TTL = 3600
+MIN_PR_CACHE_TTL = 60
+MAX_PR_CACHE_TTL = 3600
+DEFAULT_TOTAL_DEADLINE_SECONDS = 70.0
+MIN_TOTAL_DEADLINE_SECONDS = 10.0
+MAX_TOTAL_DEADLINE_SECONDS = 75.0
+SUMMARY_DEADLINE_RESERVE_SECONDS = 15.0
+MAX_PR_WAVE_TIMEOUT_SECONDS = 18.0
+DEFAULT_MAX_SUMMARY_PROMPT_CHARS = 8000
+MIN_SUMMARY_PROMPT_CHARS = 1000
+MAX_SUMMARY_PROMPT_CHARS = 16000
+FALLBACK_PROVIDER_NAME = 'fallback-rule'
+
+_VALID_RISK_LEVELS = frozenset({'low', 'medium', 'high'})
+_PRIORITY_ISSUE_LABELS = frozenset({'bug', 'critical', 'security', 'urgent', 'p0', 'p1', 'high'})
+
+_SAFE_SUMMARY_ERROR_MESSAGES = {
+    'AI_ALL_PROVIDERS_CAPPED': (
+        'All AI providers have reached their daily quota. Please try again after UTC midnight.'
+    ),
+    'AI_DAILY_BUDGET_EXCEEDED': (
+        'Daily AI analysis budget reached. Please try again after UTC midnight.'
+    ),
+    'AI_CONCURRENCY_LIMIT': 'AI servers are currently busy. Please retry the summary shortly.',
+    'AI_RATE_LIMITED': 'AI providers are temporarily rate-limited. Please retry the summary shortly.',
+    'AI_SERVICE_UNAVAILABLE': 'AI analysis is temporarily paused. Please try again later.',
+    'AI_OUTPUT_CAP_EXCEEDED': 'Daily AI output quota reached. Please try again tomorrow.',
+}
+
+_SUMMARY_SYSTEM_PROMPT = (
+    'You are a software engineering manager analyzing repository health. '
+    'Be specific and actionable. '
+    f'{ANTI_INJECTION_SYSTEM_NOTICE}'
+)
+
+
+def _get_pr_cache_ttl() -> int:
+    raw = os.getenv('REPO_HEALTH_PR_CACHE_TTL', str(DEFAULT_PR_CACHE_TTL))
+    try:
+        ttl = int(str(raw).strip())
+    except (TypeError, ValueError):
+        ttl = DEFAULT_PR_CACHE_TTL
+    return max(MIN_PR_CACHE_TTL, min(MAX_PR_CACHE_TTL, ttl))
+
+
+def _get_max_summary_prompt_chars() -> int:
+    raw = os.getenv('REPO_HEALTH_MAX_SUMMARY_PROMPT_CHARS', str(DEFAULT_MAX_SUMMARY_PROMPT_CHARS))
+    try:
+        limit = int(str(raw).strip())
+    except (TypeError, ValueError):
+        limit = DEFAULT_MAX_SUMMARY_PROMPT_CHARS
+    return max(MIN_SUMMARY_PROMPT_CHARS, min(MAX_SUMMARY_PROMPT_CHARS, limit))
+
+
+def _get_total_deadline_seconds() -> float:
+    raw = os.getenv('REPO_HEALTH_DEADLINE_SECONDS', str(DEFAULT_TOTAL_DEADLINE_SECONDS))
+    try:
+        secs = float(str(raw).strip())
+    except (TypeError, ValueError):
+        secs = DEFAULT_TOTAL_DEADLINE_SECONDS
+    return max(MIN_TOTAL_DEADLINE_SECONDS, min(MAX_TOTAL_DEADLINE_SECONDS, secs))
+
+
+def build_pr_cache_key(repo_full: str, pr_number: int, head_sha: str) -> str:
+    """Build the Redis cache key for a single PR review keyed by prompt version, repo, number, and head SHA."""
+    return f'repo_health:pr_review:v{PR_REVIEW_PROMPT_VERSION}:{repo_full.lower()}:{int(pr_number)}:{head_sha}'
+
+
+def _normalize_risk_level(value) -> str:
+    level = str(value or '').strip().lower()
+    return level if level in _VALID_RISK_LEVELS else 'unknown'
+
+
+def _sanitize_key_changes(items, *, max_items: int = 5, max_len: int = 300) -> list[str]:
+    if not isinstance(items, list):
+        return []
+    cleaned: list[str] = []
+    for item in items[:max_items]:
+        text = sanitize_inline_metadata(item, max_len=max_len)
+        if text:
+            cleaned.append(text)
+    return cleaned
+
+
+def _sanitize_pr_review(review: dict, *, cached: bool | None = None) -> dict:
+    """Return a clean, secret-redacted PR review dict safe for caching and API responses."""
+    sanitized = {
+        'number': int(review['number']),
+        'title': sanitize_inline_metadata(review.get('title', ''), max_len=200),
+        'url': str(review.get('url', '') or ''),
+        'author': sanitize_inline_metadata(review.get('author', 'unknown'), max_len=100) or 'unknown',
+        'headSha': str(review.get('headSha', '') or '').strip(),
+        'summary': redact_text_secrets(str(review.get('summary', 'N/A') or 'N/A')),
+        'risk_level': _normalize_risk_level(review.get('risk_level')),
+        'change_type': sanitize_inline_metadata(review.get('change_type', 'unknown'), max_len=40) or 'unknown',
+        'key_changes': _sanitize_key_changes(review.get('key_changes')),
+        'provider': sanitize_inline_metadata(review.get('provider', 'unknown'), max_len=40) or 'unknown',
+    }
+    if cached is not None:
+        sanitized['cached'] = bool(cached)
+    return sanitized
+
+
+def get_cached_pr_review(repo_full: str, pr_number: int, head_sha: str) -> dict | None:
+    """Fetch a cached PR review for an exact head SHA. Fails open on Redis errors."""
+    clean_sha = str(head_sha or '').strip()
+    if not repo_full or not clean_sha:
+        return None
+    try:
+        cached = cache_get_json(build_pr_cache_key(repo_full, pr_number, clean_sha))
+    except Exception as exc:
+        logger.warning('[RepoHealthAgent] Cache read failed for PR #%s: %s', pr_number, type(exc).__name__)
+        return None
+    if not isinstance(cached, dict) or 'error' in cached or 'summary' not in cached:
+        return None
+    try:
+        return _sanitize_pr_review({**cached, 'number': pr_number, 'headSha': clean_sha}, cached=True)
+    except Exception as exc:
+        logger.warning('[RepoHealthAgent] Invalid cached entry for PR #%s: %s', pr_number, type(exc).__name__)
+        return None
+
+
+def set_cached_pr_review(repo_full: str, pr_number: int, head_sha: str, review: dict) -> bool:
+    """Cache a succeeded, secret-redacted PR review for an exact head SHA. Fails open on Redis errors."""
+    clean_sha = str(head_sha or '').strip()
+    if not repo_full or not clean_sha or not isinstance(review, dict) or 'error' in review:
+        return False
+    try:
+        payload = _sanitize_pr_review({**review, 'number': pr_number, 'headSha': clean_sha}, cached=None)
+        return bool(cache_set_json(build_pr_cache_key(repo_full, pr_number, clean_sha), payload, _get_pr_cache_ttl()))
+    except Exception as exc:
+        logger.warning('[RepoHealthAgent] Cache write failed for PR #%s: %s', pr_number, type(exc).__name__)
+        return False
+
+
+def _is_access_error(exc: Exception) -> bool:
+    """Return True when an exception indicates missing/expired GitHub token or 401/403/404 repo access."""
+    if isinstance(exc, (gh.GitHubTokenExpiredError, gh.GitHubPermissionError, gh.GitHubOrgRestrictionError)):
+        return True
+    status_code = getattr(exc, 'status_code', None)
+    if isinstance(exc, gh.GitHubAPIError):
+        return status_code in (401, 403, 404)
+    return status_code in (401, 403, 404)
+
+
+def _safe_pr_error(exc: Exception) -> tuple[str, str]:
+    raw_code = getattr(exc, 'code', None)
+    code = raw_code if isinstance(raw_code, str) and raw_code.strip() else 'PR_REVIEW_FAILED'
+    if code in _SAFE_SUMMARY_ERROR_MESSAGES:
+        return _SAFE_SUMMARY_ERROR_MESSAGES[code], code
+    if isinstance(exc, gh.GitHubRateLimitError):
+        return 'GitHub API rate limit exceeded while fetching PR diff.', 'GITHUB_RATE_LIMIT'
+    if isinstance(exc, gh.GitHubAPIError):
+        return 'Failed to fetch pull request diff from GitHub.', code
+    return 'Failed to analyze this pull request.', code
+
+
+def _map_summary_error(exc: Exception) -> tuple[str, str]:
+    raw_code = getattr(exc, 'code', None)
+    code = raw_code if isinstance(raw_code, str) and raw_code.strip() else 'AI_SUMMARY_FAILED'
+    message = _SAFE_SUMMARY_ERROR_MESSAGES.get(
+        code,
+        'AI summary generation is temporarily unavailable. Please retry the summary later.',
+    )
+    return message, code
+
+
+def _safe_refund_daily_budget(reservation_key: str | None, amount: int = 1) -> None:
+    if not reservation_key:
+        return
+    try:
+        ai_client.refund_daily_budget(reservation_key, amount)
+    except Exception as exc:
+        logger.warning('[RepoHealthAgent] Failed to refund daily AI budget: %s', type(exc).__name__)
 
 
 def _report_progress(repo_id, job_id, progress_cb, status, percent, message, uid=None):
@@ -27,36 +217,344 @@ def _report_progress(repo_id, job_id, progress_cb, status, percent, message, uid
         progress_cb(percent, status, message)
 
 
-def _review_single_pr(token, owner, repo_name, pr):
-    pr_number = pr['number']
-    pr_title = pr.get('title', '')
+def _extract_head_sha(pr: dict) -> str:
+    head = pr.get('head')
+    if isinstance(head, dict):
+        return str(head.get('sha') or '').strip()
+    return ''
+
+
+def _review_single_pr(
+    token: str,
+    owner: str,
+    repo_name: str,
+    pr: dict,
+    *,
+    chain_timeout: float | None = None,
+) -> tuple[bool, dict]:
+    pr_number = int(pr['number'])
+    pr_title = sanitize_inline_metadata(pr.get('title', ''), max_len=200)
+    pr_url = str(pr.get('html_url', '') or '')
+    pr_author = sanitize_inline_metadata((pr.get('user') or {}).get('login', 'unknown'), max_len=100) or 'unknown'
+    head_sha = _extract_head_sha(pr)
+    repo_full = f'{owner}/{repo_name}'
     try:
         diff = gh.get_pr_diff(token, owner, repo_name, pr_number)
         capped_diff, _, _ = filter_and_cap_diff(diff, max_total_chars=12000, max_file_chars=6000)
-        summary_result = summarize_diff(
-            capped_diff,
-            context=f"PR #{pr_number}: {pr_title}",
+        summary_kwargs = {
+            'context': f'PR #{pr_number}: {pr_title}',
+            'charge_quota': False,
+        }
+        if chain_timeout is not None:
+            summary_kwargs['chain_timeout'] = chain_timeout
+        summary_result = summarize_diff(capped_diff, **summary_kwargs)
+        data = summary_result.get('data') or {}
+        review = _sanitize_pr_review(
+            {
+                'number': pr_number,
+                'title': pr_title,
+                'url': pr_url,
+                'author': pr_author,
+                'headSha': head_sha,
+                'summary': data.get('summary', 'N/A'),
+                'risk_level': data.get('risk_level', 'unknown'),
+                'change_type': data.get('change_type', 'unknown'),
+                'key_changes': data.get('key_changes') or [],
+                'provider': summary_result.get('provider', 'unknown'),
+            },
+            cached=False,
         )
-        return {
+        if head_sha:
+            set_cached_pr_review(repo_full, pr_number, head_sha, review)
+        return True, review
+    except Exception as exc:
+        safe_msg, err_code = _safe_pr_error(exc)
+        logger.warning(
+            '[RepoHealthAgent] Failed to review PR #%s (code=%s, type=%s)',
+            pr_number,
+            err_code,
+            type(exc).__name__,
+        )
+        return False, {
             'number': pr_number,
             'title': pr_title,
-            'url': pr.get('html_url', ''),
-            'author': pr.get('user', {}).get('login', 'unknown'),
-            'summary': summary_result['data'].get('summary', 'N/A'),
-            'risk_level': summary_result['data'].get('risk_level', 'unknown'),
-            'change_type': summary_result['data'].get('change_type', 'unknown'),
-            'provider': summary_result['provider'],
-        }
-    except Exception as e:
-        logger.warning(f"[RepoHealthAgent] Failed to review PR #{pr_number}: {e}")
-        return {
-            'number': pr_number,
-            'title': pr_title,
-            'error': str(e),
+            'url': pr_url,
+            'author': pr_author,
+            'error': safe_msg,
+            'code': err_code,
         }
 
 
-def run(repo_full, uid, job_id=None, progress_cb=None):
+def _count_risk_levels(pr_reviews: list[dict]) -> dict[str, int]:
+    counts = {'high': 0, 'medium': 0, 'low': 0, 'unknown': 0}
+    for review in pr_reviews:
+        level = _normalize_risk_level(review.get('risk_level'))
+        counts[level] = counts.get(level, 0) + 1
+    return counts
+
+
+def _format_compact_pr_lines(pr_reviews: list[dict]) -> list[str]:
+    lines: list[str] = []
+    for review in pr_reviews:
+        title = sanitize_inline_metadata(review.get('title', ''), max_len=100)
+        risk = _normalize_risk_level(review.get('risk_level'))
+        change_type = sanitize_inline_metadata(review.get('change_type', 'unknown'), max_len=32) or 'unknown'
+        author = sanitize_inline_metadata(review.get('author', 'unknown'), max_len=40) or 'unknown'
+        summary = sanitize_inline_metadata(review.get('summary', 'N/A'), max_len=160)
+        line = f'- PR #{review.get("number")} ({title}): risk={risk}, type={change_type}, by {author}. {summary}'
+        key_changes = _sanitize_key_changes(review.get('key_changes'), max_items=2, max_len=120)
+        if key_changes:
+            line += f' Key changes: {"; ".join(key_changes)}'
+        lines.append(line)
+    return lines
+
+
+def _format_compact_issue_lines(issue_summaries: list[dict]) -> list[str]:
+    lines: list[str] = []
+    for issue in issue_summaries[:MAX_ISSUES_TO_TRIAGE]:
+        title = sanitize_inline_metadata(issue.get('title', ''), max_len=100)
+        raw_labels = issue.get('labels') or []
+        labels = ', '.join(
+            lbl for lbl in (sanitize_inline_metadata(item, max_len=24) for item in raw_labels[:4]) if lbl
+        ) or 'unlabeled'
+        lines.append(f'- Issue #{issue.get("number")} ({title}): [{labels}]')
+    return lines
+
+
+def build_compact_summary_prompt(
+    repo_full: str,
+    pr_reviews: list[dict],
+    failed_prs: list[dict],
+    issue_summaries: list[dict],
+    max_chars: int | None = None,
+) -> str:
+    """
+    Build a compact, prompt-injection-safe health summary prompt from per-PR results
+    (never raw diffs), enforcing an explicit maximum character limit.
+    """
+    limit = _get_max_summary_prompt_chars() if max_chars is None else max(1, int(max_chars))
+    safe_repo = sanitize_inline_metadata(repo_full, max_len=140)
+    risk_counts = _count_risk_levels(pr_reviews)
+
+    risk_parts = [
+        f'high={risk_counts["high"]}',
+        f'medium={risk_counts["medium"]}',
+        f'low={risk_counts["low"]}',
+    ]
+    if risk_counts['unknown']:
+        risk_parts.append(f'unknown={risk_counts["unknown"]}')
+
+    failed_numbers = ', '.join(f'#{fp.get("number")}' for fp in failed_prs[:10])
+    failed_line = (
+        f'Failed PR reviews: {len(failed_prs)} ({failed_numbers})'
+        if failed_prs
+        else 'Failed PR reviews: 0'
+    )
+
+    header = (
+        'Analyze this repository health data and provide a concise health report.\n\n'
+        f'Repository: {safe_repo}\n'
+        f'Open PRs reviewed: {len(pr_reviews)} (Risk: {", ".join(risk_parts)})\n'
+        f'{failed_line}\n'
+        f'Open issues: {len(issue_summaries)}\n'
+    )
+    footer = (
+        '\nProvide:\n'
+        '1. An overall health score (0-100, where 100 is perfectly healthy)\n'
+        '2. A 2-3 paragraph executive summary\n'
+        '3. Top 3 action items (most urgent things to address)\n'
+        '4. Risk assessment (low/medium/high)'
+    )
+
+    pr_lines = _format_compact_pr_lines(pr_reviews)
+    failed_lines = [
+        f'- PR #{fp.get("number")} ({sanitize_inline_metadata(fp.get("title", ""), max_len=80)}): '
+        f'code={sanitize_inline_metadata(fp.get("code", "PR_REVIEW_FAILED"), max_len=40)}'
+        for fp in failed_prs[:MAX_PRS_TO_REVIEW]
+    ]
+    issue_lines = _format_compact_issue_lines(issue_summaries)
+
+    def _assemble(p_lines: list[str], f_lines: list[str], i_lines: list[str]) -> str:
+        sections: list[str] = []
+        if p_lines:
+            sections.append('PR Summaries:\n' + '\n'.join(p_lines))
+        else:
+            sections.append('PR Summaries:\n(No reviewed open PRs)')
+        if f_lines:
+            sections.append('Failed PRs:\n' + '\n'.join(f_lines))
+        if i_lines:
+            sections.append('Open Issues:\n' + '\n'.join(i_lines))
+        else:
+            sections.append('Open Issues:\n(No open issues)')
+        wrapped = wrap_untrusted_data('repo_health_data', '\n\n'.join(sections), max_chars=max(200, limit))
+        return f'{header}\n{wrapped}\n{footer}'
+
+    prompt = _assemble(pr_lines, failed_lines, issue_lines)
+    if len(prompt) <= limit:
+        return prompt
+
+    # Progressively trim issue lines, then failed PR lines, then PR lines while keeping summary intact.
+    while issue_lines and len(prompt) > limit:
+        issue_lines.pop()
+        prompt = _assemble(pr_lines, failed_lines, issue_lines)
+    while failed_lines and len(prompt) > limit:
+        failed_lines.pop()
+        prompt = _assemble(pr_lines, failed_lines, issue_lines)
+    if len(prompt) > limit and pr_lines:
+        trimmed_prs = [line[:120] for line in pr_lines]
+        prompt = _assemble(trimmed_prs, failed_lines, issue_lines)
+        while trimmed_prs and len(prompt) > limit:
+            trimmed_prs.pop()
+            prompt = _assemble(trimmed_prs, failed_lines, issue_lines)
+
+    if len(prompt) > limit:
+        marker = '\n... [truncated]'
+        if limit > len(marker):
+            return f'{prompt[:limit - len(marker)]}{marker}'
+        return prompt[:limit]
+    return prompt
+
+
+def build_fallback_summary(
+    repo_full: str,
+    pr_reviews: list[dict],
+    failed_prs: list[dict],
+    issue_summaries: list[dict],
+    reason: str | None = None,
+) -> str:
+    """Build a deterministic plain-text executive summary when AI summary generation is unavailable."""
+    safe_repo = sanitize_inline_metadata(repo_full, max_len=140)
+    risk_counts = _count_risk_levels(pr_reviews)
+    priority_issues = [
+        issue for issue in issue_summaries
+        if any(str(lbl).strip().lower() in _PRIORITY_ISSUE_LABELS for lbl in (issue.get('labels') or []))
+    ]
+
+    score = 100
+    score -= risk_counts['high'] * 15
+    score -= risk_counts['medium'] * 7
+    score -= len(failed_prs) * 5
+    score -= min(20, len(issue_summaries) * 2)
+    if priority_issues:
+        score -= 5
+    score = max(0, min(100, score))
+
+    if score < 50 or risk_counts['high'] > 0:
+        risk_assessment = 'high'
+    elif score < 80 or risk_counts['medium'] > 0 or failed_prs:
+        risk_assessment = 'medium'
+    else:
+        risk_assessment = 'low'
+
+    lines = [
+        f'Health Score: {score}/100 (Risk Assessment: {risk_assessment})',
+        '',
+        (
+            f'Repository {safe_repo} has {len(pr_reviews)} reviewed open PR(s) '
+            f'(high: {risk_counts["high"]}, medium: {risk_counts["medium"]}, low: {risk_counts["low"]}), '
+            f'{len(failed_prs)} failed PR review(s), and {len(issue_summaries)} open issue(s).'
+        ),
+    ]
+
+    attention_prs = [
+        r for r in pr_reviews if _normalize_risk_level(r.get('risk_level')) in ('high', 'medium')
+    ]
+    if attention_prs:
+        lines.append('')
+        lines.append('PRs Requiring Attention:')
+        for pr in attention_prs[:MAX_PRS_TO_REVIEW]:
+            title = sanitize_inline_metadata(pr.get('title', ''), max_len=100)
+            lines.append(f'- PR #{pr.get("number")} ({title}) — risk: {_normalize_risk_level(pr.get("risk_level"))}')
+
+    if failed_prs:
+        failed_nums = ', '.join(f'#{fp.get("number")}' for fp in failed_prs[:MAX_PRS_TO_REVIEW])
+        lines.append('')
+        lines.append(f'Failed PR Reviews: {len(failed_prs)} ({failed_nums}) could not be analyzed.')
+
+    if issue_summaries:
+        lines.append('')
+        if priority_issues:
+            lines.append(
+                f'Open Issues Summary: {len(issue_summaries)} open issue(s), '
+                f'including {len(priority_issues)} priority-labeled issue(s).'
+            )
+        else:
+            lines.append(f'Open Issues Summary: {len(issue_summaries)} open issue(s) tracked.')
+
+    actions: list[str] = []
+    if risk_counts['high'] > 0:
+        high_nums = ', '.join(
+            f'#{r.get("number")}' for r in pr_reviews if _normalize_risk_level(r.get('risk_level')) == 'high'
+        )
+        actions.append(f'Prioritize manual review of high-risk PR(s): {high_nums}.')
+    elif risk_counts['medium'] > 0:
+        med_nums = ', '.join(
+            f'#{r.get("number")}' for r in pr_reviews if _normalize_risk_level(r.get('risk_level')) == 'medium'
+        )
+        actions.append(f'Review medium-risk PR(s) before merge: {med_nums}.')
+
+    if failed_prs:
+        actions.append('Retry or manually inspect PR(s) that could not be automatically reviewed.')
+
+    if priority_issues:
+        issue_nums = ', '.join(f'#{i.get("number")}' for i in priority_issues[:3])
+        actions.append(f'Triage priority-labeled open issue(s): {issue_nums}.')
+    elif issue_summaries:
+        actions.append('Review and label open issues to keep backlog triage current.')
+
+    while len(actions) < 3:
+        defaults = [
+            'Retry AI summary generation once provider capacity recovers.',
+            'Monitor open pull requests and keep reviews timely.',
+            'Verify automated checks and CI status before merging changes.',
+        ]
+        for candidate in defaults:
+            if candidate not in actions:
+                actions.append(candidate)
+                break
+
+    lines.append('')
+    lines.append('Top 3 Action Items:')
+    for idx, action in enumerate(actions[:3], start=1):
+        lines.append(f'{idx}. {action}')
+
+    safe_reason = (
+        sanitize_inline_metadata(reason, max_len=160)
+        if reason
+        else 'AI summary service unavailable'
+    )
+    lines.append('')
+    lines.append(
+        f'Note: AI summary generation was unavailable ({safe_reason}). '
+        'Showing a deterministic rule-based summary instead.'
+    )
+    return '\n'.join(lines)
+
+
+def _load_saved_pr_reviews_map(repo_id: str, uid: str) -> dict[tuple[int, str], dict]:
+    try:
+        latest = db.get_latest_health_report(repo_id, uid=uid)
+    except Exception as exc:
+        logger.warning('[RepoHealthAgent] Failed to load latest health report: %s', type(exc).__name__)
+        return {}
+    if not isinstance(latest, dict):
+        return {}
+    saved_map: dict[tuple[int, str], dict] = {}
+    for entry in latest.get('prReviews') or []:
+        if not isinstance(entry, dict) or 'error' in entry:
+            continue
+        head_sha = str(entry.get('headSha') or '').strip()
+        number = entry.get('number')
+        if not head_sha or not isinstance(number, int) or isinstance(number, bool):
+            continue
+        try:
+            saved_map[(number, head_sha)] = _sanitize_pr_review(entry, cached=True)
+        except Exception:
+            continue
+    return saved_map
+
+
+def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
     """Run the Repo Health Agent autonomously."""
     parts = repo_full.split('/')
     if len(parts) != 2:
@@ -67,12 +565,14 @@ def run(repo_full, uid, job_id=None, progress_cb=None):
 
     token = db.get_github_token(uid)
     if not token:
-        raise ValueError("GitHub token not found for user")
+        raise ValueError('GitHub token not found for user')
 
-    logger.info(f"[RepoHealthAgent] Starting health check for {repo_full}")
+    logger.info('[RepoHealthAgent] Starting health check for %s (summary_only=%s)', repo_full, bool(summary_only))
+    deadline = time.monotonic() + _get_total_deadline_seconds()
+    pr_deadline = deadline - SUMMARY_DEADLINE_RESERVE_SECONDS
     _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching open PRs and issues...', uid=uid)
 
-    # Fetch open PRs and issues in parallel
+    # Fetch live open PRs and issues with caller's token BEFORE any cache reads (access scoping).
     prs = []
     issues = []
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -80,34 +580,115 @@ def run(repo_full, uid, job_id=None, progress_cb=None):
         issue_future = executor.submit(gh.list_issues, token, owner, repo_name, state='open')
         try:
             prs = pr_future.result()
-        except gh.GitHubTokenExpiredError:
-            raise
-        except Exception as e:
-            logger.error(f"[RepoHealthAgent] Failed to fetch PRs: {e}")
+        except Exception as exc:
+            if _is_access_error(exc):
+                raise
+            logger.error('[RepoHealthAgent] Failed to fetch PRs: %s', type(exc).__name__)
         try:
             issues = [i for i in issue_future.result() if 'pull_request' not in i]
-        except gh.GitHubTokenExpiredError:
-            raise
-        except Exception as e:
-            logger.error(f"[RepoHealthAgent] Failed to fetch issues: {e}")
+        except Exception as exc:
+            if _is_access_error(exc):
+                raise
+            logger.error('[RepoHealthAgent] Failed to fetch issues: %s', type(exc).__name__)
 
-    # Review open PRs in parallel
-    pr_targets = prs[:MAX_PRS_TO_REVIEW]
-    pr_summaries = []
-    if pr_targets:
+    pr_targets = (prs or [])[:MAX_PRS_TO_REVIEW]
+    pr_reviews: list[dict] = []
+    failed_prs: list[dict] = []
+    cached_pr_count = 0
+    ai_pr_success_count = 0
+
+    # Reserve one daily AI budget slot per health check run after access is verified.
+    reservation_key = ai_client.reserve_daily_budget(1)
+
+    if summary_only:
         _report_progress(
-            repo_id, job_id, progress_cb, 'calling_ai', 25,
-            f'Reviewing {len(pr_targets)} open PRs...', uid=uid,
+            repo_id, job_id, progress_cb, 'calling_ai', 40,
+            'Reusing cached PR reviews for summary retry...', uid=uid,
         )
-        with ThreadPoolExecutor(max_workers=min(4, len(pr_targets))) as executor:
-            futures = [executor.submit(_review_single_pr, token, owner, repo_name, pr) for pr in pr_targets]
-            for idx, future in enumerate(as_completed(futures), start=1):
-                pr_summaries.append(future.result())
-                pct = 25 + int((idx / len(pr_targets)) * 35)
-                _report_progress(
-                    repo_id, job_id, progress_cb, 'calling_ai', pct,
-                    f'Reviewed {idx}/{len(pr_targets)} PRs...', uid=uid,
-                )
+        saved_map = _load_saved_pr_reviews_map(repo_id, uid)
+        for pr in pr_targets:
+            pr_number = int(pr['number'])
+            head_sha = _extract_head_sha(pr)
+            cached = get_cached_pr_review(repo_full, pr_number, head_sha) if head_sha else None
+            if cached:
+                pr_reviews.append(cached)
+                cached_pr_count += 1
+                continue
+            saved = saved_map.get((pr_number, head_sha)) if head_sha else None
+            if saved:
+                pr_reviews.append(saved)
+                cached_pr_count += 1
+                continue
+            failed_prs.append({
+                'number': pr_number,
+                'title': sanitize_inline_metadata(pr.get('title', ''), max_len=200),
+                'url': str(pr.get('html_url', '') or ''),
+                'author': sanitize_inline_metadata(
+                    (pr.get('user') or {}).get('login', 'unknown'),
+                    max_len=100,
+                ) or 'unknown',
+                'error': 'No cached or saved review available for this PR commit.',
+                'code': 'NOT_CACHED',
+            })
+    elif pr_targets:
+        uncached_targets: list[dict] = []
+        for pr in pr_targets:
+            pr_number = int(pr['number'])
+            head_sha = _extract_head_sha(pr)
+            cached = get_cached_pr_review(repo_full, pr_number, head_sha) if head_sha else None
+            if cached:
+                pr_reviews.append(cached)
+                cached_pr_count += 1
+            else:
+                uncached_targets.append(pr)
+
+        if uncached_targets:
+            _report_progress(
+                repo_id, job_id, progress_cb, 'calling_ai', 25,
+                f'Reviewing {len(uncached_targets)} open PRs...', uid=uid,
+            )
+            completed = cached_pr_count
+            for wave_start in range(0, len(uncached_targets), MAX_PR_CONCURRENCY):
+                wave = uncached_targets[wave_start:wave_start + MAX_PR_CONCURRENCY]
+                remaining_pr = pr_deadline - time.monotonic()
+                if remaining_pr < 1.0:
+                    for skipped_pr in uncached_targets[wave_start:]:
+                        failed_prs.append({
+                            'number': int(skipped_pr['number']),
+                            'title': sanitize_inline_metadata(skipped_pr.get('title', ''), max_len=200),
+                            'url': str(skipped_pr.get('html_url', '') or ''),
+                            'author': sanitize_inline_metadata(
+                                (skipped_pr.get('user') or {}).get('login', 'unknown'),
+                                max_len=100,
+                            ) or 'unknown',
+                            'error': 'Skipped to keep the health check within the time budget.',
+                            'code': 'TIME_BUDGET_EXCEEDED',
+                        })
+                    break
+                wave_timeout = max(1.0, min(MAX_PR_WAVE_TIMEOUT_SECONDS, remaining_pr))
+                with ThreadPoolExecutor(max_workers=min(MAX_PR_CONCURRENCY, len(wave))) as executor:
+                    futures = [
+                        executor.submit(_review_single_pr, token, owner, repo_name, pr, chain_timeout=wave_timeout)
+                        for pr in wave
+                    ]
+                    for future in as_completed(futures):
+                        ok, entry = future.result()
+                        if ok:
+                            pr_reviews.append(entry)
+                            ai_pr_success_count += 1
+                        else:
+                            failed_prs.append(entry)
+                        completed += 1
+                        pct = 25 + int((completed / len(pr_targets)) * 35)
+                        _report_progress(
+                            repo_id, job_id, progress_cb, 'calling_ai', pct,
+                            f'Reviewed {completed}/{len(pr_targets)} PRs...', uid=uid,
+                        )
+        else:
+            _report_progress(
+                repo_id, job_id, progress_cb, 'calling_ai', 60,
+                f'Loaded {cached_pr_count} cached PR review(s)...', uid=uid,
+            )
 
     issue_summaries = [
         {
@@ -118,54 +699,82 @@ def run(repo_full, uid, job_id=None, progress_cb=None):
             'state': issue.get('state', 'open'),
             'created_at': issue.get('created_at', ''),
         }
-        for issue in issues[:MAX_ISSUES_TO_TRIAGE]
+        for issue in (issues or [])[:MAX_ISSUES_TO_TRIAGE]
     ]
 
     _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 75, 'Generating health summary...', uid=uid)
 
-    summary_prompt = f"""Analyze this repository health data and provide a comprehensive health report.
-
-Repository: {repo_full}
-Open PRs reviewed: {len(pr_summaries)}
-Open issues: {len(issue_summaries)}
-
-PR Summaries:
-{_format_pr_summaries(pr_summaries)}
-
-Issue Summaries:
-{_format_issue_summaries(issue_summaries)}
-
-Provide:
-1. An overall health score (0-100, where 100 is perfectly healthy)
-2. A 2-3 paragraph executive summary
-3. Top 3 action items (most urgent things to address)
-4. Risk assessment (low/medium/high)
-"""
+    summary_prompt = build_compact_summary_prompt(
+        repo_full,
+        pr_reviews,
+        failed_prs,
+        issue_summaries,
+        max_chars=_get_max_summary_prompt_chars(),
+    )
 
     try:
-        health_result = generate(
+        remaining_summary = deadline - time.monotonic()
+        if remaining_summary < 1.0:
+            raise ai_client.AIAllProvidersFailedError(
+                'Health check time budget exhausted before summary generation.',
+                code='AI_TIME_BUDGET_EXCEEDED',
+                status_code=504,
+            )
+        summary_timeout = max(1.0, min(25.0, remaining_summary))
+        health_result = ai_client.generate(
             summary_prompt,
-            system="You are a software engineering manager analyzing repository health. Be specific and actionable."
+            system=_SUMMARY_SYSTEM_PROMPT,
+            uid=uid,
+            charge_quota=False,
+            chain_timeout=summary_timeout,
         )
         health_summary = health_result['content']
         summary_provider = health_result['provider']
-    except Exception as e:
-        logger.error(f"[RepoHealthAgent] Failed to generate summary: {e}")
-        health_summary = f"Health summary generation failed: {e}"
-        summary_provider = 'none'
+        summary_fallback = False
+        summary_error = None
+        summary_error_code = None
+    except Exception as exc:
+        summary_error, summary_error_code = _map_summary_error(exc)
+        logger.warning(
+            '[RepoHealthAgent] Summary generation failed (code=%s, type=%s); using fallback summary',
+            summary_error_code,
+            type(exc).__name__,
+        )
+        health_summary = build_fallback_summary(
+            repo_full,
+            pr_reviews,
+            failed_prs,
+            issue_summaries,
+            reason=summary_error,
+        )
+        summary_provider = FALLBACK_PROVIDER_NAME
+        summary_fallback = True
+        if ai_pr_success_count == 0:
+            _safe_refund_daily_budget(reservation_key, 1)
+
+    if not summary_fallback or ai_pr_success_count > 0:
+        record_ai_call(uid=uid)
 
     _report_progress(repo_id, job_id, progress_cb, 'saving', 90, 'Saving health report...', uid=uid)
 
-    report_id = f"health_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
+    now = datetime.now(timezone.utc)
+    report_id = f"health_{now.strftime('%Y%m%d_%H%M%S')}"
     report = {
         'repoFullName': repo_full,
         'healthSummary': health_summary,
-        'prReviews': pr_summaries,
+        'prReviews': pr_reviews,
+        'failedPRs': failed_prs,
         'issueSummaries': issue_summaries,
-        'openPRCount': len(pr_summaries),
+        'openPRCount': len(pr_reviews),
+        'totalOpenPRs': len(pr_targets),
+        'failedPRCount': len(failed_prs),
+        'cachedPRCount': cached_pr_count,
         'openIssueCount': len(issue_summaries),
         'aiProvider': summary_provider,
-        'generatedAt': datetime.utcnow().isoformat(),
+        'summaryFallback': summary_fallback,
+        'summaryError': summary_error,
+        'summaryErrorCode': summary_error_code,
+        'generatedAt': now.isoformat(),
     }
 
     db.save_health_report(repo_id, report_id, report, uid=uid)
@@ -175,26 +784,3 @@ Provide:
         db.clear_job_status(repo_id, job_id, uid=uid)
 
     return {**report, 'id': report_id}
-
-
-def _format_pr_summaries(summaries):
-    lines = []
-    for s in summaries:
-        if 'error' in s:
-            lines.append(f"- PR #{s['number']} ({s['title']}): Error - {s['error']}")
-        else:
-            lines.append(
-                f"- PR #{s['number']} ({s['title']}): "
-                f"Risk={s.get('risk_level', '?')}, "
-                f"Type={s.get('change_type', '?')}, "
-                f"by {s.get('author', '?')}"
-            )
-    return '\n'.join(lines) if lines else '(No open PRs)'
-
-
-def _format_issue_summaries(summaries):
-    lines = []
-    for s in summaries:
-        labels = ', '.join(s.get('labels', [])) or 'unlabeled'
-        lines.append(f"- Issue #{s['number']} ({s['title']}): [{labels}]")
-    return '\n'.join(lines) if lines else '(No open issues)'
