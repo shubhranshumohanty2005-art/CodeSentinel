@@ -1,4 +1,4 @@
-﻿# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
 # Proprietary and confidential. See LICENSE and TERMS.md.
 #
 # Local-only development stack: Redis, Firebase emulators, Django backend, Vite frontend.
@@ -168,7 +168,15 @@ if ($Stop) {
     Write-Host "Stopped project process $($proc.Name) ($($proc.ProcessId))"
   }
 
-  & docker stop cs-redis 2>$null | Out-Null
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & docker stop cs-backend 2>$null | Out-Null
+    & docker rm -f cs-backend 2>$null | Out-Null
+    & docker stop cs-redis 2>$null | Out-Null
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
   Remove-Item $PidFile -ErrorAction SilentlyContinue
 
   # Give Windows a brief moment to release torn-down loopback sockets.
@@ -287,11 +295,34 @@ try {
 }
 
 # 3) Backend (Django) with AI mock mode and emulator-backed services
+$VenvPython = Join-Path $Root 'backend\.venv\Scripts\python.exe'
+if (-not (Test-Path $VenvPython)) {
+  $msg = @(
+    "Project virtualenv not found at $VenvPython.",
+    'Create it and install dependencies:',
+    '  py -3.11 -m venv backend\.venv',
+    '  backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt'
+  ) -join [Environment]::NewLine
+  throw $msg
+}
+
+& $VenvPython -c "import django, rest_framework, firebase_admin, redis, requests, cryptography" 2>$null
+if ($LASTEXITCODE -ne 0) {
+  $msg = @(
+    "Required backend dependencies are missing in $VenvPython.",
+    'Install them with:',
+    '  backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt'
+  ) -join [Environment]::NewLine
+  throw $msg
+}
+
 $backendEnv = @{
   DJANGO_SECRET_KEY               = 'local-dev-only-not-a-secret'
   DJANGO_DEBUG                    = 'True'
   DJANGO_ALLOWED_HOSTS            = 'localhost,127.0.0.1'
   FIREBASE_PROJECT_ID             = 'demo-codesentinel'
+  FIREBASE_ADMIN_SDK_JSON_PATH    = ' '
+  FIREBASE_ADMIN_SDK_JSON         = ' '
   FIRESTORE_EMULATOR_HOST         = '127.0.0.1:8085'
   FIREBASE_AUTH_EMULATOR_HOST     = '127.0.0.1:9099'
   FIREBASE_DATABASE_EMULATOR_HOST = '127.0.0.1:9000'
@@ -313,24 +344,76 @@ if (Test-Port 8000) {
   }
   Write-Host 'Backend already running and healthy on http://127.0.0.1:8000.'
 } else {
-  $backendCmd = "`$Host.UI.RawUI.WindowTitle = 'CodeSentinel - Backend'; Set-Location '$Root/backend'; python manage.py runserver 127.0.0.1:8000"
-  $be = Start-Process powershell -PassThru -ArgumentList @('-NoExit', '-Command', $backendCmd)
-  $started += [pscustomobject]@{ name = 'backend'; pid = $be.Id }
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try { & $VenvPython -c "from google.cloud import firestore" 2>$null } finally { $ErrorActionPreference = $prevEap }
+  $canUseHostFirestore = ($LASTEXITCODE -eq 0)
 
-  $beReady = Wait-Until {
-    if ($be.HasExited) { return $true }
-    (Test-Port 8000) -and (Test-HttpAlive 'http://127.0.0.1:8000/api/health' 3 @(200))
-  } 90 'Backend (GET /api/health)'
+  if ($canUseHostFirestore) {
+    $backendCmd = "`$Host.UI.RawUI.WindowTitle = 'CodeSentinel - Backend'; Set-Location '$Root/backend'; & '$VenvPython' manage.py runserver 127.0.0.1:8000"
+    $be = Start-Process powershell -PassThru -ArgumentList @('-NoExit', '-Command', $backendCmd)
+    $started += [pscustomobject]@{ name = 'backend'; pid = $be.Id }
 
-  if ($be.HasExited) {
-    Save-PidEntries $started
-    throw "Backend process exited early (exit code $($be.ExitCode)). Check the backend window."
+    $beReady = Wait-Until {
+      if ($be.HasExited) { return $true }
+      (Test-Port 8000) -and (Test-HttpAlive 'http://127.0.0.1:8000/api/health' 3 @(200))
+    } 90 'Backend (GET /api/health)'
+
+    if ($be.HasExited) {
+      Save-PidEntries $started
+      throw "Backend process exited early (exit code $($be.ExitCode)). Check the backend window."
+    }
+    if (-not $beReady) {
+      Save-PidEntries $started
+      throw 'Backend did not become healthy at http://127.0.0.1:8000/api/health.'
+    }
+    Write-Host 'Backend started (backend\.venv) and healthy on http://127.0.0.1:8000.'
+  } else {
+    $dockerImg = (& docker images -q devlogai2-backend:latest 2>$null)
+    if (-not $dockerImg) {
+      Save-PidEntries $started
+      throw 'Windows blocked grpcio (cygrpc) in backend\.venv and Docker image devlogai2-backend:latest was not found. Build it with: docker compose build backend'
+    }
+    Write-Host 'Note: Windows Application Control blocked grpcio in backend\.venv; running backend in Docker (cs-backend) with live mount.'
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & docker rm -f cs-backend 2>$null | Out-Null } finally { $ErrorActionPreference = $prevEap }
+    & docker run -d --name cs-backend `
+      --add-host=host.docker.internal:host-gateway `
+      -p 127.0.0.1:8000:8000 `
+      -v "$($Root)/backend:/app" `
+      -e DJANGO_SECRET_KEY='local-dev-only-not-a-secret' `
+      -e DJANGO_DEBUG='True' `
+      -e DJANGO_ALLOWED_HOSTS='localhost,127.0.0.1' `
+      -e FIREBASE_PROJECT_ID='demo-codesentinel' `
+      -e FIREBASE_ADMIN_SDK_JSON_PATH=' ' `
+      -e FIREBASE_ADMIN_SDK_JSON=' ' `
+      -e FIRESTORE_EMULATOR_HOST='host.docker.internal:8085' `
+      -e FIREBASE_AUTH_EMULATOR_HOST='host.docker.internal:9099' `
+      -e FIREBASE_DATABASE_EMULATOR_HOST='host.docker.internal:9000' `
+      -e FIREBASE_RTDB_URL='http://host.docker.internal:9000?ns=demo-codesentinel' `
+      -e REDIS_URL='redis://host.docker.internal:6379/0' `
+      -e AI_MOCK_MODE='1' `
+      -e LOCAL_DEV_AUTH='1' `
+      -e LOCAL_FAKE_GITHUB='1' `
+      -e NVIDIA_API_KEY='local-dummy' `
+      -e GEMINI_API_KEY='local-dummy' `
+      -e GROQ_API_KEY='local-dummy' `
+      devlogai2-backend:latest `
+      gunicorn --bind 0.0.0.0:8000 --workers 1 --threads 8 --timeout 90 --reload codesentinel.wsgi:application | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Save-PidEntries $started
+      throw 'Failed to start Docker container cs-backend.'
+    }
+    $beReady = Wait-Until {
+      (Test-Port 8000) -and (Test-HttpAlive 'http://127.0.0.1:8000/api/health' 3 @(200))
+    } 90 'Backend Docker (GET /api/health)'
+    if (-not $beReady) {
+      Save-PidEntries $started
+      throw 'Docker backend cs-backend did not become healthy at http://127.0.0.1:8000/api/health.'
+    }
+    Write-Host 'Backend started (Docker cs-backend) and healthy on http://127.0.0.1:8000.'
   }
-  if (-not $beReady) {
-    Save-PidEntries $started
-    throw 'Backend did not become healthy at http://127.0.0.1:8000/api/health.'
-  }
-  Write-Host 'Backend started and healthy on http://127.0.0.1:8000.'
 }
 
 # 4) Frontend (Vite)
@@ -387,7 +470,7 @@ Write-Host '  Backend     : http://127.0.0.1:8000/api/health'
 Write-Host '  Frontend    : http://127.0.0.1:5173'
 Write-Host ''
 Write-Host 'Quota pause control (while the stack runs):'
-Write-Host '  cd backend; python manage.py ai_mock fail-after 5   # pause after 5 mock AI calls'
-Write-Host '  cd backend; python manage.py ai_mock reset          # allow Continue'
+Write-Host '  backend\.venv\Scripts\python.exe backend\manage.py ai_mock fail-after 5   # pause after 5 mock AI calls'
+Write-Host '  backend\.venv\Scripts\python.exe backend\manage.py ai_mock reset          # allow Continue'
 Write-Host ''
 Write-Host 'Stop with: powershell -ExecutionPolicy Bypass -File scripts/local-dev.ps1 -Stop'

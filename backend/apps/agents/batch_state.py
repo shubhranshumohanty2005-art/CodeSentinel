@@ -47,12 +47,18 @@ LOCK_TTL_SECONDS = 300  # 5 minutes
 # Run statuses
 STATUS_QUEUED = 'queued'
 STATUS_RUNNING = 'running'
+STATUS_PAUSED = 'paused'
 STATUS_COMPLETED = 'completed'
 STATUS_FAILED = 'failed'
 STATUS_CANCELLED = 'cancelled'
 
 VALID_STATUSES = frozenset({
-    STATUS_QUEUED, STATUS_RUNNING, STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED,
+    STATUS_QUEUED,
+    STATUS_RUNNING,
+    STATUS_PAUSED,
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    STATUS_CANCELLED,
 })
 
 
@@ -68,10 +74,35 @@ def _new_run_id() -> str:
     return f'batch_{uuid.uuid4().hex[:12]}'
 
 
+def _index_doc_ref(uid: str, run_id: str):
+    """Uid-scoped pointer mapping run_id -> repoId/repoFullName."""
+    db_client = db._get_firestore_client()
+    if not db_client or not uid or not run_id:
+        return None
+    return db_client.collection('users').document(uid).collection('batch_run_index').document(run_id)
+
+
+def resolve_repo_id_for_run(uid: str, run_id: str) -> str | None:
+    """Resolve the repoId associated with a user's batch run_id."""
+    ref = _index_doc_ref(uid, run_id)
+    if ref is None:
+        return None
+    try:
+        doc = ref.get()
+        if not doc.exists:
+            return None
+        data = doc.to_dict() or {}
+        repo_id = str(data.get('repoId') or '').strip()
+        return repo_id or None
+    except Exception as exc:
+        logger.warning('Batch state: failed to resolve repoId for run %s: %s', run_id, type(exc).__name__)
+        return None
+
+
 def _run_state_ref(uid: str, repo_id: str, run_id: str | None = None):
     """Return the Firestore document reference for a run state."""
     db_client = db._get_firestore_client()
-    if not db_client:
+    if not db_client or not repo_id:
         return None
     repo_ref = _repo_doc_ref(db_client, repo_id, uid=uid)
     if run_id:
@@ -142,7 +173,15 @@ def create_run_state(
         if ref is None:
             return None
         ref.set(run_state)
-        _record_fs_io(writes=1, uid=uid)
+        idx_ref = _index_doc_ref(uid, run_id)
+        if idx_ref is not None:
+            idx_ref.set({
+                'runId': run_id,
+                'repoId': repo_id,
+                'repoFullName': repo_full_name,
+                'createdAt': now_iso,
+            })
+        _record_fs_io(writes=2 if idx_ref is not None else 1, uid=uid)
         logger.info('Batch state: created run %s for repo %s (user %s)', run_id, repo_id, uid)
         return run_state
     except Exception as exc:
@@ -194,26 +233,17 @@ def update_run_state(
 
         # Manage expireAt based on status changes
         status = updates.get('status', None)
-        existing = ref.get().to_dict() if ref.get() else {}
+        snap = ref.get()
+        existing = (snap.to_dict() or {}) if getattr(snap, 'exists', False) else {}
         old_status = existing.get('status')
         updated_at = updates.get('updatedAt', _now_iso())
 
-        # Compute new expireAt based on new status
-        now_iso = _now_iso()
+        # Compute new expireAt based on new status (preserve existing retention windows)
+        now_dt = _now_dt()
         if status == STATUS_COMPLETED and old_status != STATUS_COMPLETED:
-            # Just completed: set expireAt = now + 90 days
-            from datetime import timedelta as _td
-            dt = datetime.fromisoformat(now_iso.replace('+00:00', ''))
-            updates['expireAt'] = (dt + _td(days=90)).isoformat().replace('+00:00', 'Z')
-        elif status != STATUS_COMPLETED and old_status == STATUS_COMPLETED:
-            # Moving away from completed: set expireAt = lastActivity + 7 days
-            updates['expireAt'] = updated_at
-        elif status is not None and old_status != status:
-            # Status changed but not to/from completed (incomplete): expireAt = updatedAt + 7 days
-            from datetime import timedelta as _td
-            dt = datetime.fromisoformat(updated_at.replace('+00:00', ''))
-            updates['expireAt'] = (dt + _td(days=7)).isoformat().replace('+00:00', 'Z')
-        # If no status change, expireAt stays as-is
+            updates['expireAt'] = (now_dt + timedelta(days=90)).isoformat().replace('+00:00', 'Z')
+        elif status is not None and status != STATUS_COMPLETED and old_status != status:
+            updates['expireAt'] = (now_dt + timedelta(days=7)).isoformat().replace('+00:00', 'Z')
 
         ref.update(updates)
         _record_fs_io(writes=1, uid=uid)
@@ -228,6 +258,8 @@ def acquire_run_lock(
     repo_id: str,
     run_id: str,
     holder_id: str | None = None,
+    *,
+    lock_scope: str | None = None,
 ) -> bool:
     """Acquire a distributed lock for a run using Redis SET NX EX.
 
@@ -242,7 +274,7 @@ def acquire_run_lock(
         logger.warning('Batch state: Redis unavailable, cannot acquire lock for run %s', run_id)
         return False
 
-    lock_key = f'batch_lock:{repo_id}:{run_id}'
+    lock_key = f'batch_lock:{repo_id}:{lock_scope or run_id}'
     lock_ttl = LOCK_TTL_SECONDS
     now = _now_dt()
     lock_expires_at = now + timedelta(seconds=lock_ttl)
@@ -285,13 +317,15 @@ def release_run_lock(
     repo_id: str,
     run_id: str,
     holder_id: str,
+    *,
+    lock_scope: str | None = None,
 ) -> bool:
     """Release a distributed lock, only if we still hold it."""
     redis_client = get_redis()
     if redis_client is None:
         return False
 
-    lock_key = f'batch_lock:{repo_id}:{run_id}'
+    lock_key = f'batch_lock:{repo_id}:{lock_scope or run_id}'
 
     try:
         # Use a Lua script to atomically check-and-delete
@@ -346,16 +380,22 @@ def _record_fs_io(*, reads: int = 0, writes: int = 0, uid: str | None = None) ->
 
 
 __all__ = [
+    'STATUS_QUEUED',
+    'STATUS_RUNNING',
+    'STATUS_PAUSED',
     'STATUS_COMPLETED',
     'STATUS_FAILED',
-    'STATUS_RUNNING',
+    'STATUS_CANCELLED',
+    'VALID_STATUSES',
     'DEFAULT_ISSUE_BATCH_SIZE',
     'DEFAULT_MAX_RETRIES',
     'DEFAULT_PR_BATCH_SIZE',
     'acquire_run_lock',
+    'create_run_state',
     'get_run_state',
     'is_lock_stale',
     'release_run_lock',
+    'resolve_repo_id_for_run',
     'update_run_state',
     '_new_run_id',
 ]

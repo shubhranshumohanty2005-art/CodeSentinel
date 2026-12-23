@@ -269,6 +269,10 @@ def list_user_repos_page(token, page=1, per_page=100, etag=None):
     Returns:
         tuple: (repos_list_or_None, new_etag, has_next, status_code)
     """
+    if local_dev_enabled('LOCAL_FAKE_GITHUB'):
+        from apps.github_integration import local_fake_github as fake
+        repos = fake.user_repos() if int(page) == 1 else []
+        return repos, '"local-fake-etag"', False, 200
     url = f"{GITHUB_API_BASE}/user/repos"
     _validate_github_url(url)
     headers = {

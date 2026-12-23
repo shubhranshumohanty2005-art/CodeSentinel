@@ -71,3 +71,70 @@ class FakeGithubProductionGuardTests(TestCase):
             github_client.list_pull_requests('tok', 'octo', 'app')
         # Falls through to the real HTTP path (not the fake).
         mock_get.assert_called()
+
+
+class FirestoreEmulatorProductionGuardTests(TestCase):
+    def tearDown(self):
+        from apps.core import firestore_client
+        firestore_client._firestore_client = None
+
+    def _run_with_mocked_firestore(self, env_overrides, debug_flag):
+        import types
+        from unittest.mock import MagicMock
+        from apps.core import firestore_client
+
+        firestore_client._firestore_client = None
+        mock_gc_fs = types.ModuleType('google.cloud.firestore')
+        mock_gc_fs.Client = MagicMock(return_value='emu-client')
+        mock_fb_fs = types.ModuleType('firebase_admin.firestore')
+        mock_fb_fs.client = MagicMock(return_value='admin-client')
+        mock_gc_pkg = types.ModuleType('google.cloud')
+        mock_gc_pkg.firestore = mock_gc_fs
+        mock_fb_pkg = types.ModuleType('firebase_admin')
+        mock_fb_pkg.firestore = mock_fb_fs
+
+        with patch.dict(os.environ, env_overrides), \
+             self.settings(DEBUG=debug_flag, FIREBASE_PROJECT_ID='demo-codesentinel'), \
+             patch.dict('sys.modules', {
+                 'google.cloud': mock_gc_pkg,
+                 'google.cloud.firestore': mock_gc_fs,
+                 'firebase_admin': mock_fb_pkg,
+                 'firebase_admin.firestore': mock_fb_fs,
+             }), \
+             patch('apps.core.firebase_auth._get_firebase_app') as mock_app:
+            client = firestore_client._get_firestore_client()
+        return client, mock_app, mock_fb_fs.client, mock_gc_fs.Client
+
+    def test_anonymous_emulator_creds_refused_on_render(self):
+        """Even if FIRESTORE_EMULATOR_HOST and DEBUG are set, RENDER disables AnonymousCredentials."""
+        client, mock_app, mock_admin_client, mock_anon_client = self._run_with_mocked_firestore(
+            {'FIRESTORE_EMULATOR_HOST': '127.0.0.1:8085', 'RENDER': 'true'},
+            debug_flag=True,
+        )
+        self.assertEqual(client, 'admin-client')
+        mock_anon_client.assert_not_called()
+        mock_app.assert_called_once()
+        mock_admin_client.assert_called_once()
+
+    def test_anonymous_emulator_creds_refused_when_debug_false(self):
+        """With DEBUG=False, FIRESTORE_EMULATOR_HOST never triggers AnonymousCredentials."""
+        client, mock_app, mock_admin_client, mock_anon_client = self._run_with_mocked_firestore(
+            {'FIRESTORE_EMULATOR_HOST': '127.0.0.1:8085', 'RENDER': ''},
+            debug_flag=False,
+        )
+        self.assertEqual(client, 'admin-client')
+        mock_anon_client.assert_not_called()
+        mock_app.assert_called_once()
+        mock_admin_client.assert_called_once()
+
+    def test_anonymous_emulator_creds_allowed_locally(self):
+        """With DEBUG=True, no Render marker, and FIRESTORE_EMULATOR_HOST set, emulator client is used."""
+        client, mock_app, mock_admin_client, mock_emu_client = self._run_with_mocked_firestore(
+            {'FIRESTORE_EMULATOR_HOST': '127.0.0.1:8085', 'RENDER': ''},
+            debug_flag=True,
+        )
+        self.assertEqual(client, 'emu-client')
+        mock_emu_client.assert_called_once()
+        mock_app.assert_not_called()
+        mock_admin_client.assert_not_called()
+

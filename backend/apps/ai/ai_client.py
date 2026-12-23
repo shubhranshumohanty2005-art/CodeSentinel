@@ -425,7 +425,11 @@ def get_ai_guard_status():
         "enabled": not kill,
         "daily_budget": budget,
         "daily_used": used,
-        "quota_exhausted": bool(kill or (budget > 0 and used >= budget)),
+        "quota_exhausted": bool(
+            kill
+            or (budget > 0 and used >= budget)
+            or (_ai_mock_enabled() and _mock_quota_exhausted())
+        ),
         "open_circuits": [name for name, _ in PROVIDER_NAMES if _is_circuit_open(name)],
     }
 
@@ -1487,6 +1491,25 @@ def _mock_bump_call() -> int:
             pass
     _mock_call_count += 1
     return _mock_call_count
+
+
+def get_ai_mock_call_count() -> int:
+    """Return the current mock AI call count (Redis-backed when available)."""
+    r = get_redis()
+    if r is not None:
+        try:
+            raw = r.get(_AI_MOCK_CALLS_KEY)
+            if raw is not None:
+                return int(raw)
+        except Exception:
+            pass
+    return _mock_call_count
+
+
+def _mock_quota_exhausted() -> bool:
+    """True when the local AI mock fail-after threshold has been reached."""
+    limit = _mock_fail_after()
+    return bool(limit and get_ai_mock_call_count() >= limit)
 
 
 def _mock_fail_after() -> int:

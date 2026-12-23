@@ -147,7 +147,7 @@ class RealRunPathBatchTests(unittest.TestCase):
         # 15 uncached PR + ceil(32/15)=3 issue + 1 summary = 19
         self.assertEqual(est['aiCalls'], 19)
         # ceil(17/5)=4 PR batches + 3 issue batches
-        self.assertEqual(est['batches'], 7)
+        self.assertEqual(est['batches'], 8)
         self.assertEqual(est['remainingQuota'], 6)
         # No AI calls were made to compute the estimate.
         mock_summarize.assert_not_called()

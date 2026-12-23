@@ -432,28 +432,33 @@ export function saveConsentRecord(consentData) {
 }
 
 // ── Batch Repo Health ────────────────────────────────────
-// eslint-disable no-unused-vars
-export function runBatchHealth(uid, repo_fulls, opts) {
-  const payload = withAiConsent(
-    { uid, repo_fulls },
-    { ...opts, requireCurrentVersion: opts?.requireCurrentVersion }
-  );
-  if (opts?.onProgress) {
-    return streamPost('/api/agents/repo-health/batch/run/', payload, opts);
+export function runBatchHealth(repo, opts = {}) {
+  const body = { repo };
+  if (opts?.runId) {
+    body.run_id = opts.runId;
   }
-  return apiClient.post('/api/agents/repo-health/batch/run/', payload);
+  const payload = withAiConsent(body, {
+    ...opts,
+    requireCurrentVersion: opts?.requireCurrentVersion ?? true,
+  });
+  if (opts?.onProgress) {
+    return streamPost('/agents/repo-health/batch/run/', payload, opts);
+  }
+  return apiClient.post('/agents/repo-health/batch/run/', payload);
 }
 
 export function getBatchEstimate(repo) {
-  return apiClient.get('/api/agents/repo-health/estimate/', { params: { repo } });
+  return apiClient.get('/agents/repo-health/estimate/', { params: { repo } });
 }
 
-export function getBatchRunStatus(run_id) {
-  return apiClient.get(`/api/agents/repo-health/batch/run/${run_id}/`);
+export function getBatchRunStatus(runId, repo) {
+  return apiClient.get(`/agents/repo-health/batch/run/${runId}/`, {
+    params: repo ? { repo } : undefined,
+  });
 }
 
-export function cancelBatchRun(run_id) {
-  return apiClient.post(`/api/agents/repo-health/batch/run/${run_id}/cancel/`);
+export function cancelBatchRun(runId, repo) {
+  return apiClient.post(`/agents/repo-health/batch/run/${runId}/cancel/`, repo ? { repo } : {});
 }
 
 export default apiClient;

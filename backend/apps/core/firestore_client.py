@@ -8,6 +8,7 @@ Provides helper methods for common operations on the CodeSentinel data model.
 """
 from collections import OrderedDict
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -60,6 +61,18 @@ def _get_firestore_client():
             return _firestore_client
         try:
             from apps.core.firebase_auth import _get_firebase_app
+            from apps.core.local_dev import is_production_environment
+            emulator_host = (os.getenv('FIRESTORE_EMULATOR_HOST') or '').strip()
+            if emulator_host and not is_production_environment() and getattr(settings, 'DEBUG', False):
+                # Local emulator only: avoid requiring real Google ADC credentials.
+                from google.auth.credentials import AnonymousCredentials
+                from google.cloud import firestore as gc_firestore
+                project_id = getattr(settings, 'FIREBASE_PROJECT_ID', None) or 'demo-codesentinel'
+                _firestore_client = gc_firestore.Client(
+                    project=project_id,
+                    credentials=AnonymousCredentials(),
+                )
+                return _firestore_client
             _get_firebase_app()  # Ensure Firebase is initialized
             from firebase_admin import firestore
             _firestore_client = firestore.client()

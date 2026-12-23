@@ -56,12 +56,15 @@ _PRIORITY_ISSUE_LABELS = frozenset({'bug', 'critical', 'security', 'urgent', 'p0
 def _retry_with_max_attempts(func, max_retries: int = MAX_RETRIES_PER_ITEM, *args, **kwargs):
     """Retry a function up to max_retries times with exponential backoff.
 
-    Returns the function result on success, raises the last exception on failure.
+    Pause exceptions (quota / rate limit / service unavailable) are raised
+    immediately without retrying so the run can pause right away.
     """
     last_exception: Exception | None = None
     for attempt in range(max_retries):
         try:
             return func(*args, **kwargs)
+        except (ai_client.AIRateLimitError, ai_client.AIServiceUnavailableError):
+            raise
         except Exception as exc:
             last_exception = exc
             wait_seconds = min(2.0 * (2 ** attempt), 10.0)
@@ -395,7 +398,7 @@ def build_repo_health_estimate(uid: str, repo_full: str) -> dict:
     uncached_prs = max(0, pr_count - cached_reviews)
     issue_calls = (issue_count + ISSUE_BATCH_SIZE - 1) // ISSUE_BATCH_SIZE if issue_count else 0
     ai_calls = uncached_prs + issue_calls + 1  # +1 for the summary
-    batches = ((pr_count + PR_BATCH_SIZE - 1) // PR_BATCH_SIZE if pr_count else 0) + issue_calls
+    batches = _compute_batch_totals(pr_count, issue_count)
 
     guard = ai_client.get_ai_guard_status()
     remaining_quota = max(0, int(guard.get('daily_budget', 0)) - int(guard.get('daily_used', 0)))
@@ -1138,3 +1141,490 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
         db.clear_job_status(repo_id, job_id, uid=uid)
 
     return {**report, 'id': report_id}
+
+
+def _triage_issue_batch(batch: list[dict]) -> list[dict]:
+    """Run one grouped AI triage call for up to ISSUE_BATCH_SIZE issues.
+
+    Raises pause exceptions (AIRateLimitError / AIServiceUnavailableError) so
+    the caller can pause without losing or marking the batch as completed.
+    Falls back to metadata-only summaries for non-quota errors.
+    """
+    import json
+
+    issue_descriptions = []
+    for issue in batch:
+        lbls = ', '.join(
+            lbl.get('name', '') for lbl in issue.get('labels', []) if lbl.get('name')
+        ) or 'unlabeled'
+        issue_descriptions.append(
+            f"Issue #{issue['number']}: {issue.get('title', '')} [labels: {lbls}]"
+        )
+    issues_text = '\n'.join(issue_descriptions)
+    triage_prompt = (
+        f'Triage these {len(batch)} GitHub issues. For each issue, provide '
+        'suggested labels (array), severity P0-P3, and a one-sentence reasoning. '
+        'Respond in JSON array format: [{'
+        '"issue_number": N, "suggested_labels": [...], "severity": "Px", "reasoning": "..."}, ...]. '
+        f'Issues:\n{issues_text}'
+    )
+    try:
+        triage_result = ai_client.generate(
+            triage_prompt,
+            system='You are a bug triage specialist. Be concise and accurate.',
+            charge_quota=False,
+            chain_timeout=15.0,
+        )
+        parsed = json.loads(triage_result['content'])
+        by_num = {}
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, dict) and item.get('issue_number') is not None:
+                    by_num[item['issue_number']] = item
+        summaries = []
+        for original in batch:
+            item = by_num.get(original['number'])
+            if item is not None:
+                summaries.append({
+                    'number': original['number'],
+                    'title': original.get('title', ''),
+                    'url': original.get('html_url', ''),
+                    'labels': item.get(
+                        'suggested_labels',
+                        [lbl.get('name', '') for lbl in original.get('labels', [])],
+                    ),
+                    'state': original.get('state', 'open'),
+                    'created_at': original.get('created_at', ''),
+                    'ai_triage_severity': item.get('severity', 'P3'),
+                    'ai_triage_reasoning': item.get('reasoning', ''),
+                })
+            else:
+                summaries.append({
+                    'number': original['number'],
+                    'title': original.get('title', ''),
+                    'url': original.get('html_url', ''),
+                    'labels': [lbl.get('name', '') for lbl in original.get('labels', [])],
+                    'state': original.get('state', 'open'),
+                    'created_at': original.get('created_at', ''),
+                })
+        return summaries
+    except Exception as exc:
+        if _is_pause_exception(exc):
+            raise
+        logger.warning(
+            '[RepoHealthAgent] Issue triage batch failed: %s',
+            type(exc).__name__,
+        )
+        return [
+            {
+                'number': issue['number'],
+                'title': issue.get('title', ''),
+                'url': issue.get('html_url', ''),
+                'labels': [lbl.get('name', '') for lbl in issue.get('labels', [])],
+                'state': issue.get('state', 'open'),
+                'created_at': issue.get('created_at', ''),
+            }
+            for issue in batch
+        ]
+
+
+def _compute_batch_totals(pr_count: int, issue_count: int) -> int:
+    pr_batches = (pr_count + PR_BATCH_SIZE - 1) // PR_BATCH_SIZE if pr_count else 0
+    issue_batches = (issue_count + ISSUE_BATCH_SIZE - 1) // ISSUE_BATCH_SIZE if issue_count else 0
+    return pr_batches + issue_batches + 1  # +1 for the final summary step
+
+
+def _compute_progress_percent(
+    processed_prs: int,
+    total_prs: int,
+    processed_issues: int,
+    total_issues: int,
+    summary_done: bool,
+) -> int:
+    units_total = max(1, total_prs + total_issues + 1)
+    units_done = min(total_prs, processed_prs) + min(total_issues, processed_issues) + (1 if summary_done else 0)
+    return min(100, int((units_done / units_total) * 100))
+
+
+def run_batch_step(
+    repo_full: str,
+    uid: str,
+    run_id: str,
+    run_state: dict,
+    *,
+    is_cancelled_fn=None,
+    progress_cb=None,
+) -> dict:
+    """Execute at most ONE resumable batch step for a single repository.
+
+    Order of steps:
+      1. Snapshot open PRs and issues once (saved in state so items are never skipped/repeated).
+      2. Process up to PR_BATCH_SIZE uncached PRs (reusing Redis cache + already-saved reviews).
+      3. Once all PRs are processed, triage up to ISSUE_BATCH_SIZE untriaged issues in 1 AI call.
+      4. Once all PRs & issues are processed, run 1 AI summary call and save the final report.
+    """
+    parts = repo_full.split('/')
+    if len(parts) != 2:
+        raise ValueError("repo must be in 'owner/name' format")
+    owner, repo_name = parts
+    repo_id = f'{owner}_{repo_name}'
+
+    token = db.get_github_token(uid)
+    if not token:
+        raise PermissionError('GitHub token not found for user')
+
+    state = dict(run_state or {})
+    results = dict(state.get('results') or {})
+    pr_reviews = list(results.get('prReviews') or [])
+    failed_prs = list(results.get('failedPrs') or [])
+    issue_summaries = list(results.get('issueSummaries') or [])
+    pr_queue = state.get('prQueue')
+    issue_queue = state.get('issueQueue')
+    prs_truncated = bool(state.get('prsTruncated', False))
+    issues_truncated = bool(state.get('issuesTruncated', False))
+    ai_calls_total = int(state.get('aiCallsTotal') or 0)
+    cached_pr_count = int(state.get('cachedPrs') or 0)
+    current_batch = int(state.get('currentBatch') or 0)
+    ai_calls_this_batch = 0
+
+    def _cancelled() -> bool:
+        return bool(is_cancelled_fn and is_cancelled_fn())
+
+    def _emit(pct: int, status: str, msg: str, *, p_prs: int, t_prs: int, p_issues: int, t_issues: int):
+        if progress_cb:
+            progress_cb({
+                'runId': run_id,
+                'status': status,
+                'percent': pct,
+                'message': msg,
+                'processedPrs': p_prs,
+                'totalPrs': t_prs,
+                'processedIssues': p_issues,
+                'totalIssues': t_issues,
+            })
+
+    # 1. Snapshot PRs and issues once per run.
+    if pr_queue is None or issue_queue is None:
+        fetch_deadline = time.monotonic() + 20.0
+        raw_prs, prs_truncated = gh.list_all_pull_requests(
+            token, owner, repo_name, state='open', sort='updated', direction='desc', deadline=fetch_deadline,
+        )
+        raw_issues, issues_truncated = gh.list_all_issues(
+            token, owner, repo_name, state='open', deadline=fetch_deadline,
+        )
+        ordered_prs = sorted(
+            [p for p in (raw_prs or []) if isinstance(p, dict) and p.get('number') is not None],
+            key=lambda p: str(p.get('updated_at') or p.get('created_at') or ''),
+            reverse=True,
+        )
+        pr_queue = [
+            {
+                'number': int(p['number']),
+                'title': sanitize_inline_metadata(p.get('title', ''), max_len=200),
+                'html_url': str(p.get('html_url', '') or ''),
+                'user': {'login': sanitize_inline_metadata((p.get('user') or {}).get('login', 'unknown'), max_len=100)},
+                'head': {'sha': _extract_head_sha(p)},
+                'updated_at': str(p.get('updated_at') or ''),
+                'created_at': str(p.get('created_at') or ''),
+            }
+            for p in ordered_prs
+        ]
+        filtered_issues = [
+            i for i in (raw_issues or [])
+            if isinstance(i, dict) and 'pull_request' not in i and i.get('number') is not None
+        ]
+        issue_queue = [
+            {
+                'number': int(i['number']),
+                'title': sanitize_inline_metadata(i.get('title', ''), max_len=200),
+                'html_url': str(i.get('html_url', '') or ''),
+                'labels': [{'name': sanitize_inline_metadata(lbl.get('name', ''), max_len=40)} for lbl in (i.get('labels') or []) if isinstance(lbl, dict) and lbl.get('name')],
+                'state': str(i.get('state', 'open')),
+                'created_at': str(i.get('created_at', '')),
+            }
+            for i in filtered_issues
+        ]
+        state['snapshotAt'] = datetime.now(timezone.utc).isoformat()
+
+    total_prs = len(pr_queue)
+    total_issues = len(issue_queue)
+    total_batches = _compute_batch_totals(total_prs, total_issues)
+
+    done_pr_numbers = {int(r['number']) for r in pr_reviews if isinstance(r, dict) and r.get('number') is not None}
+    failed_pr_numbers = {int(r['number']) for r in failed_prs if isinstance(r, dict) and r.get('number') is not None}
+    processed_pr_numbers = done_pr_numbers | failed_pr_numbers
+    pending_prs = [p for p in pr_queue if int(p['number']) not in processed_pr_numbers]
+
+    done_issue_numbers = {int(i['number']) for i in issue_summaries if isinstance(i, dict) and i.get('number') is not None}
+    pending_issues = [i for i in issue_queue if int(i['number']) not in done_issue_numbers]
+
+    def _build_return(
+        status: str,
+        message: str,
+        *,
+        paused: bool = False,
+        pause_reason: str | None = None,
+        report: dict | None = None,
+        summary_done: bool = False,
+    ) -> dict:
+        p_prs = len(pr_reviews) + len(failed_prs)
+        p_issues = len(issue_summaries)
+        pct = 100 if status == 'completed' else _compute_progress_percent(
+            p_prs, total_prs, p_issues, total_issues, summary_done,
+        )
+        has_more = status in ('running', 'paused')
+        return {
+            'runId': run_id,
+            'repoFullName': repo_full,
+            'repoId': repo_id,
+            'status': status,
+            'paused': paused,
+            'pauseReason': pause_reason,
+            'canContinue': status in ('running', 'paused'),
+            'hasMore': has_more,
+            'percent': pct,
+            'message': message,
+            'currentBatch': current_batch,
+            'totalBatches': total_batches,
+            'processedPrs': p_prs,
+            'totalPrs': total_prs,
+            'processedIssues': p_issues,
+            'totalIssues': total_issues,
+            'cachedPrs': cached_pr_count,
+            'failedPrs': len(failed_prs),
+            'aiCallsThisBatch': ai_calls_this_batch,
+            'aiCallsTotal': ai_calls_total,
+            'report': report,
+            'error': None,
+            'stateUpdates': {
+                'snapshotAt': state.get('snapshotAt') or datetime.now(timezone.utc).isoformat(),
+                'status': status,
+                'prQueue': pr_queue,
+                'issueQueue': issue_queue,
+                'prsTruncated': prs_truncated,
+                'issuesTruncated': issues_truncated,
+                'totalPrs': total_prs,
+                'totalIssues': total_issues,
+                'processedPrs': p_prs,
+                'processedIssues': p_issues,
+                'cachedPrs': cached_pr_count,
+                'currentBatch': current_batch,
+                'totalBatches': total_batches,
+                'aiCallsTotal': ai_calls_total,
+                'paused': paused,
+                'pauseReason': pause_reason,
+                'results': {
+                    'prReviews': pr_reviews,
+                    'failedPrs': failed_prs,
+                    'issueSummaries': issue_summaries,
+                },
+                **({'report': report} if report is not None else {}),
+            },
+        }
+
+    if _cancelled():
+        return _build_return('cancelled', 'Batch cancelled by user.')
+
+    # 2. Next PR batch (up to PR_BATCH_SIZE uncached AI reviews, skipping already reviewed PRs).
+    if pending_prs:
+        batch_prs_attempted = 0
+        for pr in pending_prs:
+            if batch_prs_attempted >= PR_BATCH_SIZE:
+                break
+            if _cancelled():
+                return _build_return('cancelled', 'Batch cancelled by user.')
+
+            pr_number = int(pr['number'])
+            head_sha = _extract_head_sha(pr)
+            cached = get_cached_pr_review(repo_full, pr_number, head_sha) if head_sha else None
+            if cached is not None:
+                pr_reviews.append(cached)
+                cached_pr_count += 1
+                continue
+
+            _emit(
+                _compute_progress_percent(len(pr_reviews) + len(failed_prs), total_prs, len(issue_summaries), total_issues, False),
+                'running',
+                f'Reviewing PR #{pr_number} ({len(pr_reviews) + len(failed_prs) + 1}/{total_prs})...',
+                p_prs=len(pr_reviews) + len(failed_prs),
+                t_prs=total_prs,
+                p_issues=len(issue_summaries),
+                t_issues=total_issues,
+            )
+
+            try:
+                ok, entry = _review_single_pr(token, owner, repo_name, pr, chain_timeout=15.0)
+            except Exception as exc:
+                if _is_pause_exception(exc):
+                    return _build_return(
+                        'paused',
+                        _PAUSE_MESSAGE,
+                        paused=True,
+                        pause_reason=_PAUSE_MESSAGE,
+                    )
+                raise
+
+            if ok:
+                pr_reviews.append(entry)
+                ai_calls_this_batch += 1
+                ai_calls_total += 1
+                batch_prs_attempted += 1
+            elif entry.get('code') in _PAUSE_ERROR_CODES:
+                return _build_return(
+                    'paused',
+                    _PAUSE_MESSAGE,
+                    paused=True,
+                    pause_reason=_PAUSE_MESSAGE,
+                )
+            else:
+                failed_prs.append(entry)
+                ai_calls_this_batch += 1
+                ai_calls_total += 1
+                batch_prs_attempted += 1
+
+        current_batch += 1
+        p_prs = len(pr_reviews) + len(failed_prs)
+        msg = f'Reviewed {p_prs} of {total_prs} PRs (batch {current_batch}/{total_batches}).'
+        _emit(
+            _compute_progress_percent(p_prs, total_prs, len(issue_summaries), total_issues, False),
+            'running', msg, p_prs=p_prs, t_prs=total_prs, p_issues=len(issue_summaries), t_issues=total_issues,
+        )
+        return _build_return('running', msg)
+
+    # 3. Next Issue batch (up to ISSUE_BATCH_SIZE in 1 grouped AI call).
+    if pending_issues:
+        if _cancelled():
+            return _build_return('cancelled', 'Batch cancelled by user.')
+        batch = pending_issues[:ISSUE_BATCH_SIZE]
+        _emit(
+            _compute_progress_percent(len(pr_reviews) + len(failed_prs), total_prs, len(issue_summaries), total_issues, False),
+            'running',
+            f'Triaging issues {len(issue_summaries) + 1}-{len(issue_summaries) + len(batch)} of {total_issues}...',
+            p_prs=len(pr_reviews) + len(failed_prs),
+            t_prs=total_prs,
+            p_issues=len(issue_summaries),
+            t_issues=total_issues,
+        )
+        try:
+            batch_summaries = _triage_issue_batch(batch)
+        except Exception as exc:
+            if _is_pause_exception(exc):
+                return _build_return(
+                    'paused',
+                    _PAUSE_MESSAGE,
+                    paused=True,
+                    pause_reason=_PAUSE_MESSAGE,
+                )
+            raise
+        issue_summaries.extend(batch_summaries)
+        ai_calls_this_batch += 1
+        ai_calls_total += 1
+        current_batch += 1
+        p_issues = len(issue_summaries)
+        msg = f'Triaged {p_issues} of {total_issues} issues (batch {current_batch}/{total_batches}).'
+        _emit(
+            _compute_progress_percent(len(pr_reviews) + len(failed_prs), total_prs, p_issues, total_issues, False),
+            'running', msg, p_prs=len(pr_reviews) + len(failed_prs), t_prs=total_prs, p_issues=p_issues, t_issues=total_issues,
+        )
+        return _build_return('running', msg)
+
+    # 4. Final summary batch (1 AI call).
+    if _cancelled():
+        return _build_return('cancelled', 'Batch cancelled by user.')
+
+    unreviewed_pr_count = max(0, total_prs - len(pr_reviews) - len(failed_prs))
+    selection_note = (
+        f'Reviewed all {total_prs} open PR(s) in batches of {PR_BATCH_SIZE}.'
+        if total_prs > 0
+        else 'No open PRs found.'
+    )
+    summary_prompt = build_compact_summary_prompt(
+        repo_full,
+        pr_reviews,
+        failed_prs,
+        issue_summaries,
+        max_chars=_get_max_summary_prompt_chars(),
+        total_open_prs=total_prs,
+        unreviewed_pr_count=unreviewed_pr_count,
+        total_open_issues=total_issues,
+        selection_note=selection_note,
+        prs_truncated=prs_truncated,
+        issues_truncated=issues_truncated,
+    )
+    try:
+        health_result = ai_client.generate(
+            summary_prompt,
+            system=_SUMMARY_SYSTEM_PROMPT,
+            uid=uid,
+            charge_quota=False,
+            chain_timeout=25.0,
+        )
+        ai_calls_this_batch += 1
+        ai_calls_total += 1
+        health_summary = health_result['content']
+        summary_provider = health_result['provider']
+        summary_fallback = False
+        summary_error = None
+        summary_error_code = None
+    except Exception as exc:
+        if _is_pause_exception(exc):
+            return _build_return(
+                'paused',
+                _PAUSE_MESSAGE,
+                paused=True,
+                pause_reason=_PAUSE_MESSAGE,
+            )
+        summary_error, summary_error_code = _map_summary_error(exc)
+        health_summary = build_fallback_summary(
+            repo_full,
+            pr_reviews,
+            failed_prs,
+            issue_summaries,
+            reason=summary_error,
+            total_open_prs=total_prs,
+            unreviewed_pr_count=unreviewed_pr_count,
+            total_open_issues=total_issues,
+            prs_truncated=prs_truncated,
+            issues_truncated=issues_truncated,
+        )
+        summary_provider = FALLBACK_PROVIDER_NAME
+        summary_fallback = True
+
+    record_ai_call(uid=uid)
+    now = datetime.now(timezone.utc)
+    report_id = f"health_{now.strftime('%Y%m%d_%H%M%S')}"
+    report = {
+        'id': report_id,
+        'repoFullName': repo_full,
+        'healthSummary': health_summary,
+        'prReviews': pr_reviews,
+        'failedPRs': failed_prs,
+        'issueSummaries': issue_summaries,
+        'openPRCount': len(pr_reviews),
+        'totalOpenPRs': total_prs,
+        'unreviewedPRCount': unreviewed_pr_count,
+        'prsTruncated': bool(prs_truncated),
+        'prSelectionMethod': 'all_open_batched',
+        'prSelectionNote': selection_note,
+        'failedPRCount': len(failed_prs),
+        'cachedPRCount': cached_pr_count,
+        'openIssueCount': total_issues,
+        'totalOpenIssues': total_issues,
+        'issuesTruncated': bool(issues_truncated),
+        'aiProvider': summary_provider,
+        'summaryFallback': summary_fallback,
+        'summaryError': summary_error,
+        'summaryErrorCode': summary_error_code,
+        'paused': False,
+        'pauseReason': None,
+        'generatedAt': now.isoformat(),
+    }
+    db.save_health_report(repo_id, report_id, report, uid=uid)
+    current_batch = max(current_batch + 1, total_batches)
+    msg = f'Complete! Reviewed {len(pr_reviews)}/{total_prs} PRs and triaged {len(issue_summaries)}/{total_issues} issues.'
+    _emit(
+        100, 'completed', msg,
+        p_prs=len(pr_reviews) + len(failed_prs), t_prs=total_prs,
+        p_issues=len(issue_summaries), t_issues=total_issues,
+    )
+    return _build_return('completed', msg, report=report, summary_done=True)

@@ -34,11 +34,9 @@ from apps.core.view_helpers import (
 from . import repo_health_agent, batch_agent
 from .batch_state import (
     STATUS_CANCELLED,
-    create_run_state,
     get_run_state,
+    resolve_repo_id_for_run,
     update_run_state,
-    acquire_run_lock,
-    release_run_lock,
 )
 
 
@@ -48,13 +46,18 @@ _INTERNAL_ERROR_PAYLOAD = {'error': 'An internal server error occurred.', 'code'
 
 _RUN_ALLOWED_FIELDS = frozenset({
     'repo',
-    'repos',
-    'total_prs',
-    'total_issues',
     'ai_consent',
     'ai_consent_version',
     'ai_consent_at',
     'summary_only',
+})
+
+_BATCH_RUN_ALLOWED_FIELDS = frozenset({
+    'repo',
+    'run_id',
+    'ai_consent',
+    'ai_consent_version',
+    'ai_consent_at',
 })
 
 
@@ -196,9 +199,8 @@ def run_health_agent_view(request):
 def batch_run_health_agent_view(request):
     """
     POST /api/agents/repo-health/batch/run/
-    Body: { "repos": ["owner/name1", "owner/name2"], "ai_consent": true, "ai_consent_version": "2026-12-23" }
-    Starts a batch health check across multiple repositories.
-    Returns a run_id that can be used to check progress via GET.
+    Body: { "repo": "owner/name", "run_id": "<optional>", "ai_consent": true, "ai_consent_version": "..." }
+    Runs or continues one resumable batch step for a single repository.
     """
     try:
         uid = getattr(request, 'user_id', None)
@@ -210,10 +212,16 @@ def batch_run_health_agent_view(request):
             return rl_result.error_response
 
         try:
-            data = reject_unknown_fields(request.data, _RUN_ALLOWED_FIELDS, allow_empty=False)
+            data = reject_unknown_fields(request.data, _BATCH_RUN_ALLOWED_FIELDS, allow_empty=False)
             require_ai_consent(data, require_current_version=True)
-            if 'summary_only' in data and not isinstance(data['summary_only'], bool):
-                raise InputValidationError('summary_only must be a boolean')
+            owner, repo_name, _ = parse_repo_full_name(data.get('repo', ''))
+            raw_run_id = data.get('run_id')
+            if raw_run_id is not None:
+                if not isinstance(raw_run_id, str) or not raw_run_id.strip():
+                    raise InputValidationError('run_id must be a non-empty string')
+                run_id = raw_run_id.strip()
+            else:
+                run_id = None
         except ConsentRequiredError as exc:
             response = safe_error_response(
                 exc,
@@ -250,106 +258,77 @@ def batch_run_health_agent_view(request):
             apply_rate_limit_headers(response, rl_result)
             return response
 
-        repo_fulls = data.get('repos', [])
-        if not repo_fulls:
-            response = Response(
-                {'error': 'At least one repository is required in "repos" list.'},
-                status=400,
-            )
-            apply_rate_limit_headers(response, rl_result)
-            return response
+        clean_full = f'{owner}/{repo_name}'
 
-        # Use first repo as lock scope
-        first_repo_full = repo_fulls[0]
-        try:
-            first_owner, first_repo_name, first_repo_id = parse_repo_full_name(first_repo_full)
-        except InputValidationError as exc:
-            response = safe_error_response(
-                exc,
-                request=request,
-                code='INVALID_INPUT',
-                default_message='Invalid repository name or request payload.',
-                status_code=400,
-                context='batch_run_health_agent',
-            )
-            apply_rate_limit_headers(response, rl_result)
-            return response
-
-        run_id = create_run_state(
-            uid=uid,
-            repo_id=first_repo_id,
-            repo_full_name=first_repo_full,
-            total_prs=data.get('total_prs', 0),
-            total_issues=data.get('total_issues', 0),
-        )
-        if not run_id:
-            response = Response(
-                {'error': 'Failed to create batch run state.'},
-                status=500,
-            )
-            apply_rate_limit_headers(response, rl_result)
-            return response
-
-        # If SSE streaming is requested, use streaming response
         if wants_stream(request):
             def _worker(emit):
                 try:
-                    result = batch_agent.run_batch_health(
+                    result = batch_agent.run_batch_step(
                         uid=uid,
-                        repo_fulls=repo_fulls,
+                        repo_full=clean_full,
                         run_id=run_id,
-                        progress_cb=lambda run_id, uid, pct, st, msg: emit('progress', {
-                            'run_id': run_id, 'status': st, 'percent': pct, 'message': msg,
-                        }),
+                        progress_cb=lambda payload: emit('progress', payload),
                     )
-                    # Final result emit
-                    emit('result', {'run_id': run_id, 'status': result.get('status'), 'data': result}, uid=uid)
+                    if result.get('status') == 'lock_contended':
+                        emit('error', {
+                            'error': result.get('error') or 'Batch run is already in progress.',
+                            'code': 'RUN_LOCK_CONTENDED',
+                            'status_code': 409,
+                            'runId': result.get('runId'),
+                        })
+                        return
+                    emit('result', result)
+                except LookupError:
+                    emit('error', {
+                        'error': 'Batch run not found.',
+                        'code': 'BATCH_RUN_NOT_FOUND',
+                        'status_code': 404,
+                    })
                 except Exception as exc:
-                    logger.error('Batch health SSE failed: %s', type(exc).__name__, exc_info=True)
-                    emit('error', {'error': str(exc), 'run_id': run_id}, uid=uid)
+                    req_id = get_request_id(request)
+                    logger.error(
+                        'Batch health SSE failed (type=%s, request_id=%s)',
+                        type(exc).__name__, req_id,
+                    )
+                    emit('error', {
+                        'error': 'Batch health check failed.',
+                        'code': 'INTERNAL_ERROR',
+                        'status_code': 500,
+                        'request_id': req_id,
+                    })
 
             response = sse_job_response(_worker, uid=uid)
             apply_rate_limit_headers(response, rl_result)
             return response
 
-        # Non-streaming: acquire lock and run batch
-        holder_id = f'{uid}:batch_{uuid.uuid4().hex[:8]}'
-        if not acquire_run_lock(
-            uid, first_repo_id, run_id, holder_id,
-        ):
+        try:
+            result = batch_agent.run_batch_step(
+                uid=uid,
+                repo_full=clean_full,
+                run_id=run_id,
+            )
+        except LookupError:
+            response = Response({'error': 'Batch run not found.', 'code': 'BATCH_RUN_NOT_FOUND'}, status=404)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+        except RuntimeError:
             response = Response(
-                {'error': 'Batch run is already in progress.'},
-                status=409,
+                {'error': 'Failed to create batch run state.', 'code': 'RUN_STATE_UNAVAILABLE'},
+                status=500,
             )
             apply_rate_limit_headers(response, rl_result)
             return response
-
-        try:
-            result = batch_agent.run_batch_health(
-                uid=uid,
-                repo_fulls=repo_fulls,
-                run_id=run_id,
-                progress_cb=lambda run_id, uid, pct, st, msg: None,  # progress handled via SSE or polling,
-            )
-            # Release lock
-            release_run_lock(uid, first_repo_id, run_id, holder_id)
         except Exception as exc:
-            release_run_lock(uid, first_repo_id, run_id, holder_id)
             resp = sanitize_domain_response(
                 handle_domain_exception(exc, uid=uid, context='batch_run_health_agent', request=request)
             )
             apply_rate_limit_headers(resp, rl_result)
             return resp
 
-        response = Response({
-            'runId': run_id,
-            'status': result.get('status'),
-            'totalRepos': result.get('totalRepos', len(repo_fulls)),
-            'completedRepos': result.get('completedRepos', 0),
-            'totalPrs': result.get('totalPrs', 0),
-            'totalIssues': result.get('totalIssues', 0),
-            'results': result.get('results', {}),
-        })
+        status_code = 409 if result.get('status') == 'lock_contended' else 200
+        if status_code == 409:
+            result['code'] = 'RUN_LOCK_CONTENDED'
+        response = Response(result, status=status_code)
         apply_rate_limit_headers(response, rl_result)
         return response
     except Exception:
@@ -357,10 +336,20 @@ def batch_run_health_agent_view(request):
         return Response(_INTERNAL_ERROR_PAYLOAD, status=500)
 
 
+def _resolve_batch_repo_id(request, uid: str, run_id: str) -> str | None:
+    raw_repo = request.query_params.get('repo') or (
+        request.data.get('repo') if isinstance(getattr(request, 'data', None), dict) else None
+    )
+    if raw_repo:
+        _, _, repo_id = parse_repo_full_name(str(raw_repo))
+        return repo_id
+    return resolve_repo_id_for_run(uid, run_id)
+
+
 @api_view(['GET'])
 def batch_run_status_view(request, run_id):
     """
-    GET /api/agents/repo-health/batch/run/<run_id>/
+    GET /api/agents/repo-health/batch/run/<run_id>/?repo=owner/name
     Returns the current status of a batch run.
     """
     try:
@@ -372,23 +361,24 @@ def batch_run_status_view(request, run_id):
         if not rl_result.allowed:
             return rl_result.error_response
 
-        run_state = get_run_state(uid, '', run_id)
-        if not run_state:
-            response = Response({'error': 'Batch run not found'}, status=404)
+        try:
+            repo_id = _resolve_batch_repo_id(request, uid, run_id)
+        except InputValidationError as exc:
+            response = safe_error_response(
+                exc, request=request, code='INVALID_INPUT',
+                default_message='Invalid repository name.', status_code=400,
+                context='batch_run_status',
+            )
             apply_rate_limit_headers(response, rl_result)
             return response
 
-        response_data = {
-            'runId': run_state.get('runId'),
-            'status': run_state.get('status'),
-            'expireAt': run_state.get('expireAt'),
-            'processedRepos': run_state.get('processedRepos', 0),
-            'totalRepos': run_state.get('totalRepos', 0),
-            'totalPrs': run_state.get('totalPrs', 0),
-            'totalIssues': run_state.get('totalIssues', 0),
-            'error': run_state.get('error'),
-        }
-        response = Response(response_data)
+        run_state = get_run_state(uid, repo_id, run_id) if repo_id else None
+        if not run_state:
+            response = Response({'error': 'Batch run not found', 'code': 'BATCH_RUN_NOT_FOUND'}, status=404)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        response = Response(batch_agent._format_status_response(run_state))
         apply_rate_limit_headers(response, rl_result)
         return response
     except Exception:
@@ -400,7 +390,8 @@ def batch_run_status_view(request, run_id):
 def batch_run_cancel_view(request, run_id):
     """
     POST /api/agents/repo-health/batch/run/<run_id>/cancel/
-    Cancels a running batch run.
+    Body (optional): { "repo": "owner/name" }
+    Cancels a running or paused batch run.
     """
     try:
         uid = getattr(request, 'user_id', None)
@@ -411,10 +402,33 @@ def batch_run_cancel_view(request, run_id):
         if not rl_result.allowed:
             return rl_result.error_response
 
-        # Mark the run state as cancelled
+        try:
+            repo_id = _resolve_batch_repo_id(request, uid, run_id)
+        except InputValidationError as exc:
+            response = safe_error_response(
+                exc, request=request, code='INVALID_INPUT',
+                default_message='Invalid repository name.', status_code=400,
+                context='batch_run_cancel',
+            )
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        if not repo_id:
+            response = Response({'error': 'Batch run not found', 'code': 'BATCH_RUN_NOT_FOUND'}, status=404)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
+        run_state = get_run_state(uid, repo_id, run_id)
+        if not run_state:
+            response = Response({'error': 'Batch run not found', 'code': 'BATCH_RUN_NOT_FOUND'}, status=404)
+            apply_rate_limit_headers(response, rl_result)
+            return response
+
         success = update_run_state(
-            uid, '', run_id, {
+            uid, repo_id, run_id, {
                 'status': STATUS_CANCELLED,
+                'paused': False,
+                'message': 'Batch run cancelled by user.',
                 'error': 'Batch run cancelled by user',
             },
         )
@@ -423,16 +437,8 @@ def batch_run_cancel_view(request, run_id):
             apply_rate_limit_headers(response, rl_result)
             return response
 
-        # Try to release the lock if held
-        # We need a repo_id - use the first repo from the run state
-        run_state = get_run_state(uid, '', run_id)
-        if run_state:
-            repo_id = run_state.get('repoId', '')
-            holder_id = run_state.get('lockHeldBy', '')
-            if holder_id:
-                release_run_lock(uid, repo_id, run_id, holder_id)
-
-        response = Response({'status': 'cancelled'})
+        updated = get_run_state(uid, repo_id, run_id) or {**run_state, 'status': STATUS_CANCELLED}
+        response = Response(batch_agent._format_status_response(updated))
         apply_rate_limit_headers(response, rl_result)
         return response
     except Exception:
@@ -483,6 +489,7 @@ def repo_health_estimate_view(request):
             return response
 
         response = Response(estimate)
+        response['Cache-Control'] = 'no-store'
         apply_rate_limit_headers(response, rl_result)
         return response
     except Exception:

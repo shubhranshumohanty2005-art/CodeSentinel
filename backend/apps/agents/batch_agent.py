@@ -4,154 +4,177 @@
 """
 Batch processing orchestration for the Repo Health Agent.
 
-Processes ONE selected repository sequentially with per-repo rate limiting,
-distributed locking via Redis + Firestore run state, limited retries, and
-progress tracking. Each repo health check delegates to the existing
-repo_health_agent.run() which handles PR batches (5 per batch) and issue
-batches (15 per AI call) internally.
+Processes ONE selected repository in resumable single-batch steps with a
+distributed Redis lock, Firestore run state persistence, cancellation checks,
+and quota-pause / resume support.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
+import uuid
 
 from . import repo_health_agent
 from .batch_state import (
     DEFAULT_ISSUE_BATCH_SIZE,
     DEFAULT_MAX_RETRIES,
     DEFAULT_PR_BATCH_SIZE,
+    STATUS_CANCELLED,
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    STATUS_PAUSED,
+    STATUS_RUNNING,
     acquire_run_lock,
+    create_run_state,
+    get_run_state,
     release_run_lock,
+    update_run_state,
 )
 
 logger = logging.getLogger(__name__)
 
 # Batch processing constants
-PR_BATCH_SIZE = DEFAULT_PR_BATCH_SIZE   # 5 PRs per batch (per repo)
-ISSUE_BATCH_SIZE = DEFAULT_ISSUE_BATCH_SIZE  # 15 issues per AI call (per repo)
-MAX_RETRIES_PER_ITEM = DEFAULT_MAX_RETRIES  # 3 retries per failed item
+PR_BATCH_SIZE = DEFAULT_PR_BATCH_SIZE        # 5 PRs per batch
+ISSUE_BATCH_SIZE = DEFAULT_ISSUE_BATCH_SIZE  # 15 issues per AI call
+MAX_RETRIES_PER_ITEM = DEFAULT_MAX_RETRIES   # 3 retries per transient failure
 
 # Route-throttle safety: minimum seconds between repo health checks
 MIN_SECONDS_BETWEEN_REPOS = 2.0
 
 
-def run_batch_health(uid, repo_fulls, run_id=None, progress_cb=None):
-    """Run batch health check for a single selected repo only.
+def _format_status_response(run_state: dict) -> dict:
+    status = str(run_state.get('status') or 'queued')
+    total_prs = int(run_state.get('totalPrs') or 0)
+    total_issues = int(run_state.get('totalIssues') or 0)
+    processed_prs = int(run_state.get('processedPrs') or 0)
+    processed_issues = int(run_state.get('processedIssues') or 0)
+    total_batches = int(run_state.get('totalBatches') or 0)
+    current_batch = int(run_state.get('currentBatch') or 0)
+    results = run_state.get('results') or {}
+    failed_list = results.get('failedPrs') if isinstance(results, dict) else []
+    units_total = max(1, total_prs + total_issues + 1)
+    summary_done = status == STATUS_COMPLETED
+    units_done = min(total_prs, processed_prs) + min(total_issues, processed_issues) + (1 if summary_done else 0)
+    percent = 100 if status == STATUS_COMPLETED else min(99, int((units_done / units_total) * 100))
+    return {
+        'runId': run_state.get('runId'),
+        'repoFullName': run_state.get('repoFullName'),
+        'status': status,
+        'paused': status == STATUS_PAUSED,
+        'pauseReason': run_state.get('pauseReason'),
+        'canContinue': status in (STATUS_RUNNING, STATUS_PAUSED, 'queued'),
+        'hasMore': status in (STATUS_RUNNING, STATUS_PAUSED, 'queued'),
+        'percent': percent,
+        'message': run_state.get('message') or '',
+        'currentBatch': current_batch,
+        'totalBatches': total_batches,
+        'processedPrs': processed_prs,
+        'totalPrs': total_prs,
+        'processedIssues': processed_issues,
+        'totalIssues': total_issues,
+        'cachedPrs': int(run_state.get('cachedPrs') or 0),
+        'failedPrs': len(failed_list) if isinstance(failed_list, list) else 0,
+        'aiCallsThisBatch': 0,
+        'aiCallsTotal': int(run_state.get('aiCallsTotal') or 0),
+        'report': run_state.get('report'),
+        'error': run_state.get('error'),
+    }
 
-    Processes the repo sequentially. No cross-repo parallelism. ``run_id``
-    identifies the Firestore run state document; it defaults to ``batch_<uid>``.
-    """
-    if not repo_fulls:
-        return {'status': 'cancelled', 'completedRepos': 0, 'totalRepos': 0,
-                'totalPrs': 0, 'totalIssues': 0, 'results': {}, 'repoResults': []}
 
-    run_id = run_id or f'batch_{uid}'
+def run_batch_step(uid: str, repo_full: str, run_id: str | None = None, progress_cb=None) -> dict:
+    """Run or continue a single resumable batch step for one selected repository."""
+    parts = str(repo_full or '').split('/')
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(f'Invalid repo format: {repo_full}')
+    owner, repo_name = parts
+    repo_id = f'{owner}_{repo_name}'
 
-    # Only process the first selected repo - no cross-repo batching
-    first_repo = repo_fulls[0]
-    first_parts = first_repo.split('/')
-    if len(first_parts) != 2:
-        raise ValueError(f"Invalid repo format: {first_repo}")
-
-    owner, repo_name = first_parts
-    repo_id = f"{owner}_{repo_name}"
-
-    # Acquire distributed lock for this single repo
-    lock_held = acquire_run_lock(uid, repo_id, run_id, 'batch_agent')
-    if not lock_held:
-        return {'status': 'lock_contended', 'completedRepos': 0, 'totalRepos': 1,
-                'totalPrs': 0, 'totalIssues': 0, 'results': {}, 'repoResults': []}
-
-    from apps.core.firestore_client import _get_firestore_client
-
-    db = None
-    try:
-        db = _get_firestore_client()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        if db:
-            ref = db.collection('users').document(uid).collection('repo_data').document(repo_id)\
-                .collection('run_states').document(run_id)
-            ref.set({
-                'runId': run_id,
-                'repoId': repo_id,
-                'repoFullName': first_repo,
-                'status': 'running',
-                'snapshotAt': '',
-                'totalPrs': 0,
-                'totalIssues': 0,
-                'processedPrs': 0,
-                'processedIssues': 0,
-                'currentBatch': 0,
-                'prBatchSize': PR_BATCH_SIZE,
-                'issueBatchSize': ISSUE_BATCH_SIZE,
-                'results': {'prReviews': [], 'failedPrs': [], 'issueSummaries': []},
-                'lockExpiresAt': None,
-                'lockHeldBy': 'batch_agent',
-                'retryCount': 0,
-                'maxRetries': MAX_RETRIES_PER_ITEM,
-                'createdAt': now_iso,
-                'updatedAt': now_iso,
-                'expireAt': now_iso,
-                'error': None,
-            })
-
-        # Run the health agent for this single repo
-        result = repo_health_agent.run(
-            repo_full=first_repo,
+    if run_id:
+        run_state = get_run_state(uid, repo_id, run_id)
+        if not run_state:
+            raise LookupError('Batch run not found.')
+        if run_state.get('status') in (STATUS_COMPLETED, STATUS_CANCELLED):
+            return _format_status_response(run_state)
+    else:
+        run_state = create_run_state(
             uid=uid,
-            job_id=run_id,
+            repo_id=repo_id,
+            repo_full_name=repo_full,
+            total_prs=0,
+            total_issues=0,
+            pr_batch_size=PR_BATCH_SIZE,
+            issue_batch_size=ISSUE_BATCH_SIZE,
+            max_retries=MAX_RETRIES_PER_ITEM,
+        )
+        if not run_state:
+            raise RuntimeError('Failed to create batch run state.')
+        run_id = run_state['runId']
+
+    # Lock key is scoped per uid + repo so two tabs cannot execute the same repo concurrently.
+    holder_id = f'{uid}:{uuid.uuid4().hex[:8]}'
+    lock_scope = f'active_{uid}'
+    if not acquire_run_lock(uid, repo_id, run_id, holder_id, lock_scope=lock_scope):
+        return {
+            **_format_status_response(run_state),
+            'status': 'lock_contended',
+            'canContinue': True,
+            'hasMore': False,
+            'message': 'Another tab or request is already processing this repository.',
+            'error': 'Batch run is already in progress for this repository.',
+        }
+
+    try:
+        # Re-read state under the lock so a concurrent tab's updates or cancel are never lost.
+        latest_state = get_run_state(uid, repo_id, run_id) or run_state
+        if latest_state.get('status') == STATUS_CANCELLED:
+            return _format_status_response(latest_state)
+        if latest_state.get('status') == STATUS_COMPLETED:
+            return _format_status_response(latest_state)
+
+        update_run_state(uid, repo_id, run_id, {'status': STATUS_RUNNING, 'lockHeldBy': holder_id})
+
+        def _is_cancelled() -> bool:
+            current = get_run_state(uid, repo_id, run_id)
+            return bool(current and current.get('status') == STATUS_CANCELLED)
+
+        step = repo_health_agent.run_batch_step(
+            repo_full=repo_full,
+            uid=uid,
+            run_id=run_id,
+            run_state=latest_state,
+            is_cancelled_fn=_is_cancelled,
             progress_cb=progress_cb,
         )
 
-        # Quota/rate limit pauses the run instead of failing it; the remaining
-        # items resume on Continue.
-        paused = bool(result.get('paused'))
-        final_status = 'paused' if paused else 'completed'
+        # Preserve cancellation if the user cancelled right as the batch finished.
+        if _is_cancelled():
+            final_updates = dict(step.get('stateUpdates') or {})
+            final_updates['status'] = STATUS_CANCELLED
+            final_updates['message'] = 'Batch cancelled by user.'
+            final_updates['paused'] = False
+            final_updates['lockHeldBy'] = None
+            update_run_state(uid, repo_id, run_id, final_updates)
+            step['status'] = STATUS_CANCELLED
+            step['hasMore'] = False
+            step['canContinue'] = False
+            step['paused'] = False
+            step['message'] = 'Batch cancelled by user.'
+        else:
+            final_updates = dict(step.get('stateUpdates') or {})
+            final_updates['message'] = step.get('message') or ''
+            final_updates['lockHeldBy'] = None
+            update_run_state(uid, repo_id, run_id, final_updates)
 
-        # Update run state (paused keeps expireAt as-is so it is not reaped early)
-        if db:
-            ref = db.collection('users').document(uid).collection('repo_data').document(repo_id)\
-                .collection('run_states').document(run_id)
-            update_fields = {
-                'status': final_status,
-                'updatedAt': datetime.now(timezone.utc).isoformat(),
-            }
-            if not paused:
-                update_fields['expireAt'] = datetime.now(timezone.utc).isoformat()
-            ref.update(update_fields)
-
-        return {
-            'status': final_status,
-            'paused': paused,
-            'pauseReason': result.get('pauseReason'),
-            'completedRepos': 1,
-            'totalRepos': 1,
-            'totalPrs': result.get('totalPrs', 0),
-            'totalIssues': result.get('totalIssues', 0),
-            'results': result.get('results', {}),
-            'repoResults': [{'repoFullName': first_repo, 'status': final_status, 'reportId': run_id}],
-        }
-
+        step.pop('stateUpdates', None)
+        step.pop('repoId', None)
+        return step
     except Exception as exc:
-        # Update run state with failure
-        if db:
-            ref = db.collection('users').document(uid).collection('repo_data').document(repo_id)\
-                .collection('run_states').document(run_id)
-            ref.update({
-                'status': 'failed',
-                'error': str(exc),
-                'updatedAt': datetime.now(timezone.utc).isoformat(),
-                'expireAt': datetime.now(timezone.utc).isoformat(),
-            })
-        return {
-            'status': 'failed',
-            'completedRepos': 0,
-            'totalRepos': 1,
-            'totalPrs': 0,
-            'totalIssues': 0,
-            'results': {},
-            'repoResults': [{'repoFullName': first_repo, 'status': 'failed', 'error': str(exc)}],
-        }
+        logger.error('Batch step failed for run %s (%s)', run_id, type(exc).__name__)
+        update_run_state(uid, repo_id, run_id, {
+            'status': STATUS_FAILED,
+            'error': 'Batch health check failed.',
+            'lockHeldBy': None,
+        })
+        raise
     finally:
-        release_run_lock(uid, repo_id, run_id, 'batch_agent')
+        release_run_lock(uid, repo_id, run_id, holder_id, lock_scope=lock_scope)

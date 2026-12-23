@@ -166,19 +166,35 @@ test('Dashboard.jsx wires summaryOnly option safely without leaking SyntheticEve
   assert.doesNotMatch(dashboardSrc, /onRetry=\{handleRunHealth\}/);
 });
 
-test('Dashboard.jsx calls batch run/status/cancel and resumes after refresh', () => {
+test('Dashboard.jsx calls batch estimate/run/status/cancel and resumes after refresh', () => {
   const dashboardSrc = fs.readFileSync(new URL('../pages/Dashboard.jsx', import.meta.url), 'utf8');
+  const clientSrc = fs.readFileSync(new URL('../api/client.js', import.meta.url), 'utf8');
+  // Client uses single-repo contract matching backend (no double /api prefix).
+  assert.doesNotMatch(clientSrc, /\/api\/agents\/repo-health\//);
+  assert.match(clientSrc, /export function runBatchHealth\(repo,\s*opts\s*=\s*\{\}\)/);
+  assert.match(clientSrc, /const body = \{ repo \};/);
+  assert.match(clientSrc, /body\.run_id = opts\.runId;/);
+  assert.doesNotMatch(clientSrc, /repo_fulls/);
   // Real API calls wired.
+  assert.match(dashboardSrc, /await getBatchEstimate\(/);
   assert.match(dashboardSrc, /await runBatchHealth\(/);
-  assert.match(dashboardSrc, /await getBatchRunStatus\(batchRunId\)/);
-  assert.match(dashboardSrc, /cancelBatchRun\(batchRunId\)/);
-  // Start control exists (not just cancel).
-  assert.match(dashboardSrc, /onClick=\{handleRunBatchHealth\}/);
+  assert.match(dashboardSrc, /await getBatchRunStatus\(/);
+  assert.match(dashboardSrc, /cancelBatchRun\(/);
+  // Start / Confirm / Continue / Cancel controls exist.
+  assert.match(dashboardSrc, /handleRequestBatchEstimate/);
+  assert.match(dashboardSrc, /handleConfirmStartBatch/);
+  assert.match(dashboardSrc, /handleContinueBatch/);
+  assert.match(dashboardSrc, /handleCancelBatch/);
   // Resume after a page refresh via persisted run id.
   assert.match(dashboardSrc, /BATCH_RUN_STORAGE_KEY/);
   assert.match(dashboardSrc, /localStorage\.getItem\(BATCH_RUN_STORAGE_KEY\)/);
   assert.match(dashboardSrc, /persistBatchRun\(/);
   assert.match(dashboardSrc, /clearPersistedBatchRun\(\)/);
+  // Automatic 429 retry is strictly bounded and halted on Cancel.
+  assert.match(dashboardSrc, /const MAX_AUTO_429_RETRIES = 3;/);
+  assert.match(dashboardSrc, /nextAttempt > MAX_AUTO_429_RETRIES/);
+  assert.match(dashboardSrc, /auto429AttemptsRef\.current >= MAX_AUTO_429_RETRIES/);
+  assert.match(dashboardSrc, /cancelRequestedRef\.current = true;/);
 });
 
 test('local dev auth is gated behind a dev build and explicit flag', () => {

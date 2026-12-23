@@ -74,6 +74,16 @@ export function AuthProvider({ children }) {
   const loginLocalDev = async () => {
     // Local-only sign-in against the Auth emulator (no GitHub OAuth).
     const result = await signInLocalDev();
+    if (LOCAL_DEV_AUTH && result?.user) {
+      try {
+        const firebaseToken = await result.user.getIdToken();
+        await createSession(firebaseToken, '', result.user.email || 'dev@local.test', 'public_repo');
+        clearReposCache();
+        prefetchRepos(result.user.uid);
+      } catch (e) {
+        console.warn('Local dev session creation failed:', e);
+      }
+    }
     return result;
   };
 

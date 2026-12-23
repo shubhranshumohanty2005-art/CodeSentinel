@@ -72,21 +72,25 @@ def pr_diff(pr_number, **kwargs):
 
 def repo(**kwargs):
     return {
+        'id': 100001,
         'full_name': FULL_NAME,
         'name': NAME,
         'owner': {'login': OWNER},
         'private': False,
         'default_branch': 'main',
+        'updated_at': '2026-12-23T00:00:00Z',
         'permissions': {'pull': True, 'push': True, 'admin': True},
     }
 
 
 def user_repos(**kwargs):
     return [{
+        'id': 100001,
         'full_name': FULL_NAME,
         'name': NAME,
         'owner': {'login': OWNER},
         'private': False,
         'connected': True,
         'default_branch': 'main',
+        'updated_at': '2026-12-23T00:00:00Z',
     }]
