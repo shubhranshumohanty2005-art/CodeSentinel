@@ -16,6 +16,7 @@ import { useJobStatus } from '../hooks/useJobStatus';
 import { useRepos } from '../hooks/useRepos';
 import { useAiConsent } from '../hooks/useAiConsent';
 import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../utils/markdownSafety';
+import { AI_CONSENT_VERSION } from '../utils/aiConsent';
 
 const SAFE_MARKDOWN_COMPONENTS = {
   a: ({ href, children }) => {
@@ -32,11 +33,7 @@ const SAFE_MARKDOWN_COMPONENTS = {
     }
     return <a href={safeHref}>{children}</a>;
   },
-  img: ({ src, alt }) => {
-    const safeSrc = safeMarkdownUrlTransform(src);
-    if (!safeSrc) return null;
-    return <img src={safeSrc} alt={alt || ''} loading="lazy" />;
-  },
+  img: () => null,
 };
 
 export default function DocsGenerator() {
@@ -68,6 +65,10 @@ export default function DocsGenerator() {
     }
     if (!consented) {
       nextErrors.consent = 'Please tick the AI consent box before generating documentation.';
+    }
+    // Check if consent version is old for batch operations
+    if (consentRecord && consentRecord.version !== AI_CONSENT_VERSION) {
+      nextErrors.consent = 'Your AI consent version is outdated. Please re-consent to continue.';
     }
     if (Object.keys(nextErrors).length > 0) {
       setFieldErrors(nextErrors);

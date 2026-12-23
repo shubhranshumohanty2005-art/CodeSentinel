@@ -735,7 +735,7 @@ class RepoHealthEndToEndTests(TestCase):
 class RepoHealthPaginationAndCountsTests(TestCase):
     """Tests for true open PR/issue counts with pagination, sample selection, and prompt honesty."""
 
-    def test_17_open_prs_reviews_5_most_recently_updated_and_scopes_prompt(self):
+    def test_17_open_prs_reviews_all_in_batches_of_5(self):
         prs = [
             {
                 **_make_pr(i, title=f'PR {i}', sha=f'sha-{i}'),
@@ -771,24 +771,66 @@ class RepoHealthPaginationAndCountsTests(TestCase):
              patch.object(repo_health_agent.ai_client, 'generate', side_effect=fake_generate):
             report = repo_health_agent.run('octo/mcp-hub', 'user-1')
 
-        self.assertEqual(report['openPRCount'], 5)
+        # ALL 17 open PRs are reviewed (1 AI call each, grouped 5 per batch).
+        self.assertEqual(report['openPRCount'], 17)
         self.assertEqual(report['totalOpenPRs'], 17)
-        self.assertEqual(report['unreviewedPRCount'], 12)
+        self.assertEqual(report['unreviewedPRCount'], 0)
         self.assertEqual(report['failedPRCount'], 0)
         self.assertFalse(report['prsTruncated'])
         self.assertEqual(report['openIssueCount'], 3)
         self.assertEqual(report['totalOpenIssues'], 3)
         self.assertEqual(report['prSelectionMethod'], 'most_recently_updated')
-        self.assertIn('5 most recently updated open PRs out of 17', report['prSelectionNote'])
-        # Selected the 5 highest updated_at timestamps (PRs 13..17)
+        self.assertIn('Processing all 17 open PRs in batches of 5', report['prSelectionNote'])
         reviewed_numbers = {r['number'] for r in report['prReviews']}
-        self.assertEqual(reviewed_numbers, {13, 14, 15, 16, 17})
+        self.assertEqual(reviewed_numbers, set(range(1, 18)))
 
         prompt = captured_prompt['text']
-        self.assertIn('Total open PRs: 17 (reviewed: 5, failed: 0, unreviewed: 12)', prompt)
+        self.assertIn('Total open PRs: 17 (reviewed: 17, failed: 0, unreviewed: 0)', prompt)
         self.assertIn('Total open issues (excluding PRs): 3', prompt)
-        self.assertIn('IMPORTANT SAMPLE SCOPE', prompt)
-        self.assertIn('Do NOT describe "all open PRs"', prompt)
+
+    def test_saved_reviews_reused_and_remaining_prs_still_reviewed(self):
+        """Saved reviews are reused (no repeat AI call) while the rest are still reviewed."""
+        prs = [
+            {
+                **_make_pr(i, title=f'PR {i}', sha=f'sha-{i}'),
+                'updated_at': f'2026-12-{i:02d}T12:00:00Z',
+            }
+            for i in range(1, 18)
+        ]
+        # Already-reviewed (saved) reviews for the 5 most recently updated PRs (13..17).
+        saved_map = {
+            (i, f'sha-{i}'): {'number': i, 'headSha': f'sha-{i}', 'summary': f'PR {i} ok', 'risk_level': 'low'}
+            for i in range(13, 18)
+        }
+
+        with patch.object(repo_health_agent.db, 'get_github_token', return_value='gho_tok'), \
+             patch.object(repo_health_agent.db, 'save_health_report', return_value=True), \
+             patch.object(repo_health_agent.db, 'update_job_status'), \
+             patch.object(repo_health_agent.db, 'clear_job_status'), \
+             patch.object(repo_health_agent.gh, 'list_pull_requests', return_value=prs), \
+             patch.object(repo_health_agent.gh, 'list_issues', return_value=[]), \
+             patch.object(repo_health_agent.gh, 'get_pr_diff', return_value='diff --git a/a.py b/a.py\n+x = 1'), \
+             patch.object(repo_health_agent, '_load_saved_pr_reviews_map', return_value=saved_map), \
+             patch.object(
+                 repo_health_agent, 'summarize_diff', return_value=_make_diff_summary(risk_level='low')
+             ) as mock_sum, \
+             patch.object(repo_health_agent, 'cache_get_json', return_value=None), \
+             patch.object(repo_health_agent, 'cache_set_json', return_value=True), \
+             patch.object(repo_health_agent.ai_client, 'reserve_daily_budget', return_value='rk'), \
+             patch.object(repo_health_agent.ai_client, 'refund_daily_budget'), \
+             patch.object(
+                 repo_health_agent.ai_client, 'generate',
+                 return_value={'content': 'Health Score: 80/100', 'provider': 'nvidia'},
+             ):
+            report = repo_health_agent.run('octo/mcp-hub', 'user-1')
+
+        # 5 previously-saved (reused) + 12 newly reviewed = all 17 reviewed.
+        reviewed_numbers = {r['number'] for r in report['prReviews']}
+        self.assertEqual(reviewed_numbers, set(range(1, 18)))
+        self.assertEqual(report['cachedPRCount'], 5)
+        self.assertEqual(report['unreviewedPRCount'], 0)
+        # The 5 saved PRs are NOT re-reviewed by AI; only the other 12 are.
+        self.assertEqual(mock_sum.call_count, 12)
 
     def test_over_100_prs_and_mixed_issues_paginate_across_multiple_pages(self):
         page1_prs = [
@@ -839,8 +881,8 @@ class RepoHealthPaginationAndCountsTests(TestCase):
         self.assertEqual(mock_prs.call_count, 2)
         self.assertEqual(mock_issues.call_count, 2)
         self.assertEqual(report['totalOpenPRs'], 125)
-        self.assertEqual(report['openPRCount'], 5)
-        self.assertEqual(report['unreviewedPRCount'], 120)
+        self.assertEqual(report['openPRCount'], 125)
+        self.assertEqual(report['unreviewedPRCount'], 0)
         self.assertFalse(report['prsTruncated'])
         self.assertEqual(report['openIssueCount'], 4)
         self.assertEqual(report['totalOpenIssues'], 4)
@@ -893,7 +935,7 @@ class RepoHealthPaginationAndCountsTests(TestCase):
         self.assertIn('scoped to reviewed sample; 16 PR(s) unreviewed', summary)
         self.assertIn('reviewed 1 of 17 open PR(s)', summary)
 
-    def test_out_of_order_prs_request_updated_desc_and_select_latest_five(self):
+    def test_out_of_order_prs_request_updated_desc_and_order_all_targets(self):
         # Deliberately out-of-order across 2 pages; PRs #3, #105, #7, #102, #1 have newest updated_at
         page1 = [
             {**_make_pr(1, sha='s1'), 'updated_at': '2026-12-20T10:00:00Z'},
@@ -922,8 +964,10 @@ class RepoHealthPaginationAndCountsTests(TestCase):
         self.assertFalse(truncated)
         self.assertEqual(seen_kwargs, [(1, 100, 'updated', 'desc'), (2, 100, 'updated', 'desc')])
         targets, note = repo_health_agent._select_pr_targets(all_prs, limit=5)
-        self.assertEqual([t['number'] for t in targets], [3, 105, 7, 102, 1])
-        self.assertIn('5 most recently updated open PRs out of 102', note)
+        # All PRs are targets, ordered most-recently-updated first.
+        self.assertEqual(len(targets), 102)
+        self.assertEqual([t['number'] for t in targets[:5]], [3, 105, 7, 102, 1])
+        self.assertIn('Processing all 102 open PRs in batches of 5', note)
 
     def test_later_page_rate_limit_or_deadline_marks_partial_count(self):
         full_page = [{'number': i, 'title': f'PR {i}'} for i in range(1, 101)]
@@ -956,3 +1000,82 @@ class RepoHealthPaginationAndCountsTests(TestCase):
         self.assertEqual(mock_prs.call_count, 1)
         self.assertEqual(len(prs_dl), 100)
         self.assertTrue(dl_trunc)
+
+
+class BatchRunApiTests(TestCase):
+    """API-level tests for /api/agents/repo-health/batch/run/ (two tabs, resume)."""
+
+    def _stack(self, stack, lock_contended=False):
+        from apps.core.validation import AI_CONSENT_VERSION
+        stack.enter_context(patch('apps.core.firebase_auth.verify_firebase_token', return_value={'uid': 'u-batch'}))
+        stack.enter_context(patch('apps.agents.views.enforce_rate_limit', return_value=_ALLOWED_RL))
+        for throttle in (
+            'AIGenerationHourlyThrottle', 'AIGenerationDailyThrottle',
+            'AIGenerationIPHourlyThrottle', 'IPBurstRateThrottle',
+        ):
+            stack.enter_context(patch(f'apps.core.throttling.{throttle}.allow_request', return_value=True))
+        stack.enter_context(patch('apps.core.firestore_client.get_github_token', return_value='gho_valid'))
+        result_status = 'lock_contended' if lock_contended else 'running'
+        stack.enter_context(patch('apps.agents.views.batch_agent.run_batch_step', return_value={
+            'runId': 'run-1',
+            'repoFullName': 'octo/app',
+            'status': result_status,
+            'paused': False,
+            'pauseReason': None,
+            'canContinue': True,
+            'hasMore': not lock_contended,
+            'percent': 25,
+            'message': 'Reviewed 5 of 17 PRs (batch 1/8).',
+            'currentBatch': 1,
+            'totalBatches': 8,
+            'processedPrs': 5,
+            'totalPrs': 17,
+            'processedIssues': 0,
+            'totalIssues': 32,
+            'cachedPrs': 0,
+            'failedPrs': 0,
+            'aiCallsThisBatch': 5,
+            'aiCallsTotal': 5,
+            'report': None,
+            'error': 'Batch run is already in progress for this repository.' if lock_contended else None,
+        }))
+        return AI_CONSENT_VERSION
+
+    def _post(self, client, version, addr):
+        return client.post(
+            '/api/agents/repo-health/batch/run/',
+            data=json.dumps({'repo': 'octo/app', 'ai_consent': True, 'ai_consent_version': version}),
+            content_type='application/json',
+            HTTP_AUTHORIZATION='Bearer tok',
+            REMOTE_ADDR=addr,
+        )
+
+    def test_second_tab_gets_409_when_run_lock_held(self):
+        """A second tab (lock already held) must be rejected with 409."""
+        with ExitStack() as stack:
+            version = self._stack(stack, lock_contended=True)
+            resp = self._post(Client(), version, '10.50.0.1')
+        self.assertEqual(resp.status_code, 409, resp.content)
+
+    def test_resume_status_returns_saved_run(self):
+        """After a run starts, GET status returns the persisted run (resume)."""
+        client = Client()
+        with ExitStack() as stack:
+            version = self._stack(stack, lock_contended=False)
+            resp = self._post(client, version, '10.50.0.2')
+            self.assertEqual(resp.status_code, 200, resp.content)
+            run_id = resp.json()['runId']
+            self.assertEqual(run_id, 'run-1')
+            stack.enter_context(patch('apps.agents.views.resolve_repo_id_for_run', return_value='octo_app'))
+            stack.enter_context(patch('apps.agents.views.get_run_state', return_value={
+                'runId': 'run-1', 'repoFullName': 'octo/app', 'status': 'paused',
+                'totalPrs': 17, 'processedPrs': 5, 'totalIssues': 32, 'processedIssues': 0,
+                'currentBatch': 1, 'totalBatches': 8, 'aiCallsTotal': 5, 'results': {}, 'error': None,
+            }))
+            status_resp = client.get(
+                f'/api/agents/repo-health/batch/run/{run_id}/?repo=octo/app',
+                HTTP_AUTHORIZATION='Bearer tok',
+                REMOTE_ADDR='10.50.0.3',
+            )
+        self.assertEqual(status_resp.status_code, 200, status_resp.content)
+        self.assertEqual(status_resp.json()['status'], 'paused')

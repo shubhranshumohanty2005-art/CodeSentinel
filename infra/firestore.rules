@@ -2,12 +2,23 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // All Firestore reads and writes are server-mediated through the Django backend
-    // using the Firebase Admin SDK (which bypasses Security Rules).
-    // Direct client access is denied across all collections to prevent token ciphertext
-    // exposure or client-side tampering with consent, scopes, or audit/report records.
-    match /{document=**} {
-      allow read, write: if false;
+    // Clients cannot read or write users, run_states, or health_reports
+    // Server-mediated Admin SDK (Django) handles all writes
+    match /users/{uid} {
+      allow read: if false;
+      allow write: if false;
+
+      // Run states under user's repo_data - server-side only
+      match /repo_data/{repo_id}/run_states/{run_id} {
+        allow read: if false;
+        allow write: if false;
+      }
+
+      // Health reports under user's repo_data - server-side only
+      match /repo_data/{repo_id}/health_reports/{report_id} {
+        allow read: if false;
+        allow write: if false;
+      }
     }
   }
 }

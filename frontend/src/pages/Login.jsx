@@ -10,7 +10,7 @@ import { OAUTH_SCOPE_MODES } from '../firebase';
 import Loader from '../components/shared/Loader';
 
 export default function Login() {
-  const { login, user, loading: authLoading, oauthScope } = useAuth();
+  const { login, loginLocalDev, localDevAuth, user, loading: authLoading, oauthScope } = useAuth();
   const navigate = useNavigate();
   const [selectedScope, setSelectedScope] = useState(oauthScope || 'public_repo');
   const [loading, setLoading] = useState(false);
@@ -41,6 +41,19 @@ export default function Login() {
       navigate('/dashboard', { replace: true });
     } catch (e) {
       setError(e.message || 'Sign-in failed. Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLocalLogin = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      await loginLocalDev();
+      navigate('/dashboard', { replace: true });
+    } catch (e) {
+      setError(e.message || 'Local sign-in failed. Is the Auth emulator running?');
     } finally {
       setLoading(false);
     }
@@ -138,6 +151,17 @@ export default function Login() {
           )}
           {loading ? 'Signing in...' : 'Sign in with GitHub'}
         </button>
+
+        {localDevAuth && (
+          <button
+            type="button"
+            onClick={handleLocalLogin}
+            disabled={loading}
+            className="mt-3 w-full text-sm py-2.5 rounded-xl border border-accent/40 text-accent hover:bg-accent/10 disabled:opacity-50"
+          >
+            Local dev sign-in (Auth emulator, no GitHub)
+          </button>
+        )}
 
         <div className="mt-5 flex items-center justify-center gap-4 text-xs text-white/60">
           <Link to="/status" className="hover:text-white transition-colors">System Status</Link>

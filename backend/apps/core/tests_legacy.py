@@ -878,6 +878,7 @@ class SyntheticMultiUserEndToEndIsolationTests(TestCase):
              patch.object(db, '_get_firestore_client', return_value=FakeFS()), \
              patch.object(db, '_get_rtdb_ref', return_value=FakeRTDBRef()), \
              patch.object(redis_client, '_redis_client', fake_redis), \
+             patch.object(redis_client, 'get_redis', return_value=fake_redis), \
              patch.object(redis_client, '_redis_down_until', 0.0):
             resp = Client().delete('/api/auth/data/delete/', HTTP_AUTHORIZATION='Bearer tok-del')
 

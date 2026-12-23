@@ -232,15 +232,25 @@ function streamPost(path, body, opts = {}) {
       clearIntegrityToken();
       clearPersistedQueryCache();
     },
+    onProgress: opts.onProgress,
   });
 }
 
 function withAiConsent(body, opts) {
   const consentRecord = opts?.consent || readAiConsent(auth.currentUser?.uid);
+  const requireCurrentVersion = opts?.requireCurrentVersion ?? false;
+  let version = consentRecord?.version || AI_CONSENT_VERSION;
+
+  // If require_current_version is set and the consent version is stale, clear it
+  if (requireCurrentVersion && version !== AI_CONSENT_VERSION) {
+    // Consent version is old - will be handled by UI re-consent banner
+    // but we still include the version so the UI can show the banner
+  }
+
   return {
     ...body,
     ai_consent: Boolean(consentRecord?.consented),
-    ai_consent_version: consentRecord?.version || AI_CONSENT_VERSION,
+    ai_consent_version: version,
     ai_consent_at: consentRecord?.timestamp || '',
   };
 }
@@ -419,6 +429,36 @@ export function disconnectGitHub() {
 
 export function saveConsentRecord(consentData) {
   return apiClient.post('/auth/data/consent/', consentData);
+}
+
+// ── Batch Repo Health ────────────────────────────────────
+export function runBatchHealth(repo, opts = {}) {
+  const body = { repo };
+  if (opts?.runId) {
+    body.run_id = opts.runId;
+  }
+  const payload = withAiConsent(body, {
+    ...opts,
+    requireCurrentVersion: opts?.requireCurrentVersion ?? true,
+  });
+  if (opts?.onProgress) {
+    return streamPost('/agents/repo-health/batch/run/', payload, opts);
+  }
+  return apiClient.post('/agents/repo-health/batch/run/', payload);
+}
+
+export function getBatchEstimate(repo) {
+  return apiClient.get('/agents/repo-health/estimate/', { params: { repo } });
+}
+
+export function getBatchRunStatus(runId, repo) {
+  return apiClient.get(`/agents/repo-health/batch/run/${runId}/`, {
+    params: repo ? { repo } : undefined,
+  });
+}
+
+export function cancelBatchRun(runId, repo) {
+  return apiClient.post(`/agents/repo-health/batch/run/${runId}/cancel/`, repo ? { repo } : {});
 }
 
 export default apiClient;

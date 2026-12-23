@@ -425,7 +425,11 @@ def get_ai_guard_status():
         "enabled": not kill,
         "daily_budget": budget,
         "daily_used": used,
-        "quota_exhausted": bool(kill or (budget > 0 and used >= budget)),
+        "quota_exhausted": bool(
+            kill
+            or (budget > 0 and used >= budget)
+            or (_ai_mock_enabled() and _mock_quota_exhausted())
+        ),
         "open_circuits": [name for name, _ in PROVIDER_NAMES if _is_circuit_open(name)],
     }
 
@@ -1441,6 +1445,130 @@ def _execute_generate(
     )
 
 
+AI_MOCK_MODE_ENV = 'AI_MOCK_MODE'
+
+# Env vars set only by real hosting platforms. Their presence hard-disables mock mode
+# so it can never be enabled in production, even if AI_MOCK_MODE is exported by mistake.
+_PRODUCTION_ENV_MARKERS = ('RENDER', 'RENDER_EXTERNAL_URL', 'K_SERVICE', 'WEBSITE_SITE_NAME')
+
+
+def _is_production_environment() -> bool:
+    return any(os.getenv(marker) for marker in _PRODUCTION_ENV_MARKERS)
+
+
+def _ai_mock_enabled() -> bool:
+    """True only for a local/dev/test process with AI_MOCK_MODE set.
+
+    Refuses to enable in production (hosting-platform markers) or when DEBUG/TESTING
+    is off, so the mocked AI path cannot be turned on in a real deployment.
+    """
+    raw = (os.getenv(AI_MOCK_MODE_ENV) or '').strip().lower()
+    if raw not in ('1', 'true', 'yes', 'on'):
+        return False
+    if _is_production_environment():
+        logger.error('AI_MOCK_MODE is set but refused: production environment detected.')
+        return False
+    if not (getattr(settings, 'DEBUG', False) or getattr(settings, 'TESTING', False)):
+        logger.error('AI_MOCK_MODE is set but refused: DEBUG/TESTING is off.')
+        return False
+    return True
+
+
+AI_MOCK_FAIL_AFTER_ENV = 'AI_MOCK_FAIL_AFTER'
+_AI_MOCK_CALLS_KEY = 'ai_mock:calls'
+_AI_MOCK_FAIL_AFTER_KEY = 'ai_mock:fail_after'
+_mock_call_count = 0
+
+
+def _mock_bump_call() -> int:
+    """Increment the mock AI call counter (Redis so it spans processes, else in-memory)."""
+    global _mock_call_count
+    r = get_redis()
+    if r is not None:
+        try:
+            return int(r.incr(_AI_MOCK_CALLS_KEY))
+        except Exception:
+            pass
+    _mock_call_count += 1
+    return _mock_call_count
+
+
+def get_ai_mock_call_count() -> int:
+    """Return the current mock AI call count (Redis-backed when available)."""
+    r = get_redis()
+    if r is not None:
+        try:
+            raw = r.get(_AI_MOCK_CALLS_KEY)
+            if raw is not None:
+                return int(raw)
+        except Exception:
+            pass
+    return _mock_call_count
+
+
+def _mock_quota_exhausted() -> bool:
+    """True when the local AI mock fail-after threshold has been reached."""
+    limit = _mock_fail_after()
+    return bool(limit and get_ai_mock_call_count() >= limit)
+
+
+def _mock_fail_after() -> int:
+    """Number of mock AI calls allowed before a simulated quota pause (0 = never)."""
+    r = get_redis()
+    if r is not None:
+        try:
+            raw = r.get(_AI_MOCK_FAIL_AFTER_KEY)
+            if raw:
+                return int(raw)
+        except Exception:
+            pass
+    try:
+        return int(os.getenv(AI_MOCK_FAIL_AFTER_ENV, '0') or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def reset_ai_mock_state(fail_after: int | None = None) -> None:
+    """Reset the mock call counter and (optionally) set the pause threshold. Local-only."""
+    global _mock_call_count
+    _mock_call_count = 0
+    r = get_redis()
+    if r is not None:
+        try:
+            r.delete(_AI_MOCK_CALLS_KEY)
+            if fail_after is None:
+                r.delete(_AI_MOCK_FAIL_AFTER_KEY)
+            else:
+                r.set(_AI_MOCK_FAIL_AFTER_KEY, int(fail_after))
+        except Exception:
+            pass
+
+
+def _mock_ai_response(prompt, system, json_mode):
+    """Deterministic canned AI response for local UI walkthroughs (never in production)."""
+    count = _mock_bump_call()
+    limit = _mock_fail_after()
+    if limit and count > limit:
+        raise AllProvidersCappedError('Mock quota exhausted (local AI mock mode).')
+    text = prompt or ''
+    if text.startswith('Triage these'):
+        content = '[]'
+    elif json_mode or 'json' in (system or '').lower():
+        content = json.dumps({
+            'summary': 'Mock review: no significant issues found.',
+            'risk_level': 'low',
+            'change_type': 'other',
+            'key_changes': [],
+            'severity': 'P3',
+            'reasoning': 'mocked',
+            'suggested_labels': [],
+            'health_score': 100,
+        })
+    else:
+        content = '### Health Score: 100/100\n\nMock summary (local AI mock mode).'
+    return {'content': content, 'provider': 'mock', 'model': 'mock', 'attempts': 0}
+
+
 def generate(
     prompt,
     system=None,
@@ -1459,6 +1587,8 @@ def generate(
     Tries NVIDIA NIM -> Gemini -> Groq in order.
     Returns a dict: { "content": str, "provider": str, "model": str, "attempts": int }
     """
+    if _ai_mock_enabled():
+        return _mock_ai_response(prompt, system, json_mode)
     return _execute_generate(
         prompt,
         system=system,

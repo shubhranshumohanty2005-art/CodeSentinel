@@ -111,6 +111,36 @@ test('Firestore denies unauthenticated and cross-user/own-user reads and writes 
   await assertFails(aliceDb.doc('users/bob').set({ hacked: true }));
 });
 
+test('Firestore denies client writes to run_states and health_reports (server-mediated only)', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.doc('users/alice/repo_data/octo_app/run_states/run_1').set({ status: 'running', expireAt: '2030-01-01T00:00:00Z' });
+    await db.doc('users/alice/repo_data/octo_app/health_reports/rep_1').set({ score: 90 });
+  });
+
+  const aliceDb = testEnv.authenticatedContext('alice').firestore();
+  const bobDb = testEnv.authenticatedContext('bob').firestore();
+  const anonDb = testEnv.unauthenticatedContext().firestore();
+
+  // Owner cannot create/update/delete run state directly.
+  await assertFails(aliceDb.doc('users/alice/repo_data/octo_app/run_states/run_1').set({ status: 'hacked' }));
+  await assertFails(aliceDb.doc('users/alice/repo_data/octo_app/run_states/run_1').update({ status: 'hacked' }));
+  await assertFails(aliceDb.doc('users/alice/repo_data/octo_app/run_states/run_2').set({ status: 'running' }));
+  await assertFails(aliceDb.doc('users/alice/repo_data/octo_app/run_states/run_1').delete());
+
+  // Owner cannot create/update/delete health reports directly.
+  await assertFails(aliceDb.doc('users/alice/repo_data/octo_app/health_reports/rep_1').set({ score: 1 }));
+  await assertFails(aliceDb.doc('users/alice/repo_data/octo_app/health_reports/rep_1').update({ score: 1 }));
+  await assertFails(aliceDb.doc('users/alice/repo_data/octo_app/health_reports/rep_2').set({ score: 1 }));
+  await assertFails(aliceDb.doc('users/alice/repo_data/octo_app/health_reports/rep_1').delete());
+
+  // Other users and anonymous clients are denied too.
+  await assertFails(bobDb.doc('users/alice/repo_data/octo_app/run_states/run_1').set({ status: 'hacked' }));
+  await assertFails(bobDb.doc('users/alice/repo_data/octo_app/health_reports/rep_1').set({ score: 1 }));
+  await assertFails(anonDb.doc('users/alice/repo_data/octo_app/run_states/run_1').set({ status: 'hacked' }));
+  await assertFails(anonDb.doc('users/alice/repo_data/octo_app/health_reports/rep_1').set({ score: 1 }));
+});
+
 test('RTDB enforces owner read-only job_status and denies all presence and other client paths', async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const rtdb = ctx.database();

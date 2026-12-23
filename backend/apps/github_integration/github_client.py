@@ -18,6 +18,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from django.conf import settings
 from apps.core.http_safety import ResponseTooLargeError, get_outbound_timeout, read_bounded_json
+from apps.core.local_dev import local_dev_enabled
 from apps.core.redis_client import get_redis, cache_get_json, cache_set_json
 from apps.core.timing import timed
 from apps.github_integration.url_safety import (
@@ -268,6 +269,10 @@ def list_user_repos_page(token, page=1, per_page=100, etag=None):
     Returns:
         tuple: (repos_list_or_None, new_etag, has_next, status_code)
     """
+    if local_dev_enabled('LOCAL_FAKE_GITHUB'):
+        from apps.github_integration import local_fake_github as fake
+        repos = fake.user_repos() if int(page) == 1 else []
+        return repos, '"local-fake-etag"', False, 200
     url = f"{GITHUB_API_BASE}/user/repos"
     _validate_github_url(url)
     headers = {
@@ -296,12 +301,18 @@ def list_user_repos_page(token, page=1, per_page=100, etag=None):
 
 def list_user_repos(token, per_page=100):
     """List all repos accessible to the authenticated user (first page)."""
+    if local_dev_enabled('LOCAL_FAKE_GITHUB'):
+        from apps.github_integration import local_fake_github as fake
+        return fake.user_repos()
     url = f"{GITHUB_API_BASE}/user/repos"
     return _cached_get(url, token, {"per_page": per_page, "sort": "updated"})
 
 
 def get_repo(token, owner, repo):
     """Get details of a specific repository."""
+    if local_dev_enabled('LOCAL_FAKE_GITHUB'):
+        from apps.github_integration import local_fake_github as fake
+        return fake.repo()
     clean_owner = validate_github_owner_or_repo(owner, 'owner')
     clean_repo = validate_github_owner_or_repo(repo, 'repo')
     url = f"{GITHUB_API_BASE}/repos/{clean_owner}/{clean_repo}"
@@ -335,6 +346,9 @@ def get_file_content(token, owner, repo, path, ref="main"):
 
 def list_pull_requests(token, owner, repo, state="open", per_page=30, page=1, sort=None, direction=None):
     """List pull requests for a repository."""
+    if local_dev_enabled('LOCAL_FAKE_GITHUB'):
+        from apps.github_integration import local_fake_github as fake
+        return fake.pull_requests(page=page, per_page=per_page)
     clean_owner = validate_github_owner_or_repo(owner, 'owner')
     clean_repo = validate_github_owner_or_repo(repo, 'repo')
     bounded_per_page = max(1, min(100, int(per_page)))
@@ -424,6 +438,9 @@ def get_pull_request(token, owner, repo, pr_number):
 
 def get_pr_diff(token, owner, repo, pr_number, max_bytes=2 * 1024 * 1024):
     """Get the diff of a pull request with a bounded streaming download cap."""
+    if local_dev_enabled('LOCAL_FAKE_GITHUB'):
+        from apps.github_integration import local_fake_github as fake
+        return fake.pr_diff(pr_number)
     clean_owner = validate_github_owner_or_repo(owner, 'owner')
     clean_repo = validate_github_owner_or_repo(repo, 'repo')
     num = _positive_int(pr_number, 'pr_number')
@@ -494,6 +511,9 @@ def post_pr_review(token, owner, repo, pr_number, body, comments=None, event="CO
 
 def list_issues(token, owner, repo, state="open", per_page=30, page=1):
     """List issues for a repository."""
+    if local_dev_enabled('LOCAL_FAKE_GITHUB'):
+        from apps.github_integration import local_fake_github as fake
+        return fake.issues(page=page, per_page=per_page)
     clean_owner = validate_github_owner_or_repo(owner, 'owner')
     clean_repo = validate_github_owner_or_repo(repo, 'repo')
     bounded_per_page = max(1, min(100, int(per_page)))
