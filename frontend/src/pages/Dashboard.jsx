@@ -5,6 +5,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { RepoDropdownSkeleton } from '../components/shared/SkeletonLoader';
@@ -919,6 +920,7 @@ export default function Dashboard() {
                   <ReactMarkdown
                     urlTransform={safeMarkdownUrlTransform}
                     components={SAFE_MARKDOWN_COMPONENTS}
+                    remarkPlugins={[remarkGfm]}
                   >
                     {healthReport.healthSummary || ''}
                   </ReactMarkdown>

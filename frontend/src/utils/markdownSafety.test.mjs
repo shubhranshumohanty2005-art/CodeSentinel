@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToString } from 'react-dom/server';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { safeMarkdownUrlTransform, isExternalHttpUrl } from './markdownSafety.js';
 import { AI_CONSENT_VERSION } from './aiConsent.js';
 
@@ -49,4 +53,33 @@ test('isExternalHttpUrl detects http and https URLs only', () => {
 
 test('AI_CONSENT_VERSION is the expected version string', () => {
   assert.equal(AI_CONSENT_VERSION, '2026-12-23');
+});
+
+test('remarkGfm renders GitHub-flavored markdown: tables, task lists, strikethrough, autolinks', () => {
+  const gfm = `
+| PR | Status |
+|----|--------|
+| #1 | Open   |
+| #2 | Merged |
+
+- [x] Done item
+- [ ] Pending item
+
+~~strikethrough~~
+
+See https://github.com/octo/app for details.
+`;
+
+  const html = renderToString(
+    React.createElement(ReactMarkdown, {
+      urlTransform: safeMarkdownUrlTransform,
+      remarkPlugins: [remarkGfm],
+    }, gfm)
+  );
+
+  assert.ok(html.includes('<table>'), 'Should render GFM tables');
+  assert.ok(html.includes('<input type="checkbox" disabled="" checked=""'), 'Should render checked task list');
+  assert.ok(html.includes('<input type="checkbox" disabled=""'), 'Should render unchecked task list');
+  assert.ok(html.includes('<del>strikethrough</del>'), 'Should render strikethrough');
+  assert.ok(html.includes('<a href="https://github.com/octo/app">'), 'Should render autolink');
 });

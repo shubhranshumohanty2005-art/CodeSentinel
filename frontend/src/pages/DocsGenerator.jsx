@@ -3,6 +3,7 @@
 
 import { useState, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { ProgressBar } from '../components/shared/Loader';
@@ -244,6 +245,7 @@ export default function DocsGenerator() {
             <ReactMarkdown
               urlTransform={safeMarkdownUrlTransform}
               components={SAFE_MARKDOWN_COMPONENTS}
+              remarkPlugins={[remarkGfm]}
             >
               {result.content}
             </ReactMarkdown>
