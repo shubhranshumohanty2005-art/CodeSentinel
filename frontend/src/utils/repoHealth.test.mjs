@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import ReactMarkdown from 'react-markdown';
 import {
+  formatReviewedPRLabel,
   getFailedPRs,
   getFallbackNoticeText,
   getHealthCounts,
   isSummaryFallback,
 } from './repoHealth.js';
+import { safeMarkdownUrlTransform } from './markdownSafety.js';
 
 test('getHealthCounts reads new report shape with succeeded, failed, total, and cached counts', () => {
   const report = {
@@ -27,7 +32,12 @@ test('getHealthCounts reads new report shape with succeeded, failed, total, and 
     reviewed: 3,
     total: 7,
     failed: 2,
+    unreviewed: 2,
     cached: 1,
+    issues: 0,
+    prsTruncated: false,
+    issuesTruncated: false,
+    selectionNote: '',
   });
   assert.equal(getFailedPRs(report).length, 2);
 });
@@ -43,7 +53,12 @@ test('getHealthCounts safely handles legacy report shape with only openPRCount',
     reviewed: 4,
     total: null,
     failed: 0,
+    unreviewed: 0,
     cached: 0,
+    issues: 2,
+    prsTruncated: false,
+    issuesTruncated: false,
+    selectionNote: '',
   });
   assert.deepEqual(getFailedPRs(legacyReport), []);
 });
@@ -62,14 +77,31 @@ test('getHealthCounts handles legacy prReviews with embedded errors and null inp
     reviewed: 2,
     total: null,
     failed: 1,
+    unreviewed: 0,
     cached: 0,
+    issues: 0,
+    prsTruncated: false,
+    issuesTruncated: false,
+    selectionNote: '',
   });
   assert.deepEqual(getHealthCounts(null), {
     reviewed: 0,
     total: null,
     failed: 0,
+    unreviewed: 0,
     cached: 0,
+    issues: 0,
+    prsTruncated: false,
+    issuesTruncated: false,
+    selectionNote: '',
   });
+});
+
+test('formatReviewedPRLabel shows partial, truncated, exact, and zero PR labels', () => {
+  assert.equal(formatReviewedPRLabel({ reviewed: 5, total: 17, prsTruncated: false }), '5 of 17 open PRs reviewed');
+  assert.equal(formatReviewedPRLabel({ reviewed: 5, total: 1000, prsTruncated: true }), '5 of 1000+ open PRs reviewed');
+  assert.equal(formatReviewedPRLabel({ reviewed: 5, total: 5, prsTruncated: false }), 'Open PRs Reviewed');
+  assert.equal(formatReviewedPRLabel({ reviewed: 0, total: 0, prsTruncated: false }), '0 Open PRs');
 });
 
 test('getFailedPRs prefers explicit failedPRs array when present', () => {
@@ -122,10 +154,40 @@ test('Dashboard.jsx wires summaryOnly option safely without leaking SyntheticEve
   assert.match(dashboardSrc, /'Retrying summary\.\.\.'/);
   assert.match(dashboardSrc, /Retry summary/);
   assert.match(dashboardSrc, /from cache/);
-  assert.match(dashboardSrc, /of \{healthCounts\.total\} open/);
+  assert.match(dashboardSrc, /formatReviewedPRLabel\(healthCounts\)/);
+  assert.match(dashboardSrc, /healthCounts\.selectionNote/);
+  assert.match(dashboardSrc, /ReactMarkdown/);
+  assert.match(dashboardSrc, /urlTransform=\{safeMarkdownUrlTransform\}/);
+  assert.doesNotMatch(dashboardSrc, /rehype-raw|dangerouslySetInnerHTML/);
   assert.match(dashboardSrc, /isSummaryFallback\(healthReport\)/);
   assert.match(dashboardSrc, /getFallbackNoticeText\(healthReport\)/);
   assert.match(dashboardSrc, /getHealthCounts\(healthReport\)/);
   assert.doesNotMatch(dashboardSrc, /onClick=\{handleRunHealth\}/);
   assert.doesNotMatch(dashboardSrc, /onRetry=\{handleRunHealth\}/);
+});
+
+test('ReactMarkdown renders health summary Markdown safely without executing or emitting raw HTML', () => {
+  const md = [
+    '### Health Score: 78/100',
+    '',
+    'Reviewed **5 of 17** open PRs. Check `package.json`.',
+    '',
+    '- [PR #1](https://github.com/octo/app/pull/1)',
+    '- [bad](javascript:alert(1))',
+    '',
+    '<script>alert("xss")</script>',
+    '<img src=x onerror=alert(1) />',
+  ].join('\n');
+
+  const html = renderToStaticMarkup(
+    React.createElement(ReactMarkdown, { urlTransform: safeMarkdownUrlTransform }, md),
+  );
+  assert.match(html, /<h3>Health Score: 78\/100<\/h3>/);
+  assert.match(html, /<strong>5 of 17<\/strong>/);
+  assert.match(html, /<code>package\.json<\/code>/);
+  assert.match(html, /href="https:\/\/github\.com\/octo\/app\/pull\/1"/);
+  assert.doesNotMatch(html, /javascript:/i);
+  assert.doesNotMatch(html, /<script/i);
+  assert.doesNotMatch(html, /<img/i);
+  assert.match(html, /&lt;script&gt;/);
 });

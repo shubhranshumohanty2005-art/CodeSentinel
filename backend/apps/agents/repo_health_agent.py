@@ -321,20 +321,71 @@ def _format_compact_issue_lines(issue_summaries: list[dict]) -> list[str]:
     return lines
 
 
+def _select_pr_targets(all_prs: list[dict], limit: int = MAX_PRS_TO_REVIEW) -> tuple[list[dict], str]:
+    """Select the most recently updated open PRs up to `limit` and describe the selection."""
+    total = len(all_prs)
+    if total == 0:
+        return [], 'No open PRs found.'
+    ordered = sorted(
+        all_prs,
+        key=lambda p: str(p.get('updated_at') or p.get('created_at') or ''),
+        reverse=True,
+    )
+    targets = ordered[:limit]
+    if total <= len(targets):
+        note = f'Reviewed all {total} open PR(s).'
+    else:
+        note = f'Selected the {len(targets)} most recently updated open PRs out of {total}.'
+    return targets, note
+
+
 def build_compact_summary_prompt(
     repo_full: str,
     pr_reviews: list[dict],
     failed_prs: list[dict],
     issue_summaries: list[dict],
     max_chars: int | None = None,
+    *,
+    total_open_prs: int | None = None,
+    unreviewed_pr_count: int | None = None,
+    total_open_issues: int | None = None,
+    selection_note: str | None = None,
+    prs_truncated: bool = False,
+    issues_truncated: bool = False,
 ) -> str:
     """
     Build a compact, prompt-injection-safe health summary prompt from per-PR results
-    (never raw diffs), enforcing an explicit maximum character limit.
+    (never raw diffs), enforcing an explicit maximum character limit and accurate
+    partial-sample scoping.
     """
     limit = _get_max_summary_prompt_chars() if max_chars is None else max(1, int(max_chars))
     safe_repo = sanitize_inline_metadata(repo_full, max_len=140)
     risk_counts = _count_risk_levels(pr_reviews)
+
+    resolved_total_prs = (
+        int(total_open_prs)
+        if total_open_prs is not None
+        else len(pr_reviews) + len(failed_prs)
+    )
+    resolved_unreviewed_prs = (
+        int(unreviewed_pr_count)
+        if unreviewed_pr_count is not None
+        else max(0, resolved_total_prs - len(pr_reviews) - len(failed_prs))
+    )
+    resolved_total_issues = (
+        int(total_open_issues) if total_open_issues is not None else len(issue_summaries)
+    )
+    pr_total_label = f'{resolved_total_prs}+' if prs_truncated else str(resolved_total_prs)
+    issue_total_label = f'{resolved_total_issues}+' if issues_truncated else str(resolved_total_issues)
+    safe_selection_note = (
+        sanitize_inline_metadata(selection_note, max_len=180)
+        if selection_note
+        else (
+            f'Selected {len(pr_reviews) + len(failed_prs)} of {pr_total_label} open PRs.'
+            if resolved_unreviewed_prs > 0
+            else f'Included all {pr_total_label} open PR(s).'
+        )
+    )
 
     risk_parts = [
         f'high={risk_counts["high"]}',
@@ -351,16 +402,31 @@ def build_compact_summary_prompt(
         else 'Failed PR reviews: 0'
     )
 
+    sample_warning = ''
+    if resolved_unreviewed_prs > 0 or failed_prs or prs_truncated:
+        sample_warning = (
+            '\nIMPORTANT SAMPLE SCOPE: Only '
+            f'{len(pr_reviews)} of {pr_total_label} open PRs were reviewed '
+            f'({len(failed_prs)} failed, {resolved_unreviewed_prs} unreviewed). '
+            'Do NOT describe "all open PRs" or generalize beyond the reviewed sample. '
+            'Explicitly state that the health score reflects only the reviewed PRs and '
+            f'the {issue_total_label} open issues (excluding PRs), and note unreviewed PRs as a coverage gap.\n'
+        )
+
     header = (
         'Analyze this repository health data and provide a concise health report.\n\n'
         f'Repository: {safe_repo}\n'
-        f'Open PRs reviewed: {len(pr_reviews)} (Risk: {", ".join(risk_parts)})\n'
+        f'Total open PRs: {pr_total_label} '
+        f'(reviewed: {len(pr_reviews)}, failed: {len(failed_prs)}, unreviewed: {resolved_unreviewed_prs})\n'
+        f'Reviewed PR risk counts: {", ".join(risk_parts)}\n'
+        f'Selection method: {safe_selection_note}\n'
         f'{failed_line}\n'
-        f'Open issues: {len(issue_summaries)}\n'
+        f'Total open issues (excluding PRs): {issue_total_label} (shown below: {len(issue_summaries)})\n'
+        f'{sample_warning}'
     )
     footer = (
         '\nProvide:\n'
-        '1. An overall health score (0-100, where 100 is perfectly healthy)\n'
+        '1. A health score (0-100, scoped explicitly to the reviewed sample when unreviewed PRs exist)\n'
         '2. A 2-3 paragraph executive summary\n'
         '3. Top 3 action items (most urgent things to address)\n'
         '4. Risk assessment (low/medium/high)'
@@ -421,20 +487,41 @@ def build_fallback_summary(
     failed_prs: list[dict],
     issue_summaries: list[dict],
     reason: str | None = None,
+    *,
+    total_open_prs: int | None = None,
+    unreviewed_pr_count: int | None = None,
+    total_open_issues: int | None = None,
+    prs_truncated: bool = False,
+    issues_truncated: bool = False,
 ) -> str:
-    """Build a deterministic plain-text executive summary when AI summary generation is unavailable."""
+    """Build a deterministic executive summary when AI summary generation is unavailable."""
     safe_repo = sanitize_inline_metadata(repo_full, max_len=140)
     risk_counts = _count_risk_levels(pr_reviews)
     priority_issues = [
         issue for issue in issue_summaries
         if any(str(lbl).strip().lower() in _PRIORITY_ISSUE_LABELS for lbl in (issue.get('labels') or []))
     ]
+    resolved_total_prs = (
+        int(total_open_prs)
+        if total_open_prs is not None
+        else len(pr_reviews) + len(failed_prs)
+    )
+    resolved_unreviewed_prs = (
+        int(unreviewed_pr_count)
+        if unreviewed_pr_count is not None
+        else max(0, resolved_total_prs - len(pr_reviews) - len(failed_prs))
+    )
+    resolved_total_issues = (
+        int(total_open_issues) if total_open_issues is not None else len(issue_summaries)
+    )
+    pr_total_label = f'{resolved_total_prs}+' if prs_truncated else str(resolved_total_prs)
+    issue_total_label = f'{resolved_total_issues}+' if issues_truncated else str(resolved_total_issues)
 
     score = 100
     score -= risk_counts['high'] * 15
     score -= risk_counts['medium'] * 7
     score -= len(failed_prs) * 5
-    score -= min(20, len(issue_summaries) * 2)
+    score -= min(20, resolved_total_issues * 2)
     if priority_issues:
         score -= 5
     score = max(0, min(100, score))
@@ -446,13 +533,19 @@ def build_fallback_summary(
     else:
         risk_assessment = 'low'
 
+    scope_suffix = (
+        f' (scoped to reviewed sample; {resolved_unreviewed_prs} PR(s) unreviewed)'
+        if resolved_unreviewed_prs > 0 or prs_truncated
+        else ''
+    )
     lines = [
-        f'Health Score: {score}/100 (Risk Assessment: {risk_assessment})',
+        f'Health Score: {score}/100{scope_suffix} (Risk Assessment: {risk_assessment})',
         '',
         (
-            f'Repository {safe_repo} has {len(pr_reviews)} reviewed open PR(s) '
+            f'Repository {safe_repo}: reviewed {len(pr_reviews)} of {pr_total_label} open PR(s) '
             f'(high: {risk_counts["high"]}, medium: {risk_counts["medium"]}, low: {risk_counts["low"]}), '
-            f'{len(failed_prs)} failed PR review(s), and {len(issue_summaries)} open issue(s).'
+            f'{len(failed_prs)} failed, {resolved_unreviewed_prs} unreviewed, '
+            f'and {issue_total_label} open issue(s) excluding PRs.'
         ),
     ]
 
@@ -572,26 +665,52 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
     pr_deadline = deadline - SUMMARY_DEADLINE_RESERVE_SECONDS
     _report_progress(repo_id, job_id, progress_cb, 'fetching_diff', 10, 'Fetching open PRs and issues...', uid=uid)
 
-    # Fetch live open PRs and issues with caller's token BEFORE any cache reads (access scoping).
+    # Fetch ALL open PRs and issues (paginated, PRs sorted by updated desc, PRs excluded
+    # from issues) within the 70s health-check deadline BEFORE any cache reads (access scoping).
+    fetch_deadline = min(pr_deadline, time.monotonic() + 20.0)
     prs = []
+    prs_truncated = False
     issues = []
+    issues_truncated = False
     with ThreadPoolExecutor(max_workers=2) as executor:
-        pr_future = executor.submit(gh.list_pull_requests, token, owner, repo_name, state='open')
-        issue_future = executor.submit(gh.list_issues, token, owner, repo_name, state='open')
+        pr_future = executor.submit(
+            gh.list_all_pull_requests,
+            token,
+            owner,
+            repo_name,
+            state='open',
+            sort='updated',
+            direction='desc',
+            deadline=fetch_deadline,
+        )
+        issue_future = executor.submit(
+            gh.list_all_issues,
+            token,
+            owner,
+            repo_name,
+            state='open',
+            deadline=fetch_deadline,
+        )
         try:
-            prs = pr_future.result()
+            prs, prs_truncated = pr_future.result()
         except Exception as exc:
             if _is_access_error(exc):
                 raise
+            prs_truncated = True
             logger.error('[RepoHealthAgent] Failed to fetch PRs: %s', type(exc).__name__)
         try:
-            issues = [i for i in issue_future.result() if 'pull_request' not in i]
+            raw_issues, issues_truncated = issue_future.result()
+            issues = [i for i in (raw_issues or []) if isinstance(i, dict) and 'pull_request' not in i]
         except Exception as exc:
             if _is_access_error(exc):
                 raise
+            issues_truncated = True
             logger.error('[RepoHealthAgent] Failed to fetch issues: %s', type(exc).__name__)
 
-    pr_targets = (prs or [])[:MAX_PRS_TO_REVIEW]
+    all_prs = prs or []
+    total_open_prs = len(all_prs)
+    total_open_issues = len(issues or [])
+    pr_targets, pr_selection_note = _select_pr_targets(all_prs, MAX_PRS_TO_REVIEW)
     pr_reviews: list[dict] = []
     failed_prs: list[dict] = []
     cached_pr_count = 0
@@ -702,6 +821,8 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
         for issue in (issues or [])[:MAX_ISSUES_TO_TRIAGE]
     ]
 
+    unreviewed_pr_count = max(0, total_open_prs - len(pr_reviews) - len(failed_prs))
+
     _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 75, 'Generating health summary...', uid=uid)
 
     summary_prompt = build_compact_summary_prompt(
@@ -710,6 +831,12 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
         failed_prs,
         issue_summaries,
         max_chars=_get_max_summary_prompt_chars(),
+        total_open_prs=total_open_prs,
+        unreviewed_pr_count=unreviewed_pr_count,
+        total_open_issues=total_open_issues,
+        selection_note=pr_selection_note,
+        prs_truncated=prs_truncated,
+        issues_truncated=issues_truncated,
     )
 
     try:
@@ -746,6 +873,11 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
             failed_prs,
             issue_summaries,
             reason=summary_error,
+            total_open_prs=total_open_prs,
+            unreviewed_pr_count=unreviewed_pr_count,
+            total_open_issues=total_open_issues,
+            prs_truncated=prs_truncated,
+            issues_truncated=issues_truncated,
         )
         summary_provider = FALLBACK_PROVIDER_NAME
         summary_fallback = True
@@ -766,10 +898,16 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
         'failedPRs': failed_prs,
         'issueSummaries': issue_summaries,
         'openPRCount': len(pr_reviews),
-        'totalOpenPRs': len(pr_targets),
+        'totalOpenPRs': total_open_prs,
+        'unreviewedPRCount': unreviewed_pr_count,
+        'prsTruncated': bool(prs_truncated),
+        'prSelectionMethod': 'most_recently_updated',
+        'prSelectionNote': pr_selection_note,
         'failedPRCount': len(failed_prs),
         'cachedPRCount': cached_pr_count,
-        'openIssueCount': len(issue_summaries),
+        'openIssueCount': total_open_issues,
+        'totalOpenIssues': total_open_issues,
+        'issuesTruncated': bool(issues_truncated),
         'aiProvider': summary_provider,
         'summaryFallback': summary_fallback,
         'summaryError': summary_error,

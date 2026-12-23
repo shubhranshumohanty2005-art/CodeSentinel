@@ -4,6 +4,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
+import ReactMarkdown from 'react-markdown';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { RepoDropdownSkeleton } from '../components/shared/SkeletonLoader';
@@ -14,11 +15,31 @@ import { useRepos } from '../hooks/useRepos';
 import { useAiConsent } from '../hooks/useAiConsent';
 import { runHealthAgent } from '../api/client';
 import {
+  formatReviewedPRLabel,
   getFailedPRs,
   getFallbackNoticeText,
   getHealthCounts,
   isSummaryFallback,
 } from '../utils/repoHealth';
+import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../utils/markdownSafety';
+
+const SAFE_MARKDOWN_COMPONENTS = {
+  a: ({ href, children }) => {
+    const safeHref = safeMarkdownUrlTransform(href);
+    if (!safeHref) {
+      return <span className="text-white/50 underline decoration-dotted">{children}</span>;
+    }
+    if (isExternalHttpUrl(safeHref)) {
+      return (
+        <a href={safeHref} target="_blank" rel="noopener noreferrer">
+          {children}
+        </a>
+      );
+    }
+    return <a href={safeHref}>{children}</a>;
+  },
+  img: () => null,
+};
 import { markOnce } from '../utils/perf';
 import { preloadRoute } from '../utils/routePreload';
 
@@ -243,10 +264,10 @@ export default function Dashboard() {
                 <div className="grid grid-cols-2 gap-4 mb-4">
                   <div className="text-center">
                     <div className="text-3xl font-bold text-accent">{healthCounts.reviewed}</div>
-                    <div className="text-xs text-white/40">Open PRs Reviewed</div>
-                    {healthCounts.total !== null && healthCounts.total > healthCounts.reviewed && (
+                    <div className="text-xs text-white/40">{formatReviewedPRLabel(healthCounts)}</div>
+                    {healthCounts.selectionNote && (
                       <div className="text-[11px] text-white/45 mt-0.5">
-                        of {healthCounts.total} open
+                        {healthCounts.selectionNote}
                       </div>
                     )}
                     {healthCounts.cached > 0 && (
@@ -256,7 +277,9 @@ export default function Dashboard() {
                     )}
                   </div>
                   <div className="text-center">
-                    <div className="text-3xl font-bold text-yellow-400">{healthReport.openIssueCount}</div>
+                    <div className="text-3xl font-bold text-yellow-400">
+                      {healthCounts.issues}{healthCounts.issuesTruncated ? '+' : ''}
+                    </div>
                     <div className="text-xs text-white/40">Open Issues</div>
                   </div>
                 </div>
@@ -306,8 +329,17 @@ export default function Dashboard() {
                   </div>
                 )}
 
-                <div className="text-sm text-white/70 whitespace-pre-wrap">
-                  {healthReport.healthSummary}
+                <div className="text-sm text-white/75 prose prose-invert prose-sm max-w-none
+                                prose-headings:text-white prose-headings:font-semibold prose-headings:mt-3 prose-headings:mb-1.5
+                                prose-p:my-1.5 prose-ul:my-1.5 prose-ol:my-1.5 prose-li:my-0.5
+                                prose-code:text-accent prose-code:bg-white/10 prose-code:px-1 prose-code:py-0.5 prose-code:rounded
+                                prose-a:text-accent prose-a:no-underline hover:prose-a:underline">
+                  <ReactMarkdown
+                    urlTransform={safeMarkdownUrlTransform}
+                    components={SAFE_MARKDOWN_COMPONENTS}
+                  >
+                    {healthReport.healthSummary || ''}
+                  </ReactMarkdown>
                 </div>
               </div>
             );
