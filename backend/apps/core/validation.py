@@ -145,7 +145,11 @@ def validate_schema(data, schema, *, allow_empty=False, strict=True):
     return validated
 
 
-AI_CONSENT_VERSION = '2026-12-04'
+AI_CONSENT_VERSION = '2026-12-24'
+# Versions accepted for backward compatibility during rollout.
+# Normal AI requests (single PR review, etc.) accept any version in this set.
+# Batch/stored runs require the latest AI_CONSENT_VERSION specifically.
+VALID_CONSENT_VERSIONS = frozenset({'2026-12-04', '2026-12-23', '2026-12-24'})
 
 
 def require_object_body(data, *, allow_empty=True):
@@ -297,8 +301,16 @@ def validate_function_name(value, field_name='function_name'):
     return cleaned or None
 
 
-def require_ai_consent(data):
-    """Ensure request payload carries explicit `ai_consent: true` before invoking AI."""
+def require_ai_consent(data, require_current_version: bool = False):
+    """Ensure request payload carries explicit `ai_consent: true` before invoking AI.
+
+    Args:
+        data: Request payload dict.
+        require_current_version: If True, require ai_consent_version to equal
+            AI_CONSENT_VERSION (used for batch/stored runs). If False (normal AI
+            requests), any version in VALID_CONSENT_VERSIONS is accepted during
+            the rollout period.
+    """
     if not isinstance(data, dict) or data.get('ai_consent') is not True:
         raise ConsentRequiredError(
             'Explicit consent is required before sending code or metadata to third-party AI providers.'
@@ -310,6 +322,18 @@ def require_ai_consent(data):
         if raw_version is not None
         else AI_CONSENT_VERSION
     ) or AI_CONSENT_VERSION
+
+    if require_current_version and version != AI_CONSENT_VERSION:
+        raise ConsentRequiredError(
+            f'Consent version {version} is not current. '
+            f'Please re-consent to version {AI_CONSENT_VERSION}.'
+        )
+    elif version not in VALID_CONSENT_VERSIONS:
+        raise ConsentRequiredError(
+            f'Consent version {version} is not recognized. '
+            f'Please re-consent to version {AI_CONSENT_VERSION}.'
+        )
+
     consented_at = (
         parse_string(raw_at, 'ai_consent_at', min_len=0, max_len=64, strip=True)
         if raw_at is not None

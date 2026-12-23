@@ -9,7 +9,7 @@
 
 export const LEGAL_CONFIG = {
   // ── Policy versions (bump these to re-prompt consent) ──────────
-  policyVersion: '1.1.0',
+  policyVersion: '1.2.0',
   privacyLastUpdated: '2026-12-23',
   termsLastUpdated: '2026-10-02',
   cookiesLastUpdated: '2026-10-02',
