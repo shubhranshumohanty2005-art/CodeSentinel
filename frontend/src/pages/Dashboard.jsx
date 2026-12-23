@@ -13,15 +13,10 @@ import ConsentCheckbox from '../components/shared/ConsentCheckbox';
 import { useAuth } from '../hooks/useAuth';
 import { useRepos } from '../hooks/useRepos';
 import { useAiConsent } from '../hooks/useAiConsent';
-import { runHealthAgent } from '../api/client';
-import {
-  formatReviewedPRLabel,
-  getFailedPRs,
-  getFallbackNoticeText,
-  getHealthCounts,
-  isSummaryFallback,
-} from '../utils/repoHealth';
+import { runHealthAgent, runBatchHealth, getBatchRunStatus, cancelBatchRun } from '../api/client';
+import { formatReviewedPRLabel, getFailedPRs, getHealthCounts, isSummaryFallback } from '../utils/repoHealth';
 import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../utils/markdownSafety';
+import { ProgressBar } from '../components/shared/Loader';
 
 const SAFE_MARKDOWN_COMPONENTS = {
   a: ({ href, children }) => {
@@ -59,14 +54,6 @@ export default function Dashboard() {
   const { consented, consentRecord, setConsented } = useAiConsent();
   const consentRef = useRef(null);
 
-  const [healthLoading, setHealthLoading] = useState(false);
-  const [summaryRetrying, setSummaryRetrying] = useState(false);
-  const [healthProgress, setHealthProgress] = useState(null);
-  const [healthReport, setHealthReport] = useState(null);
-  const [healthError, setHealthError] = useState(null);
-  const [lastSummaryOnly, setLastSummaryOnly] = useState(false);
-  const [fieldErrors, setFieldErrors] = useState({});
-
   const { repos, loading: reposLoading, error: reposError, errorDetails: reposErrorDetails, fetchRepos } = useRepos();
   // Show all repos, connected ones first
   const sortedRepos = [...repos].sort((a, b) => (b.connected ? 1 : 0) - (a.connected ? 1 : 0));
@@ -85,6 +72,10 @@ export default function Dashboard() {
     }
     if (!consented) {
       nextErrors.consent = 'Please tick the AI consent box before running the Health Agent.';
+    }
+    // Check if consent version is old for batch runs
+    if (consentRecord && consentRecord.version !== AI_CONSENT_VERSION) {
+      nextErrors.consent = 'Your AI consent version is outdated. Please re-consent to continue.';
     }
     if (Object.keys(nextErrors).length > 0) {
       setFieldErrors(nextErrors);
@@ -116,6 +107,128 @@ export default function Dashboard() {
       setHealthProgress(null);
     }
   };
+
+  const handleRunBatchHealth = async () => {
+    if (!selectedRepo) {
+      setFieldErrors({ repo: 'Please select a repository before running the batch Health Agent.' });
+      return;
+    }
+    if (!consented) {
+      setFieldErrors({ consent: 'Please tick the AI consent box before running the batch Health Agent.' });
+      return;
+    }
+    // Check if consent version is old
+    if (consentRecord && consentRecord.version !== AI_CONSENT_VERSION) {
+      setBatchConsentVersionOld(true);
+      setFieldErrors({ consent: 'Your AI consent version is outdated. Please re-consent to run batch.' });
+      return;
+    }
+    setBatchConsentVersionOld(false);
+    setFieldErrors({});
+
+    setIsBatchMode(true);
+    setBatchRepoCount(1);
+    setBatchEstimatedTime(0);
+    setBatchProgress(null);
+    setBatchRunId(null);
+
+    // Determine repos to process - use selected repo or all connected
+    let reposToProcess = [];
+    if (selectedRepo) {
+      reposToProcess = [selectedRepo];
+    } else {
+      reposToProcess = sortedRepos.filter(r => r.connected).map(r => r.full_name);
+    }
+
+    if (reposToProcess.length === 0) {
+      setIsBatchMode(false);
+      setFieldErrors({ repo: 'No connected repositories available for batch processing.' });
+      return;
+    }
+
+    // Generate a run ID
+    const runId = `batch_${Date.now().toString(36)}`;
+    setBatchRunId(runId);
+
+    // Estimate time: ~10 seconds per repo as rough estimate
+    const estimatedPerRepo = 10; // seconds
+    const estimatedTime = reposToProcess.length * estimatedPerRepo;
+    setBatchEstimatedTime(estimatedTime);
+
+    setBatchProgress({ status: 'queued', percent: 0, message: `Starting batch on ${reposToProcess.length} repos...` });
+
+    try {
+      const res = await runBatchHealth(
+        consentRecord?.uid || '',
+        reposToProcess,
+        {
+          onProgress: (p) => {
+            // p format: [run_id, uid, percent, status, message]
+            const percent = p[2] || 0;
+            const status = p[3] || 'running';
+            const message = p[4] || '';
+            setBatchProgress({ status, percent, message });
+            // Auto-trigger next batch when current completes
+            if (status === 'done' || status === 'completed') {
+              handleRunBatchHealth();
+            }
+          },
+          requireCurrentVersion: true,
+        }
+      );
+      
+      setBatchProgress(prev => prev ? { ...prev, status: res.status, percent: 100, message: `Batch complete (${res.completedRepos}/${res.totalRepos} repos)` } : null);
+      setBatchRunId(res.runId || runId);
+      
+      // Auto-fetch status after a delay to show final status
+      if (res.status === 'completed') {
+        setTimeout(() => {
+          fetchBatchStatus();
+        }, 1000);
+      }
+    } catch (e) {
+      setBatchProgress({ status: 'error', percent: batchProgress?.percent || 0, message: e.message || 'Batch failed' });
+      setIsBatchMode(false);
+    }
+  };
+
+  const fetchBatchStatus = async () => {
+    if (!batchRunId) return;
+    try {
+      const res = await getBatchRunStatus(batchRunId);
+      setBatchProgress(prev => prev ? { ...prev, status: res.status, percent: res.percent || 100, message: res.message || '' } : null);
+      if (res.status === 'completed' || res.status === 'cancelled') {
+        setIsBatchMode(false);
+        // Auto-trigger next batch after completion
+        setTimeout(() => {
+          handleRunBatchHealth();
+        }, 2000);
+      }
+    } catch (e) {
+      console.error('Failed to fetch batch status:', e);
+    }
+  };
+
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [summaryRetrying, setSummaryRetrying] = useState(false);
+  const [healthProgress, setHealthProgress] = useState(null);
+  const [healthReport, setHealthReport] = useState(null);
+  const [healthError, setHealthError] = useState(null);
+  const [lastSummaryOnly, setLastSummaryOnly] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState({});
+
+  const [isBatchMode, setIsBatchMode] = useState(false);
+  const [batchRepoCount, setBatchRepoCount] = useState(0);
+  const [batchEstimatedTime, setBatchEstimatedTime] = useState(0);
+  const [batchProgress, setBatchProgress] = useState(null);
+  const [batchRunId, setBatchRunId] = useState(null);
+  const [batchConsentVersionOld, setBatchConsentVersionOld] = useState(false);
+
+  useEffect(() => {
+    if (!reposLoading && repos.length > 0) {
+      markOnce('dashboard-repos-dropdown-render');
+    }
+  }, [reposLoading, repos.length]);
 
   const renderRepoControls = () => {
     if (reposLoading) {
@@ -203,6 +316,14 @@ export default function Dashboard() {
         ))}
       </div>
 
+      {/* Re-consent banner */}
+      {batchConsentVersionOld && (
+        <div className="mb-3 p-3 rounded-lg border border-red-400/30 bg-red-500/10 text-red-100 text-sm animate-shake">
+          <span className="font-medium text-red-200">⚠️ </span>
+          <span>Your AI consent version is outdated. Please re-consent to continue with batch operations.</span>
+        </div>
+      )}
+
       {/* Repo Health Agent card */}
       <motion.div
         initial={{ opacity: 0, y: 20 }}
@@ -224,6 +345,23 @@ export default function Dashboard() {
             </div>
           </div>
 
+          {/* Estimate card shown only in batch mode */}
+          {isBatchMode && (
+            <div className="mb-4 p-4 bg-navy-800 rounded-xl border border-white/5">
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <div className="text-sm text-white/50">Estimated Duration</div>
+                  <div className="text-3xl font-bold text-accent">{batchEstimatedTime}s</div>
+                  <div className="text-xs text-white/40">approx. {batchEstimatedTime / 60}m {batchEstimatedTime % 60}s</div>
+                </div>
+                <div>
+                  <div className="text-sm text-white/50">Repos</div>
+                  <div className="text-3xl font-bold text-yellow-400">{batchRepoCount}</div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {fieldErrors.repo && (
             <p role="alert" className="text-xs text-red-300 mb-3">{fieldErrors.repo}</p>
           )}
@@ -241,8 +379,53 @@ export default function Dashboard() {
             }}
           />
 
+          {batchProgress && (
+            <div className="mb-3">
+              <ProgressBar percent={batchProgress.percent} status={batchProgress.status} message={batchProgress.message} />
+            </div>
+          )}
+
           {healthProgress && (
             <div className="mb-3 text-xs text-accent animate-pulse">{healthProgress}</div>
+          )}
+
+          {isBatchMode && (
+            <div className="mb-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (batchRunId) {
+                    cancelBatchRun(batchRunId).then(() => {
+                      setBatchProgress({ status: 'cancelled', percent: 100, message: 'Batch cancelled' });
+                      setIsBatchMode(false);
+                      setBatchRunId(null);
+                    });
+                  }
+                }}
+                disabled={!batchRunId}
+                className="btn-ghost text-xs py-1.5 px-3 border border-red-400/40 text-red-100 hover:bg-red-500/20 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleRunHealth}
+                disabled={healthLoading}
+                className="btn-accent text-xs py-1.5 px-4 disabled:opacity-50"
+              >
+                {healthLoading && !summaryRetrying ? 'Running...' : 'Run Health Check'}
+              </button>
+              {isBatchMode && (
+                <button
+                  type="button"
+                  onClick={handleRunHealth}
+                  disabled={healthLoading}
+                  className="btn-ghost text-xs py-1.5 px-3 border border-gray-400 text-white/50 disabled:opacity-50"
+                >
+                  Run Single
+                </button>
+              )}
+            </div>
           )}
 
           {healthError && (
@@ -305,7 +488,7 @@ export default function Dashboard() {
                           );
                         })}
                       </ul>
-                    )}
+                    ))}
                   </div>
                 )}
 

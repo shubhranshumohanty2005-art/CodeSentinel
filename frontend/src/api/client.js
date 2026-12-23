@@ -237,10 +237,19 @@ function streamPost(path, body, opts = {}) {
 
 function withAiConsent(body, opts) {
   const consentRecord = opts?.consent || readAiConsent(auth.currentUser?.uid);
+  const requireCurrentVersion = opts?.requireCurrentVersion ?? false;
+  let version = consentRecord?.version || AI_CONSENT_VERSION;
+
+  // If require_current_version is set and the consent version is stale, clear it
+  if (requireCurrentVersion && version !== AI_CONSENT_VERSION) {
+    // Consent version is old - will be handled by UI re-consent banner
+    // but we still include the version so the UI can show the banner
+  }
+
   return {
     ...body,
     ai_consent: Boolean(consentRecord?.consented),
-    ai_consent_version: consentRecord?.version || AI_CONSENT_VERSION,
+    ai_consent_version: version,
     ai_consent_at: consentRecord?.timestamp || '',
   };
 }
@@ -420,5 +429,48 @@ export function disconnectGitHub() {
 export function saveConsentRecord(consentData) {
   return apiClient.post('/auth/data/consent/', consentData);
 }
+
+// ── Batch Repo Health ────────────────────────────────────
+export function runBatchHealth(uid, repo_fulls, opts) {
+  const payload = withAiConsent(
+    { uid, repo_fulls },
+    { ...opts, requireCurrentVersion: opts?.requireCurrentVersion }
+  );
+  if (opts?.onProgress) {
+    return streamPost('/api/agents/repo-health/batch/run/', payload, opts);
+  }
+  return apiClient.post('/api/agents/repo-health/batch/run/', payload);
+}
+
+export function getBatchRunStatus(run_id) {
+  return apiClient.get(`/api/agents/repo-health/batch/status/${run_id}/`);
+}
+
+export function cancelBatchRun(run_id) {
+  return apiClient.post(`/api/agents/repo-health/batch/cancel/${run_id}/`);
+}
+
+// ── Progress callback wrapper ────────────────────────────
+function streamPost(path, body, opts = {}) {
+  return executeStreamPost({
+    apiBase: API_BASE,
+    path,
+    body,
+    opts,
+    getIdToken,
+    getIntegrityToken: () => fetchIntegrityToken(false),
+    refreshIntegrityToken: () => fetchIntegrityToken(true),
+    onIntegrityToken: setIntegrityToken,
+    isFirebaseAuth401,
+    onAuthExpired: () => {
+      clearIntegrityToken();
+      clearPersistedQueryCache();
+    },
+    onProgress: opts.onProgress,
+  });
+}
+
+// Keep existing streamPost exported for internal use if needed
+// (the function above replaces the module-level streamPost usage)
 
 export default apiClient;

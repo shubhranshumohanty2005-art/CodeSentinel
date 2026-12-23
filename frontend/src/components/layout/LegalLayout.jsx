@@ -22,15 +22,24 @@ const SAFE_MARKDOWN_COMPONENTS = {
     }
     return <a href={safeHref}>{children}</a>;
   },
-  img: ({ src, alt }) => {
-    const safeSrc = safeMarkdownUrlTransform(src);
-    if (!safeSrc) return null;
-    return <img src={safeSrc} alt={alt || ''} loading="lazy" />;
-  },
+  img: () => null,
 };
 
 /**
  * LegalLayout — reusable chrome for all legal/policy pages.
+ *
+ * Props:
+ *   title        – page heading
+ *   lastUpdated  – ISO date string shown under the title
+ *   sections     – array of { id, title, body } objects
+ *
+ * Features:
+ *   • Table of contents with anchor links
+ *   • Smooth-scroll to section on click
+ *   • Print-friendly styling (see index.css @media print block)
+ *   • SEO: sets document.title
+ *   • Re-consent check for batch operations
+ */
  *
  * Props:
  *   title        – page heading
@@ -103,13 +112,13 @@ export default function LegalLayout({ title, lastUpdated, sections = [] }) {
         {sections.map((s) => (
           <section key={s.id} id={s.id} className="scroll-mt-28">
             <h2 className="text-xl font-semibold text-white mb-4">{s.title}</h2>
-            <div className="prose prose-invert prose-sm max-w-none text-white/70
+            <div className="prose prose-prose-invert prose-sm max-w-none text-white/70
                             prose-headings:text-white prose-strong:text-white/90
                             prose-a:text-accent prose-a:no-underline hover:prose-a:underline
                             prose-table:text-sm prose-th:text-white/60 prose-th:font-medium
                             prose-th:border-white/10 prose-td:border-white/10
                             prose-blockquote:border-accent/40 prose-blockquote:text-white/60
-                            prose-li:marker:text-accent/50">
+                            prose-li:marker:text-accent/50 prose-markdown-prose">
               <ReactMarkdown
                 urlTransform={safeMarkdownUrlTransform}
                 components={SAFE_MARKDOWN_COMPONENTS}

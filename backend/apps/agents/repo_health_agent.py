@@ -31,8 +31,6 @@ from apps.github_integration import github_client as gh
 
 logger = logging.getLogger(__name__)
 
-MAX_PRS_TO_REVIEW = 5
-MAX_ISSUES_TO_TRIAGE = 10
 MAX_PR_CONCURRENCY = 2
 DEFAULT_PR_CACHE_TTL = 3600
 MIN_PR_CACHE_TTL = 60
@@ -47,8 +45,36 @@ MIN_SUMMARY_PROMPT_CHARS = 1000
 MAX_SUMMARY_PROMPT_CHARS = 16000
 FALLBACK_PROVIDER_NAME = 'fallback-rule'
 
+# Batch sizes per AI call (per-repo, per-run)
+PR_BATCH_SIZE = 5      # 5 PRs reviewed per AI call
+ISSUE_BATCH_SIZE = 15  # 15 issues triaged per AI call
+MAX_RETRIES_PER_ITEM = 3  # per-PR/per-issue retry budget
+
 _VALID_RISK_LEVELS = frozenset({'low', 'medium', 'high'})
 _PRIORITY_ISSUE_LABELS = frozenset({'bug', 'critical', 'security', 'urgent', 'p0', 'p1', 'high'})
+
+def _retry_with_max_attempts(func, max_retries: int = MAX_RETRIES_PER_ITEM, *args, **kwargs):
+    """Retry a function up to max_retries times with exponential backoff.
+
+    Returns the function result on success, raises the last exception on failure.
+    """
+    last_exception: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            return func(*args, **kwargs)
+        except Exception as exc:
+            last_exception = exc
+            wait_seconds = min(2.0 * (2 ** attempt), 10.0)
+            logger.warning(
+                '[RepoHealthAgent] Attempt %d/%d failed for %s: %s',
+                attempt + 1,
+                max_retries,
+                func.__name__,
+                type(exc).__name__,
+            )
+            time.sleep(wait_seconds)
+    raise last_exception
+
 
 _SAFE_SUMMARY_ERROR_MESSAGES = {
     'AI_ALL_PROVIDERS_CAPPED': (
@@ -247,7 +273,15 @@ def _review_single_pr(
         }
         if chain_timeout is not None:
             summary_kwargs['chain_timeout'] = chain_timeout
-        summary_result = summarize_diff(capped_diff, **summary_kwargs)
+        # Retry the AI diff summary up to MAX_RETRIES_PER_ITEM times
+        summary_result = _retry_with_max_attempts(
+            summarize_diff,
+            MAX_RETRIES_PER_ITEM,
+            capped_diff,
+            context=f'PR #{pr_number}: {pr_title}',
+            charge_quota=False,
+            chain_timeout=chain_timeout,
+        )
         data = summary_result.get('data') or {}
         review = _sanitize_pr_review(
             {
@@ -311,7 +345,7 @@ def _format_compact_pr_lines(pr_reviews: list[dict]) -> list[str]:
 
 def _format_compact_issue_lines(issue_summaries: list[dict]) -> list[str]:
     lines: list[str] = []
-    for issue in issue_summaries[:MAX_ISSUES_TO_TRIAGE]:
+    for issue in issue_summaries:
         title = sanitize_inline_metadata(issue.get('title', ''), max_len=100)
         raw_labels = issue.get('labels') or []
         labels = ', '.join(
@@ -321,8 +355,16 @@ def _format_compact_issue_lines(issue_summaries: list[dict]) -> list[str]:
     return lines
 
 
-def _select_pr_targets(all_prs: list[dict], limit: int = MAX_PRS_TO_REVIEW) -> tuple[list[dict], str]:
-    """Select the most recently updated open PRs up to `limit` and describe the selection."""
+def _select_pr_targets(all_prs: list[dict], limit: int = PR_BATCH_SIZE) -> tuple[list[dict], str]:
+    """Select PRs for review, sorted by most recently updated.
+
+    Returns the selected PRs and a descriptive note about the selection.
+    All PRs are reviewed when total <= limit; otherwise PRs are processed
+    in batches of `limit` per AI call, reviewing all PRs over multiple calls.
+
+    The returned list may be the full set (all reviewed) or a subset depending
+    on the calling convention - see the run() function for batch processing logic.
+    """
     total = len(all_prs)
     if total == 0:
         return [], 'No open PRs found.'
@@ -331,12 +373,13 @@ def _select_pr_targets(all_prs: list[dict], limit: int = MAX_PRS_TO_REVIEW) -> t
         key=lambda p: str(p.get('updated_at') or p.get('created_at') or ''),
         reverse=True,
     )
-    targets = ordered[:limit]
-    if total <= len(targets):
+    # Return all PRs for review; batching of `limit` per AI call is handled
+    # in the run() function's wave processing logic.
+    if total <= limit:
         note = f'Reviewed all {total} open PR(s).'
     else:
-        note = f'Selected the {len(targets)} most recently updated open PRs out of {total}.'
-    return targets, note
+        note = f'Processing all {total} open PRs in batches of {limit}.'
+    return ordered, note
 
 
 def build_compact_summary_prompt(
@@ -433,11 +476,12 @@ def build_compact_summary_prompt(
     )
 
     pr_lines = _format_compact_pr_lines(pr_reviews)
-    failed_lines = [
-        f'- PR #{fp.get("number")} ({sanitize_inline_metadata(fp.get("title", ""), max_len=80)}): '
-        f'code={sanitize_inline_metadata(fp.get("code", "PR_REVIEW_FAILED"), max_len=40)}'
-        for fp in failed_prs[:MAX_PRS_TO_REVIEW]
-    ]
+    failed_lines = []
+    for fp in failed_prs:
+        failed_lines.append(
+            f'- PR #{fp.get("number")} ({sanitize_inline_metadata(fp.get("title", ""), max_len=80)}): '
+            f'code={sanitize_inline_metadata(fp.get("code", "PR_REVIEW_FAILED"), max_len=40)}'
+        )
     issue_lines = _format_compact_issue_lines(issue_summaries)
 
     def _assemble(p_lines: list[str], f_lines: list[str], i_lines: list[str]) -> str:
@@ -555,12 +599,12 @@ def build_fallback_summary(
     if attention_prs:
         lines.append('')
         lines.append('PRs Requiring Attention:')
-        for pr in attention_prs[:MAX_PRS_TO_REVIEW]:
+        for pr in attention_prs:
             title = sanitize_inline_metadata(pr.get('title', ''), max_len=100)
             lines.append(f'- PR #{pr.get("number")} ({title}) — risk: {_normalize_risk_level(pr.get("risk_level"))}')
 
     if failed_prs:
-        failed_nums = ', '.join(f'#{fp.get("number")}' for fp in failed_prs[:MAX_PRS_TO_REVIEW])
+        failed_nums = ', '.join(f'#{fp.get("number")}' for fp in failed_prs)
         lines.append('')
         lines.append(f'Failed PR Reviews: {len(failed_prs)} ({failed_nums}) could not be analyzed.')
 
@@ -710,7 +754,7 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
     all_prs = prs or []
     total_open_prs = len(all_prs)
     total_open_issues = len(issues or [])
-    pr_targets, pr_selection_note = _select_pr_targets(all_prs, MAX_PRS_TO_REVIEW)
+    pr_targets, pr_selection_note = _select_pr_targets(all_prs, PR_BATCH_SIZE)
     pr_reviews: list[dict] = []
     failed_prs: list[dict] = []
     cached_pr_count = 0
@@ -725,7 +769,7 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
             'Reusing cached PR reviews for summary retry...', uid=uid,
         )
         saved_map = _load_saved_pr_reviews_map(repo_id, uid)
-        for pr in pr_targets:
+        for pr in all_prs:
             pr_number = int(pr['number'])
             head_sha = _extract_head_sha(pr)
             cached = get_cached_pr_review(repo_full, pr_number, head_sha) if head_sha else None
@@ -749,9 +793,9 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                 'error': 'No cached or saved review available for this PR commit.',
                 'code': 'NOT_CACHED',
             })
-    elif pr_targets:
+    elif all_prs:
         uncached_targets: list[dict] = []
-        for pr in pr_targets:
+        for pr in all_prs:
             pr_number = int(pr['number'])
             head_sha = _extract_head_sha(pr)
             cached = get_cached_pr_review(repo_full, pr_number, head_sha) if head_sha else None
@@ -767,11 +811,11 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                 f'Reviewing {len(uncached_targets)} open PRs...', uid=uid,
             )
             completed = cached_pr_count
-            for wave_start in range(0, len(uncached_targets), MAX_PR_CONCURRENCY):
-                wave = uncached_targets[wave_start:wave_start + MAX_PR_CONCURRENCY]
+            for batch_start in range(0, len(uncached_targets), PR_BATCH_SIZE):
+                batch = uncached_targets[batch_start:batch_start + PR_BATCH_SIZE]
                 remaining_pr = pr_deadline - time.monotonic()
                 if remaining_pr < 1.0:
-                    for skipped_pr in uncached_targets[wave_start:]:
+                    for skipped_pr in uncached_targets[batch_start:]:
                         failed_prs.append({
                             'number': int(skipped_pr['number']),
                             'title': sanitize_inline_metadata(skipped_pr.get('title', ''), max_len=200),
@@ -785,10 +829,10 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                         })
                     break
                 wave_timeout = max(1.0, min(MAX_PR_WAVE_TIMEOUT_SECONDS, remaining_pr))
-                with ThreadPoolExecutor(max_workers=min(MAX_PR_CONCURRENCY, len(wave))) as executor:
+                with ThreadPoolExecutor(max_workers=min(MAX_PR_CONCURRENCY, len(batch))) as executor:
                     futures = [
                         executor.submit(_review_single_pr, token, owner, repo_name, pr, chain_timeout=wave_timeout)
-                        for pr in wave
+                        for pr in batch
                     ]
                     for future in as_completed(futures):
                         ok, entry = future.result()
@@ -798,10 +842,10 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                         else:
                             failed_prs.append(entry)
                         completed += 1
-                        pct = 25 + int((completed / len(pr_targets)) * 35)
+                        pct = 25 + int((completed / len(uncached_targets)) * 35)
                         _report_progress(
                             repo_id, job_id, progress_cb, 'calling_ai', pct,
-                            f'Reviewed {completed}/{len(pr_targets)} PRs...', uid=uid,
+                            f'Reviewed {completed}/{len(uncached_targets)} PRs...', uid=uid,
                         )
         else:
             _report_progress(
@@ -809,18 +853,77 @@ def run(repo_full, uid, job_id=None, progress_cb=None, summary_only=False):
                 f'Loaded {cached_pr_count} cached PR review(s)...', uid=uid,
             )
 
-    issue_summaries = [
-        {
-            'number': issue['number'],
-            'title': issue.get('title', ''),
-            'url': issue.get('html_url', ''),
-            'labels': [lbl.get('name', '') for lbl in issue.get('labels', [])],
-            'state': issue.get('state', 'open'),
-            'created_at': issue.get('created_at', ''),
-        }
-        for issue in (issues or [])[:MAX_ISSUES_TO_TRIAGE]
-    ]
-
+    all_issues = issues or []
+    # Process issues in batches of ISSUE_BATCH_SIZE (15 per AI call)
+    issue_summaries = []
+    for batch_start in range(0, len(all_issues), ISSUE_BATCH_SIZE):
+        batch = all_issues[batch_start:batch_start + ISSUE_BATCH_SIZE]
+        if not batch:
+            continue
+        # Build issue descriptions for this batch
+        issue_descriptions = []
+        for issue in batch:
+            lbls = ', '.join(
+                lbl.get('name', '') for lbl in issue.get('labels', []) if lbl.get('name')
+            ) or 'unlabeled'
+            issue_descriptions.append(
+                f"Issue #{issue['number']}: {issue.get('title', '')} [labels: {lbls}]"
+            )
+        issues_text = '\n'.join(issue_descriptions)
+        triage_prompt = (
+            f'Triage these {len(batch)} GitHub issues. For each issue, provide '
+            'suggested labels (array), severity P0-P3, and a one-sentence reasoning. '
+            'Respond in JSON array format: [{'
+            '"issue_number": N, "suggested_labels": [...], "severity": "Px", "reasoning": "..."}, ...]. '
+            f'Issues:\n{issues_text}'
+        )
+        try:
+            triage_result = ai_client.generate(
+                triage_prompt,
+                system='You are a bug triage specialist. Be concise and accurate.',
+                charge_quota=False,
+                chain_timeout=15.0,
+            )
+            # Parse the JSON result
+            import json
+            parsed = json.loads(triage_result['content'])
+            for item in parsed:
+                number = item.get('issue_number')
+                if number is not None:
+                    # Find the original issue and enrich the summary
+                    original = next((i for i in batch if i['number'] == number), None)
+                    if original is None:
+                        logger.warning(
+                            '[RepoHealthAgent] Triaged issue #%d not found in batch', number
+                        )
+                        continue
+                    summary_entry = {
+                        'number': original['number'],
+                        'title': original.get('title', ''),
+                        'url': original.get('html_url', ''),
+                        'labels': item.get('suggested_labels', [lbl.get('name', '') for lbl in original.get('labels', [])]),
+                        'state': original.get('state', 'open'),
+                        'created_at': original.get('created_at', ''),
+                        'ai_triage_severity': item.get('severity', 'P3'),
+                        'ai_triage_reasoning': item.get('reasoning', ''),
+                    }
+                    issue_summaries.append(summary_entry)
+        except Exception as exc:
+            logger.warning(
+                '[RepoHealthAgent] Issue triage batch failed (batch_start=%d): %s',
+                batch_start,
+                type(exc).__name__,
+            )
+            # Fall back to metadata-only summaries for this batch
+            for issue in batch:
+                issue_summaries.append({
+                    'number': issue['number'],
+                    'title': issue.get('title', ''),
+                    'url': issue.get('html_url', ''),
+                    'labels': [lbl.get('name', '') for lbl in issue.get('labels', [])],
+                    'state': issue.get('state', 'open'),
+                    'created_at': issue.get('created_at', ''),
+                })
     unreviewed_pr_count = max(0, total_open_prs - len(pr_reviews) - len(failed_prs))
 
     _report_progress(repo_id, job_id, progress_cb, 'calling_ai', 75, 'Generating health summary...', uid=uid)

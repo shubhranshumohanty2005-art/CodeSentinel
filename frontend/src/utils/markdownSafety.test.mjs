@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { safeMarkdownUrlTransform, isExternalHttpUrl } from './markdownSafety.js';
+import { AI_CONSENT_VERSION, readAiConsent, writeAiConsent } from './aiConsent.js';
 
 test('safeMarkdownUrlTransform allows https, http, mailto, hash fragments, and safe relative paths', () => {
   assert.equal(safeMarkdownUrlTransform('https://github.com/octo/app'), 'https://github.com/octo/app');
@@ -44,4 +45,8 @@ test('isExternalHttpUrl detects http and https URLs only', () => {
   assert.equal(isExternalHttpUrl('#section'), false);
   assert.equal(isExternalHttpUrl('mailto:a@b.com'), false);
   assert.equal(isExternalHttpUrl(''), false);
+});
+
+test('AI_CONSENT_VERSION is the expected version string', () => {
+  assert.equal(AI_CONSENT_VERSION, '2026-12-24');
 });

@@ -145,7 +145,9 @@ def validate_schema(data, schema, *, allow_empty=False, strict=True):
     return validated
 
 
-AI_CONSENT_VERSION = '2026-12-04'
+AI_CONSENT_VERSION = '2026-12-24'
+
+VALID_CONSENT_VERSIONS = frozenset({'2026-12-04', '2026-12-23', '2026-12-24'})
 
 
 def require_object_body(data, *, allow_empty=True):
@@ -297,24 +299,68 @@ def validate_function_name(value, field_name='function_name'):
     return cleaned or None
 
 
-def require_ai_consent(data):
-    """Ensure request payload carries explicit `ai_consent: true` before invoking AI."""
+def require_ai_consent(data, require_current_version=False):
+    """Ensure request payload carries explicit `ai_consent: true` before invoking AI.
+
+    Args:
+        data: Request payload dict.
+        require_current_version: If True, only the current AI_CONSENT_VERSION
+            ('2026-12-24') is accepted. This is intended for batch runs.
+            Normal routes accept any valid version during rollout.
+
+    Returns:
+        dict with 'version' and 'consented_at' keys.
+
+    Raises:
+        ConsentRequiredError: If consent is missing or false.
+        InputValidationError: If version is not valid or (if
+            require_current_version=True) is not the current version.
+    """
     if not isinstance(data, dict) or data.get('ai_consent') is not True:
         raise ConsentRequiredError(
             'Explicit consent is required before sending code or metadata to third-party AI providers.'
         )
     raw_version = data.get('ai_consent_version')
     raw_at = data.get('ai_consent_at')
-    version = (
-        parse_string(raw_version, 'ai_consent_version', min_len=0, max_len=32, strip=True)
-        if raw_version is not None
-        else AI_CONSENT_VERSION
-    ) or AI_CONSENT_VERSION
+
+    # Determine the consent version: use provided version or default to current
+    # New users get AI_CONSENT_VERSION = '2026-12-24'; old users keep their version
+    # during rollout, so we only apply the current version requirement when
+    # require_current_version=True.
+    if raw_version is not None:
+        version = (
+            parse_string(raw_version, 'ai_consent_version', min_len=0, max_len=32, strip=True)
+            or AI_CONSENT_VERSION
+        )
+    else:
+        version = AI_CONSENT_VERSION
+
     consented_at = (
         parse_string(raw_at, 'ai_consent_at', min_len=0, max_len=64, strip=True)
         if raw_at is not None
         else ''
     )
+
+    # Always validate that the version is in the set of valid versions.
+    # During rollout, old versions (2026-12-04, 2026-12-23) are accepted for
+    # normal routes; batch runs require the current version.
+    if version not in VALID_CONSENT_VERSIONS:
+        raise InputValidationError(
+            f"AI consent version '{version}' is not valid. "
+            f"Valid versions: {sorted(VALID_CONSENT_VERSIONS)}. "
+            f"Please re-consent to continue."
+        )
+
+    # If require_current_version is True (batch runs), only the current version
+    # '2026-12-24' is accepted. Old valid versions are rejected, forcing re-consent.
+    if require_current_version and version != AI_CONSENT_VERSION:
+        raise InputValidationError(
+            f"AI consent version '{version}' is not the current version. "
+            f"Valid versions: {sorted(VALID_CONSENT_VERSIONS)}. "
+            f"Batch runs require the current version ('{AI_CONSENT_VERSION}'). "
+            f"Please re-consent to continue."
+        )
+
     return {
         'version': version,
         'consented_at': consented_at,
