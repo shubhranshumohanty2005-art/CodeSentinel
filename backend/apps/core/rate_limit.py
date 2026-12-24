@@ -86,6 +86,15 @@ _STORE_ERROR_MAX = 5
 _store_error_lock = threading.Lock()
 _store_errors: list[dict[str, str]] = []
 
+_STORE_CAP_COOLDOWN_SECONDS = 15 * 60
+_STORE_CAP_ERROR_LABELS = frozenset({
+    'max_requests_limit_exceeded',
+    'max_daily_request_limit_exceeded',
+})
+_store_cap_lock = threading.Lock()
+_store_cap_until = 0.0
+_store_cap_probing = False
+
 # Ordered (needle, label) pairs. The label is a fixed token; the raw message is never kept.
 _STORE_ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
     ('oom command not allowed', 'OOM'),
@@ -142,6 +151,58 @@ def _is_live_connection_error(exc: Exception) -> bool:
         return False
 
 
+def _trip_store_cap_cooldown(now: float | None = None) -> None:
+    """Pause Redis rate-limit attempts for 15 minutes after a store request-cap error."""
+    global _store_cap_until, _store_cap_probing
+    ts = time.time() if now is None else float(now)
+    with _store_cap_lock:
+        _store_cap_until = ts + _STORE_CAP_COOLDOWN_SECONDS
+        _store_cap_probing = False
+
+
+def _clear_store_cap_cooldown() -> None:
+    """Clear the store request-cap cooldown after a successful probe."""
+    global _store_cap_until, _store_cap_probing
+    with _store_cap_lock:
+        _store_cap_until = 0.0
+        _store_cap_probing = False
+
+
+def _check_store_cap_gate(now: float) -> bool:
+    """
+    Gate Redis calls while in store-cap cooldown.
+
+    Returns False during the 15-minute cooldown, allows exactly one probe once
+    the cooldown expires, and returns False to concurrent callers while probing.
+    """
+    global _store_cap_probing
+    with _store_cap_lock:
+        if _store_cap_until <= 0.0:
+            return True
+        if now < _store_cap_until:
+            return False
+        if _store_cap_probing:
+            return False
+        _store_cap_probing = True
+        return True
+
+
+def is_store_capped() -> bool:
+    """Return True when the latest store error is a request cap or cooldown is active."""
+    with _store_cap_lock:
+        if _store_cap_until > 0.0:
+            return True
+    with _store_error_lock:
+        if _store_errors and _store_errors[-1].get('error') in _STORE_CAP_ERROR_LABELS:
+            return True
+    return False
+
+
+def reset_store_cap_cooldown() -> None:
+    """Clear the store request-cap cooldown (for tests)."""
+    _clear_store_cap_cooldown()
+
+
 def _record_store_error(exc: Exception, *, path: str, command: str) -> None:
     """
     Record a sanitized Redis failure (class name, labeled error, path, command, timestamp).
@@ -160,6 +221,8 @@ def _record_store_error(exc: Exception, *, path: str, command: str) -> None:
         _store_errors.append(entry)
         if len(_store_errors) > _STORE_ERROR_MAX:
             del _store_errors[: len(_store_errors) - _STORE_ERROR_MAX]
+    if entry['error'] in _STORE_CAP_ERROR_LABELS:
+        _trip_store_cap_cooldown()
     logger.warning(
         'Rate limit store error (%s path=%s command=%s): %s',
         entry['exception'],
@@ -184,9 +247,10 @@ def get_recent_store_errors() -> list[dict[str, str]]:
 
 
 def reset_store_errors() -> None:
-    """Clear the sanitized store-error ring buffer (for tests)."""
+    """Clear the sanitized store-error ring buffer and cap cooldown (for tests)."""
     with _store_error_lock:
         _store_errors.clear()
+    _clear_store_cap_cooldown()
 
 _TIER_ENV_SPECS: dict[str, tuple[str, int, int, bool, bool]] = {
     # tier: (env_var, default_limit, window_seconds, fail_closed, uses_daily_user_cap)
@@ -336,7 +400,9 @@ def _budget_ratio() -> float:
 
 
 def _budget_mode() -> str:
-    """Return 'normal', 'warning' (>=70%) or 'critical' (>=90%)."""
+    """Return 'store_capped', 'normal', 'warning' (>=70%) or 'critical' (>=90%)."""
+    if is_store_capped():
+        return 'store_capped'
     ratio = _budget_ratio()
     if ratio >= _BUDGET_CRITICAL_RATIO:
         return 'critical'
@@ -550,6 +616,9 @@ def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tu
 
     Returns `(counts, backend)` where backend is 'upstash_rest' or 'redis'.
     """
+    if not _check_store_cap_gate(now):
+        raise ConnectionError('Redis store request cap cooldown active')
+
     upstash = _get_upstash_credentials()
     if upstash is not None:
         try:
@@ -632,6 +701,9 @@ def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tu
                 path='rest' if upstash is not None else 'redis_url',
                 command='zset_pipeline',
             )
+            if _classify_store_error(exc) in _STORE_CAP_ERROR_LABELS:
+                _trip_store_cap_cooldown(now)
+                raise exc
             if attempt < _UPSTASH_MAX_RETRIES - 1:
                 if upstash is None and _is_live_connection_error(exc):
                     try:
@@ -662,6 +734,7 @@ def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tu
             raise last_exc
 
     # The trailing INCRBY returns the new daily total: update the local budget cache.
+    _clear_store_cap_cooldown()
     if include_budget_expire:
         _mark_budget_day(budget_key)
     try:
@@ -1372,6 +1445,7 @@ def reset_local_state() -> None:
     reset_degraded_mode()
     reset_in_process_state()
     reset_redis_budget_state()
+    reset_store_cap_cooldown()
     reset_clone_ban_cache()
     try:
         from apps.core.status_snapshot import reset_status_snapshot
