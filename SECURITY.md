@@ -16,9 +16,11 @@ Security fixes are applied to `main` and the latest tagged release:
 
 **Please do NOT open public GitHub issues for security vulnerabilities.**
 
-Report vulnerabilities privately using GitHub's **Private Vulnerability Reporting** form:
+Report vulnerabilities privately using GitHub's **Private Vulnerability Reporting** form (preferred):
 
 - https://github.com/shubhranshumohanty2005-art/CodeSentinel/security/advisories/new
+
+If you are unable to use GitHub Private Vulnerability Reporting, you may send a private report to the published legal contact email listed in [`LICENSE`](LICENSE) and [`TERMS.md`](TERMS.md): `shubhranshumohanty2005@gmail.com`.
 
 ### What to Include
 
@@ -33,12 +35,14 @@ Do **not** include live user credentials, real GitHub OAuth tokens, or Firebase 
 
 ## Response Targets
 
+Target initial response is within **7 days** of receiving a private report:
+
 | Severity | Initial Acknowledgment | Target Fix / Advisory |
 | --- | --- | --- |
-| Critical | Within 3 days | Within 7 days |
-| High | Within 3 days | Within 14 days |
-| Medium | Within 3 days | Within 30 days |
-| Low | Within 3 days | Within 60 days |
+| Critical | Within 7 days | Within 7 days |
+| High | Within 7 days | Within 14 days |
+| Medium | Within 7 days | Within 30 days |
+| Low | Within 7 days | Within 60 days |
 
 ---
 
@@ -51,7 +55,7 @@ In scope:
 - Firestore & Realtime Database security rules (`infra/firestore.rules`, `infra/database.rules.json`)
 
 Out of scope:
-- Volumetric/DoS traffic or brute-force exhaustion against hosted free-tier infrastructure (Render Free `512 MB` / `0.1 CPU`, Upstash Free Redis, Vercel Hobby, Firebase Spark, or free AI provider quotas)
+- Volumetric/DoS traffic or brute-force exhaustion against hosted free-tier infrastructure (Render Free `512 MB` / `0.1 CPU`, Redis Cloud Free / Upstash Free Redis, Vercel Hobby, Firebase Spark, or free AI provider quotas)
 - Social engineering, phishing, or physical attacks
 - Vulnerabilities in third-party services outside CodeSentinel's repository code (report those upstream to the respective vendor)
 
@@ -150,8 +154,10 @@ Follow this order whenever a credential is suspected exposed or during scheduled
    - Create a new service account key in Google Cloud IAM, deploy it to Render / Secret Manager, verify `/api/health?deep=true`, and **delete/disable the old key** in GCP IAM.
 5. **AI Provider Keys (`NVIDIA_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`):**
    - Generate replacement keys in each provider console, update Render / Secret Manager, and revoke the old keys immediately.
-6. **`REDIS_URL` (Upstash):**
-   - Rotate the Upstash Redis password/token, update `REDIS_URL` (`rediss://...`) in Render / Secret Manager, and redeploy.
+6. **`REDIS_URL` (Redis Cloud Free active store / Upstash fallback):**
+   - For Redis Cloud Free (active store: `30 MB` RAM, `30` connections, `100` ops/sec, `5 GB/mo` bandwidth, ephemeral), regenerate the default user password in Redis Cloud, update `REDIS_URL` in Render / Secret Manager (removing `UPSTASH_REDIS_REST_*` if set), and redeploy.
+   - If using Upstash Redis, rotate the Upstash Redis password/token, update `REDIS_URL` (`rediss://...`) in Render / Secret Manager, and redeploy.
+   - Flushing Redis resets rate-limit windows, daily budget/usage/provider quota caches, SSE slots, batch locks, and L2 caches only (Firestore remains the system of record).
 7. **Post-Rotation Verification:**
    - Run `GET /api/health?deep=true` and confirm `redis: ok` and `firebase: ok`.
    - Trigger `.github/workflows/prod-monitor.yml` via `workflow_dispatch` to confirm end-to-end health.
@@ -163,7 +169,7 @@ Follow this order whenever a credential is suspected exposed or during scheduled
 - **Render Environment (`backend/`):** Confirmed `CORS_ALLOWED_ORIGINS=https://code-sentinel-seven.vercel.app` and `DJANGO_DEBUG=False` behavior live (`CORS` exact origin match, `404` JSON without stack traces, `localhost` blocked). *(Exact Render dashboard values remain dashboard-private.)*
 - **Google Cloud / Firebase API Key Restrictions:** Completed by owner on 2026-12-13 in Google Cloud Console (`https://code-sentinel-seven.vercel.app/*` HTTP referrer + Firebase API restrictions).
 - **GitHub Secret Scanning & Dependabot:** Confirmed enabled via GitHub API on 2026-12-13 (`secret_scanning`, `secret_scanning_push_protection`, Dependabot `vulnerability-alerts`, and `dependabot_security_updates`).
-- **GitHub `main` Branch Ruleset (Complete):** Active ruleset `"Protect main"` (id 28809479) enforces deletion and non-fast-forward blocks, requires pull requests (`required_approving_review_count: 0`, `dismiss_stale_reviews_on_push: true`, `required_review_thread_resolution: true`, `bypass_actors: []`), and requires all 8 CI/Security status checks with strict policy (`backend`, `frontend`, `firebase-rules`, `docker`, `Secret Scan (Gitleaks)`, `Dependency & Static Security Audit`, `CodeQL SAST (python)`, `CodeQL SAST (javascript-typescript)`).
+- **GitHub `main` Branch Ruleset (Complete):** Active ruleset `"Protect main"` (id 28809479) enforces deletion and non-fast-forward blocks plus `required_linear_history` (linear history added 2026-12-24), requires pull requests (`required_approving_review_count: 0`, `dismiss_stale_reviews_on_push: true`, `required_review_thread_resolution: true`, `bypass_actors: []`), and requires all 8 CI/Security status checks with strict policy (`backend`, `frontend`, `firebase-rules`, `docker`, `Secret Scan (Gitleaks)`, `Dependency & Static Security Audit`, `CodeQL SAST (python)`, `CodeQL SAST (javascript-typescript)`).
 - **Vercel Dashboard & Account 2FA/Passkeys:** Deployment Protection, Vercel Firewall, Vercel Web Analytics, and hardware/app 2FA across GitHub, Vercel, Render, Firebase/GCP, and Upstash completed by owner on 2026-12-13.
 - **Authenticated Smoke Test (GitHub sign-in → session → repo load → PR Review):** Verified works, manually, by the owner on 2026-12-13. Automated re-runs require a throwaway `TEST_GITHUB_USER` / `TEST_GITHUB_PASSWORD` account, which is not stored in the repo.
 - **Frontend and authenticated flow manually verified by owner on 2026-12-13, main c4a8479.**
