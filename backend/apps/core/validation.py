@@ -4,8 +4,13 @@
 """Strict input validation and schema helpers to prevent IDOR, mass assignment, and injection."""
 import re
 from urllib.parse import urlparse
+from apps.github_integration.url_safety import (
+    MSG_REPO_FORMAT,
+    SAFE_REPO_VALIDATION_MESSAGES,
+    validate_github_owner,
+    validate_github_repo,
+)
 
-_OWNER_OR_REPO_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?$')
 _REPO_ID_RE = re.compile(r'^[A-Za-z0-9._-]{3,205}$')
 _REF_RE = re.compile(r'^[A-Za-z0-9._~^/-]{1,120}$')
 _JOB_ID_RE = re.compile(r'^[A-Za-z0-9_-]{4,80}$')
@@ -368,23 +373,24 @@ def require_ai_consent(data, require_current_version=False):
 
 
 def parse_repo_full_name(repo_full):
-    """Validate and split `owner/repo` into `(owner, repo_name, repo_id)`."""
+    """Validate and split `owner/repo` into `(owner, repo_name, repo_id)` using GitHub's rules."""
     if not isinstance(repo_full, str):
-        raise InputValidationError('repo must be a string in "owner/name" format')
+        raise InputValidationError(MSG_REPO_FORMAT)
 
     cleaned = repo_full.strip()
     parts = cleaned.split('/')
     if len(parts) != 2:
-        raise InputValidationError('repo must be in "owner/name" format')
+        raise InputValidationError(MSG_REPO_FORMAT)
 
-    owner, repo_name = parts
-    if (
-        not _OWNER_OR_REPO_RE.match(owner)
-        or not _OWNER_OR_REPO_RE.match(repo_name)
-        or '..' in owner
-        or '..' in repo_name
-    ):
-        raise InputValidationError('Invalid repository owner or name')
+    raw_owner, raw_repo = parts
+    try:
+        owner = validate_github_owner(raw_owner)
+        repo_name = validate_github_repo(raw_repo)
+    except ValueError as exc:
+        msg = str(exc)
+        raise InputValidationError(
+            msg if msg in SAFE_REPO_VALIDATION_MESSAGES else MSG_REPO_FORMAT
+        ) from exc
 
     return owner, repo_name, f'{owner}_{repo_name}'
 
