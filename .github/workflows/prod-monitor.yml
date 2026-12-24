@@ -186,7 +186,7 @@ jobs:
           warnings = []
 
           def check_backend_status():
-              nonlocal last_status_result
+              global last_status_result
               status, data = status_mod.fetch_status(
                   f"{BACKEND_URL}/api/status",
                   timeout=REQUEST_TIMEOUT_SECONDS,
