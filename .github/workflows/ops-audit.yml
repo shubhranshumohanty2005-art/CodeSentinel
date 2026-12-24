@@ -1,0 +1,234 @@
+# Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
+# Proprietary and confidential. See LICENSE and TERMS.md.
+
+name: Weekly Ops Audit
+
+on:
+  schedule:
+    # Mondays at 06:17 UTC
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: ops-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Audit Backups and Dependabot Queue
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+      pull-requests: read
+    steps:
+      # No third-party actions required; uses only built-in gh CLI and python3.
+      - name: Check backup artifact freshness and Dependabot PR queue
+        id: audit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          from datetime import datetime, timezone
+
+          BACKUP_WORKFLOW = "firestore-backup.yml"
+          BACKUP_MAX_AGE_DAYS = 10
+          DEPENDABOT_MAX_OPEN_PRS = 5
+          REPORT_PATH = os.path.join(os.environ["RUNNER_TEMP"], "ops-audit.md")
+
+          repo = os.environ["REPO"]
+          now = datetime.now(timezone.utc)
+
+
+          def gh_json(args: list[str]):
+              proc = subprocess.run(
+                  ["gh", *args],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              return json.loads(proc.stdout)
+
+
+          def parse_iso(ts: str) -> datetime:
+              return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+          # (a) Check latest non-expired firestore-backup.yml artifact freshness.
+          runs_payload = gh_json([
+              "api",
+              f"repos/{repo}/actions/workflows/{BACKUP_WORKFLOW}/runs?per_page=10",
+          ])
+          runs = runs_payload.get("workflow_runs") or []
+
+          latest_artifact = None
+          latest_run_id = None
+          for run in runs:
+              run_id = run.get("id")
+              if not run_id:
+                  continue
+              artifacts_payload = gh_json([
+                  "api",
+                  f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=20",
+              ])
+              candidates = [
+                  a for a in (artifacts_payload.get("artifacts") or [])
+                  if not a.get("expired") and str(a.get("name", "")).startswith("firestore-backup-")
+              ]
+              if candidates:
+                  candidates.sort(key=lambda a: a.get("created_at", ""), reverse=True)
+                  latest_artifact = candidates[0]
+                  latest_run_id = run_id
+                  break
+
+          if latest_artifact is None:
+              backup_breached = True
+              backup_status = "BREACHED"
+              backup_detail = (
+                  f"No non-expired `firestore-backup-*` artifact found in the last {len(runs)} "
+                  f"`{BACKUP_WORKFLOW}` runs."
+              )
+          else:
+              created_at = parse_iso(latest_artifact["created_at"])
+              age_days = (now - created_at).total_seconds() / 86400.0
+              backup_breached = age_days > BACKUP_MAX_AGE_DAYS
+              backup_status = "BREACHED" if backup_breached else "OK"
+              backup_detail = (
+                  f"Latest artifact `{latest_artifact['name']}` (run `{latest_run_id}`) "
+                  f"created `{latest_artifact['created_at']}` ({age_days:.1f} days old; "
+                  f"threshold: <= {BACKUP_MAX_AGE_DAYS} days)."
+              )
+
+          # (b) Check open Dependabot PR queue (author: app/dependabot).
+          open_prs = gh_json([
+              "pr",
+              "list",
+              "--repo",
+              repo,
+              "--state",
+              "open",
+              "--author",
+              "app/dependabot",
+              "--limit",
+              "100",
+              "--json",
+              "number,title,url,createdAt",
+          ])
+          dependabot_count = len(open_prs)
+          dependabot_breached = dependabot_count > DEPENDABOT_MAX_OPEN_PRS
+          dependabot_status = "BREACHED" if dependabot_breached else "OK"
+          dependabot_detail = (
+              f"`{dependabot_count}` open Dependabot PR(s) "
+              f"(threshold: <= {DEPENDABOT_MAX_OPEN_PRS})."
+          )
+
+          breached = backup_breached or dependabot_breached
+
+          lines = [
+              "### Weekly Ops Audit — Action Required" if breached else "### Weekly Ops Audit — Healthy",
+              "",
+              f"- **Checked at:** `{now.strftime('%Y-%m-%dT%H:%M:%SZ')}`",
+              f"- **Firestore backup artifact:** **{backup_status}** — {backup_detail}",
+              f"- **Dependabot PR queue:** **{dependabot_status}** — {dependabot_detail}",
+              "",
+          ]
+
+          if backup_breached:
+              lines.extend([
+                  "#### Backup remediation",
+                  f"- Check `{BACKUP_WORKFLOW}` run logs and verify `FIREBASE_BACKUP_SA_JSON` is configured.",
+                  f"- Trigger a fresh backup: `gh workflow run {BACKUP_WORKFLOW} -f exclude_secrets=true`",
+                  "",
+              ])
+
+          if dependabot_breached:
+              lines.extend([
+                  "#### Dependabot queue",
+                  *[
+                      f"- #{pr['number']}"
+                      for pr in sorted(open_prs, key=lambda p: p.get("number", 0))[:20]
+                  ],
+                  "",
+              ])
+
+          report = "\n".join(lines)
+          with open(REPORT_PATH, "w", encoding="utf-8") as fh:
+              fh.write(report)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(report)
+
+          output_path = os.environ.get("GITHUB_OUTPUT")
+          if output_path:
+              with open(output_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"breached={'true' if breached else 'false'}\n")
+                  fh.write(f"report_path={REPORT_PATH}\n")
+          PY
+
+      - name: Create, update, or close ops audit issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BREACHED: ${{ steps.audit.outputs.breached }}
+          REPORT_PATH: ${{ steps.audit.outputs.report_path }}
+        run: |
+          ISSUE_TITLE="Ops: Weekly audit alert"
+          LABEL_NAME="ops"
+
+          if ! gh api "repos/${REPO}/labels/${LABEL_NAME}" >/dev/null 2>&1; then
+            gh label create "$LABEL_NAME" \
+              --repo "$REPO" \
+              --color "fbca04" \
+              --description "Scheduled operational maintenance and audit alerts" || true
+          fi
+
+          ISSUE_NUMBER=$(gh issue list \
+            --repo "$REPO" \
+            --state open \
+            --label "$LABEL_NAME" \
+            --limit 50 \
+            --json number,title | python3 -c '
+          import json, sys
+          target = sys.argv[1]
+          issues = json.load(sys.stdin)
+          matches = [str(i["number"]) for i in issues if i.get("title") == target]
+          print(matches[0] if matches else "")
+          ' "$ISSUE_TITLE")
+
+          if [ "$BREACHED" = "true" ]; then
+            if [ -n "$ISSUE_NUMBER" ]; then
+              echo "Updating existing ops audit issue #${ISSUE_NUMBER}"
+              gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --body-file "$REPORT_PATH"
+            else
+              echo "Opening ops audit issue"
+              gh issue create \
+                --repo "$REPO" \
+                --title "$ISSUE_TITLE" \
+                --label "$LABEL_NAME" \
+                --body-file "$REPORT_PATH"
+            fi
+          else
+            if [ -n "$ISSUE_NUMBER" ]; then
+              echo "Closing resolved ops audit issue #${ISSUE_NUMBER}"
+              gh issue comment "$ISSUE_NUMBER" --repo "$REPO" --body-file "$REPORT_PATH"
+              gh issue close "$ISSUE_NUMBER" --repo "$REPO" --reason completed
+            else
+              echo "All weekly ops checks are healthy; no issue action needed."
+            fi
+          fi

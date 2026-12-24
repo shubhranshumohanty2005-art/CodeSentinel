@@ -9,6 +9,7 @@ import { useAuth } from './hooks/useAuth';
 import { ConsentProvider } from './hooks/ConsentProvider';
 import { queryClient, queryPersister, PERSIST_DEHYDRATE_OPTIONS } from './queryClient';
 import Navbar from './components/layout/Navbar';
+import ColdStartBanner from './components/shared/ColdStartBanner';
 import CookieBanner from './components/shared/CookieBanner';
 import ErrorBoundary from './components/shared/ErrorBoundary';
 import Loader from './components/shared/Loader';
@@ -138,6 +139,7 @@ function AppRoutes() {
     <>
       {showBackground && <DeferredBackground />}
       {showNavbar && <Navbar />}
+      <ColdStartBanner />
       <div className="relative z-10 flex flex-col min-h-screen">
         <div className="flex-grow">
           <Suspense fallback={<RouteFallback />}>

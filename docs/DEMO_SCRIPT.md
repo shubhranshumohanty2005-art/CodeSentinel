@@ -86,7 +86,9 @@
   - Summary counts for **Vulnerable**, **Outdated**, **Deprecated**, **Unmaintained**, and **License** issues.
   - Risk-sorted per-package table with behind badges (`Major` / `Minor` / `Patch`) and actionable AI upgrade priorities.
   - Point out **Copy Report** and briefly mention the other 4 built-in tools in the navbar (**Coverage Gaps**, **Breaking Changes**, **Docs & Changelog**, **Bug Triage**, **Test Generator**).
-- **Talking Point:** *"We combine live OSV.dev CVE checks with npm and PyPI metadata—cached for 24 hours in Upstash Redis—so teams get a complete repo-wide health grade without a single paid API."*
+- **Talking Point:** *"We combine live OSV.dev CVE checks with npm and PyPI metadata—cached for 24 hours in Redis Cloud Free—so teams get a complete repo-wide health grade without a single paid API."*
+
+> **Bonus Tip (Batch Repo Health on `/dashboard`):** If asked about auditing an entire repository, highlight the **Batch Repo Health** flow—it scans all open PRs & issues with resumable progress (concurrency `2`), **Cancel / Continue**, **Retry failed items only**, a single `EXPENSIVE` start request (`GLOBAL` continuations), live `Retry-After` countdowns, and GitHub-accurate owner/repo validation (up to `100` chars, allowing trailing `-`, `.`, `_`).
 
 ---
 
@@ -98,17 +100,17 @@
 - **Edge & API defense-in-depth:** Tiered Redis sliding-window rate limits (`GLOBAL`, `AUTH`, `EXPENSIVE`, `PUBLIC`, `WEBHOOK`), `X-Integrity-Token` checks, bot heuristics, output watermarks, honeypots, HMAC-SHA256 webhook verification, strict CSP/HSTS headers, zero production source maps, automated CI dist/bundle-leak gates, and scheduled canary scanning.
 
 ### 2. Scale — *Can this handle traffic spikes beyond a hackathon demo?*
-- **Current free-tier design:** Runs smoothly on Render Free (`1` Gunicorn worker, `12` threads) with bounded concurrency, SSE max duration and per-user stream caps, 24h Redis caching for OSV/npm/PyPI lookups, and short-TTL response caching.
-- **Abuse containment:** Sliding-window rate limits plus a global `EXPENSIVE` circuit breaker prevent runaway AI/GitHub usage from exhausting capacity.
-- **Horizontal path:** Because Django is stateless and state lives in Upstash Redis + Firebase Firestore/RTDB, scaling up is simply adding compute/workers and raising quota env vars—zero architectural rewrite needed.
+- **Current free-tier design:** Runs smoothly on Render Free (`2` Gunicorn workers, `8` threads) with bounded concurrency, SSE max duration and per-user stream caps, 24h Redis caching for OSV/npm/PyPI lookups, and short-TTL response caching.
+- **Redis & abuse resilience:** `PUBLIC`, `GLOBAL`, 429 abuse, and bot-cadence checks run purely in-process (0 Redis commands) under a soft `RL_REDIS_DAILY_BUDGET=3000` cap. On Redis outages, authenticated `EXPENSIVE` requests enter degraded mode (`1 req/min/user` per worker) while `AUTH`/anonymous stay fail-closed (`503`), and store cap errors trigger honest `store_capped` status with a `15m` cooldown.
+- **Horizontal path:** Because Django is stateless and durable state lives in Firebase Firestore/RTDB (with Redis Cloud Free for ephemeral cache/rate limits), scaling up is simply adding compute/workers and raising quota env vars—zero architectural rewrite needed.
 
 ### 3. Cost — *How much does it cost to operate right now?*
 - **\$0/month in production.** Every layer runs on free tiers:
   - **Vercel Hobby** for the static React/Vite SPA.
-  - **Render Free** (`512 MB` RAM / `0.1 CPU`) for the Dockerized Django API.
-  - **Upstash Redis Free** for TLS-backed caching and rate limiting.
+  - **Render Free (Singapore)** (`512 MB` RAM / `0.1 CPU`, ~`50s` cold-start wake-up after `15m` idle) for the Dockerized Django API.
+  - **Redis Cloud Free** (`30 MB`, `30` connections, `100 ops/sec`, ephemeral — replaced capped Upstash Free) for caching and rate limiting.
   - **Firebase Spark** for Auth, Firestore, and RTDB.
-  - **Free AI quotas** across `NVIDIA NIM → Google Gemini → Groq`, plus free public APIs (**OSV.dev**, **npm Registry**, **PyPI**).
+  - **Free AI quotas** across `NVIDIA NIM → Google Gemini → Groq` (~`25` analyses/day per user, `400/day` global cap), plus free public APIs (**OSV.dev**, **npm Registry**, **PyPI**).
 - Daily per-user quotas and a global AI daily budget cap ensure usage stays predictable and never triggers surprise bills.
 
 ### 4. AI Accuracy & Hallucinations — *How do you keep outputs trustworthy?*

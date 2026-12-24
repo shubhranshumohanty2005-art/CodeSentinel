@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { getDeepHealth, getServiceStatus } from '../api/client';
+import { formatWakeProgress, subscribeWakeState } from '../utils/coldStart';
 import { getPublicStatusPageUrl } from '../utils/statusConfig';
 
 export default function Status() {
@@ -13,6 +14,17 @@ export default function Status() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [lastCheckedAt, setLastCheckedAt] = useState(null);
+  const [wakeMessage, setWakeMessage] = useState(null);
+  const [wakeMeta, setWakeMeta] = useState(null);
+
+  useEffect(
+    () =>
+      subscribeWakeState((message, meta) => {
+        setWakeMessage(message);
+        setWakeMeta(meta || null);
+      }),
+    []
+  );
 
   const publicStatusPageUrl = getPublicStatusPageUrl();
 
@@ -85,7 +97,19 @@ export default function Status() {
         </div>
       </div>
 
-      {error && (
+      {wakeMessage && (
+        <GlassCard className="mb-6 border-cyan-400/30 bg-cyan-500/5">
+          <div role="status" aria-live="polite" className="flex items-center gap-3 text-sm text-cyan-200">
+            <div
+              aria-hidden="true"
+              className="w-4 h-4 shrink-0 border-2 border-cyan-400/30 border-t-cyan-300 rounded-full animate-spin"
+            />
+            <p>{formatWakeProgress({ attempt: wakeMeta?.attempt, maxAttempts: wakeMeta?.maxAttempts })}</p>
+          </div>
+        </GlassCard>
+      )}
+
+      {error && !wakeMessage && !loading && (
         <GlassCard className="mb-6 border-red-500/30">
           <p className="text-red-400 text-sm">{error}</p>
         </GlassCard>
