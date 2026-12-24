@@ -5,10 +5,36 @@ All notable changes to **CodeSentinel** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased] / [1.5.0] (Pending Tag)
 
-- Added public status page link (`https://stats.uptimerobot.com/hn7iVIOolF`) in README, docs, issue templates, and `/status`.
+### Rate limiting & Redis resilience
+- Switched production Redis backing notes and limits from capped Upstash Free to **Redis Cloud Free** (`30 MB`, `30` concurrent connections, `100 ops/sec`, `5 GB/mo` bandwidth, ephemeral) with rotation and flush guidance (`#94`).
+- Added honest `store_capped` budget mode with a `15m` cooldown on request-cap errors (`max_requests_limit_exceeded` / `max_daily_request_limit_exceeded`), preventing tight retry loops (`#92`).
+- Moved `PUBLIC`, `GLOBAL`, 429 abuse tracking, and rapid bot-cadence checks to pure in-process counters (`0` Redis commands), lowered soft `RL_REDIS_DAILY_BUDGET` to `3000`, and made provider quota tracking tolerant of ephemeral Redis (`#77`, `#93`).
+- Added authenticated `EXPENSIVE` **degraded mode** (`1 req/min/user` split per Gunicorn worker on Redis outage) with `REDIS_URL` fallback and sanitized store-error reporting (`#74`, `#75`, `#76`).
+- Added cross-platform Redis TCP keepalive options, safe stale-pool disconnect, and exact error subtype classification (`#87`).
+- Aligned `scripts/test-rate-limit.js` assertions with production tiers and added unit tests (`#80`, `#88`).
+
+### Anti-clone & security
+- Added proprietary license (`LICENSE`), Terms of Use (`TERMS.md`), DMCA template, copyright headers, and scheduled canary scanning (`.github/workflows/canary-scan.yml`) (`#63`, `#64`).
+- Enforced client integrity tokens (`X-Integrity-Token`), bot heuristics, output watermarks, honeypot decoy endpoints, and CI dist/bundle-leak scanners (`#63`).
+- Completed defense-in-depth hardening across tiered sliding-window rate limits, global `EXPENSIVE` circuit breaker, UTC daily caps, webhook HMAC verification, SSRF allowlisting, strict CSP/HSTS headers, zero production sourcemaps, Firebase rules emulator tests, and CodeQL remediation (`#23`–`#52`, `#65`).
+
+### Observability & monitoring
+- Fixed `prod-monitor.yml` null/unknown `/api/status` snapshot handling and `global` scoping bug in inline script, extracting `scripts/check-prod-status.py` with tests (`#79`, `#89`, `#91`).
+- Served `/api/status` from an in-process snapshot (`0` Redis commands) and dropped deep Redis/Firebase probes from 5-minute `uptime.yml` checks (`#76`, `#78`).
+- Added opt-in, PII-scrubbed Sentry setup for backend and frontend (`SENTRY_DSN` / `VITE_SENTRY_DSN`, off by default), Firestore weekly backup automation, and recovery/observability runbooks (`#65`, `#71`).
+- Added public status page links (`https://stats.uptimerobot.com/hn7iVIOolF`) in README, docs, issue templates, and `/status`.
+
+### Batch Repo Health & UX
+- Implemented resumable **Batch Repo Health** runs across all open PRs & issues with estimate endpoint, concurrency `2`, Cancel/Continue controls, stale-run cleanup workflow, and local-only dev mock flags (`#81`, `#82`, `#85`).
+- Aligned owner/repo validation with GitHub rules (up to `100` chars, allowing trailing `-`/`.`/`_`), added Redis reconnect retries, counted each batch run as a single `EXPENSIVE` start request (`GLOBAL` continuations), preserved progress %, added live `Retry-After` countdowns, and added **Retry failed items only** (`#86`).
+- Enabled GitHub-Flavored Markdown rendering across AI summaries, docs, and legal pages via `remark-gfm`, explicit `.markdown-prose` styling, outer fence stripping, and heading spacing fixes (`#83`).
+- Added React ErrorBoundary, safe error display, and Render cold-start retry backoff UX (`#65`), plus updated public screenshots (`#70`) and License badge styling (`#73`).
+
+### Dependencies & Tooling
 - Upgraded backend `firebase-admin` (`6.8.0` → `6.9.0`) and `google-genai` (`1.20.0` → `1.75.0`) with compatible `httpx==0.28.1` and `tenacity==9.1.4` pins.
+- Merged minor/patch frontend, backend pip, and nginx updates and pinned Node 24 GitHub Actions SHAs (`#58`, `#62`, `#71`, `#72`).
 - Added `run.sh` Docker Compose launcher alongside `RUN.BAT`.
 
 ---
@@ -106,6 +132,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Legal & compliance pages, GitHub OAuth flow, dark glassmorphism UI, and health/keep-alive automation.
 
 [Unreleased]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.4.2...HEAD
+[1.5.0]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.4.2...HEAD
 [1.4.2]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/shubhranshumohanty2005-art/CodeSentinel/compare/v1.3.0...v1.4.0

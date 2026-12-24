@@ -8,7 +8,7 @@
 
 > AI co-pilot for software teams — PR reviews, secret & CVE scans, dependency health, coverage gaps, breaking-change detection, docs generation, bug triage, and test scaffolding powered by a triple-AI fallback chain.
 
-> **100% Free-Tier Hosting & Cold Starts:** Deployed on **Vercel Hobby** + **Render Free** (`512 MB` RAM / `0.1 CPU`, sleeps after `15 min` idle with ~`30–60s` first-request wake time) + **Upstash Redis Free** + **Firebase Spark** + free AI quotas (`NVIDIA NIM → Google Gemini → Groq`). Zero paid APIs or billing accounts required.
+> **100% Free-Tier Hosting & Cold Starts:** Deployed on **Vercel Hobby** + **Render Free (Singapore)** (`512 MB` RAM / `0.1 CPU`, sleeps after `15 min` idle with ~`50s` cold-start wake-up) + **Redis Cloud Free** (`30 MB`, `30` connections, `100 ops/sec`, ephemeral — replaced capped Upstash Free) + **Firebase Spark** + free AI quotas (`NVIDIA NIM → Google Gemini → Groq`). Zero paid APIs or billing accounts required.
 
 ---
 
@@ -31,7 +31,7 @@ flowchart LR
     Edge --> API["Django 5.2 + DRF + Gunicorn (Render Free)"]
 
     API --> Firebase["Firebase Auth, Firestore & RTDB (Spark)"]
-    API --> Redis["Upstash Redis (TLS Cache & Rate Limits)"]
+    API --> Redis["Redis Cloud Free (30 MB Ephemeral Cache & Rate Limits)"]
     API --> GitHub["GitHub REST API & Webhooks"]
     API --> Registries["OSV.dev, npm Registry & PyPI"]
     API --> AI["AI Fallback Chain (NVIDIA NIM -> Gemini -> Groq)"]
@@ -49,7 +49,7 @@ flowchart LR
 | 📝 **Docs Generator** | `/docs` | Auto-generate README and changelog Markdown from repository content |
 | 🐛 **Bug Triage** | `/bug-triage` | Smart label, severity, duplicate hints, and likely-owner suggestions for issues |
 | 🧪 **Test Scaffolding** | `/test-scaffold` | Generate unit tests matching your project's existing test framework |
-| 🤖 **Repo Health Agent** | `/dashboard` | Autonomous multi-step agent for combined PR and issue health analysis |
+| 🤖 **Repo Health Agent** | `/dashboard` | Batch Repo Health runs across all open PRs & issues with resumable progress, Cancel/Continue, `Retry failed items only`, concurrency `2`, single `EXPENSIVE` start request, and GFM Markdown rendering |
 | 🔐 **Security Scanner** | `/security-scan` | Deterministic secret masking, risky code pattern checks, OSV.dev CVEs, and redacted AI summary |
 | 📦 **Dependency Health Report** | `/dependency-health` | Repo-wide manifest audit (OSV.dev CVEs, npm/PyPI versions, deprecation, staleness, license risks) with AI upgrade plan |
 | 🎯 **Test Coverage Gap Finder** | `/coverage-gaps` | Cross-checks PR-changed functions/classes against test files and links uncovered gaps to Test Scaffolding |
@@ -90,7 +90,7 @@ Public views captured headless at `1440×900` with zero personal data.
 - **Backend:** Django 5.2 + Django REST Framework + Gunicorn
 - **Database & Auth:** Firebase (Auth + Firestore + Realtime Database, Spark free tier)
 - **AI Chain:** NVIDIA NIM → Google Gemini → Groq (automatic fallback)
-- **Cache & Throttling:** Redis 7 (local Docker) / Upstash Redis Free (`rediss://` TLS)
+- **Cache & Throttling:** Redis 7 (local Docker) / Redis Cloud Free (`30 MB`, `30` connections, `100 ops/sec`, ephemeral — replaced capped Upstash Free)
 - **Containerization:** Docker + Docker Compose
 
 ---
@@ -154,7 +154,7 @@ See [`.env.example`](.env.example) for the complete template with safe placehold
 | `GROQ_API_KEY` | Groq API key | console.groq.com |
 | `DJANGO_SECRET_KEY` | Django cryptographic secret key | Generate a strong random string |
 | `FIELD_ENCRYPTION_KEY` | Fernet key for encrypting stored OAuth tokens | Generate locally with `cryptography.fernet` |
-| `REDIS_URL` | Redis connection URL (`redis://redis:6379/0` local; `rediss://...` prod) | Local Docker / Upstash Console |
+| `REDIS_URL` | Redis connection URL (`redis://redis:6379/0` local; Redis Cloud Free in prod) | Local Docker / Redis Cloud Console |
 | `CORS_ALLOWED_ORIGINS` | Explicit allowlist of frontend origins | Your frontend origin + local dev |
 | `GITHUB_WEBHOOK_SECRET` | Secret for HMAC-SHA256 webhook verification | Generate a strong random string |
 | `VITE_API_BASE_URL` | Backend API base URL for Vite frontend | Backend URL + `/api` |
@@ -168,9 +168,11 @@ Optional quota overrides include `SECURITY_SCAN_DAILY_LIMIT`, `DEP_HEALTH_DAILY_
 
 CodeSentinel applies defense-in-depth across edge headers, API controls, anti-abuse checks, and CI verification:
 
-- **Tiered sliding-window rate limiting** backed by Upstash Redis across all API routes (`GLOBAL`, `AUTH`, `EXPENSIVE`, `PUBLIC`, and `WEBHOOK` tiers) with a global `EXPENSIVE` circuit breaker and bounded SSE concurrency/durations.
+- **Tiered sliding-window rate limiting** backed by **Redis Cloud Free** (`30 MB`, `30` connections, `100 ops/sec`, ephemeral) for `AUTH`/`EXPENSIVE` and pure in-process counters (0 Redis commands) for `PUBLIC`, `GLOBAL`, 429 abuse tracking, and bot-cadence checks, governed by a soft `RL_REDIS_DAILY_BUDGET=3000` budget and a global `EXPENSIVE` circuit breaker.
+- **Redis outage resilience:** Authenticated `EXPENSIVE` requests enter **degraded mode** (`1 req/min/user` split per Gunicorn worker) instead of hard-failing, while anonymous traffic and `AUTH` remain fail-closed (`503`). Store cap errors trigger honest `store_capped` status with a `15m` cooldown (`max_requests_limit_exceeded` / `max_daily_request_limit_exceeded`), TCP keepalive, stale-pool disconnect, and exact error subtype classification.
+- **GitHub-accurate repository validation:** `owner` accepts `1–39` chars (letters, digits, hyphens; no leading/trailing hyphen) and `repo` accepts `1–100` chars (letters, digits, `.`, `_`, `-`; trailing `-`/`.`/`_` allowed; `.`/`..` and `..` substrings rejected).
 - **Client integrity verification (`X-Integrity-Token`)** protecting API requests against casual automated replay.
-- **Bot heuristics** to detect and throttle abnormal automated traffic and scraping patterns.
+- **Bot heuristics** to detect and throttle abnormal automated traffic and scraping patterns (in-process cadence checks, 0 Redis commands).
 - **Output watermarks** applied to generated responses for provenance and abuse tracing.
 - **Honeypot endpoints** to trap and flag unauthorized automated scanners probing non-user paths.
 - **Strict CSP & HSTS headers** on both Vercel (`frontend/vercel.json`) and Django (`ApiSecurityHeadersMiddleware`), with `script-src` disallowing `'unsafe-inline'`/`'unsafe-eval'` on the SPA, zero production source maps, `X-Robots-Tag: noai, noimageai`, and 2-year HSTS preload.
@@ -181,10 +183,10 @@ CodeSentinel applies defense-in-depth across edge headers, API controls, anti-ab
 
 | Rate-Limit Tier | Default Limit | Store Failure Policy | Scope |
 | --- | --- | --- | --- |
-| `GLOBAL` | `100/min` | In-process per-worker (`2` workers); fail-open | Standard `/api/*` reads and non-dedicated routes |
+| `GLOBAL` | `100/min` | Pure in-process per-worker (`2` workers, 0 Redis commands); fail-open | Standard `/api/*` reads and batch continuations |
 | `AUTH` | `5/min` | Fail-closed (`503`) | `/api/auth/session/`, `/api/auth/data/*` |
-| `EXPENSIVE` | `8/min` + `100/day` UTC | Fail-closed (`503`) | AI, scan, and GitHub-write routes (`60/min` global breaker) |
-| `PUBLIC` | `60/min` (`15/min` deep health, `30/min` CSP) | In-process per-worker (`2` workers); fail-open | `/api/health`, `/api/status`, `/api/csp-report` |
+| `EXPENSIVE` | `8/min` + `100/day` UTC | Degraded mode (`1 req/min/user` per worker) for authenticated users; anonymous fails closed (`503`); `15m` `store_capped` cooldown | AI, scan, batch start/cancel, and GitHub-write routes (`60/min` global breaker) |
+| `PUBLIC` | `60/min` (`15/min` deep health, `30/min` CSP) | Pure in-process per-worker (`2` workers, 0 Redis commands); fail-open | `/api/health`, `/api/status`, `/api/csp-report` |
 | `WEBHOOK` | `30/min` | Fail-open (logged); secret fails closed (`503`) | `POST /api/github/webhook/` (`X-Hub-Signature-256`) |
 
 ### Verification Scripts (Node 20+, Zero Dependencies)
@@ -204,6 +206,17 @@ node scripts/load-test.js https://codesentinel-1-w52d.onrender.com
 ```
 
 See [docs/HARDENING_PLAN.md](docs/HARDENING_PLAN.md), [docs/PLATFORM_SECURITY.md](docs/PLATFORM_SECURITY.md), [docs/DEPLOY_CHECKLIST.md](docs/DEPLOY_CHECKLIST.md), and [docs/SMOKE_TEST.md](docs/SMOKE_TEST.md) for operational details.
+
+---
+
+## Known Limits
+
+CodeSentinel is intentionally operated at \$0/month on free tiers, which introduces a few transparent trade-offs:
+
+- **Free shared AI quota (~`25` analyses/day per user):** Requests share free-tier quotas across `NVIDIA NIM → Google Gemini → Groq`, capped by default at `10/hour` and `25/day` per user (`400/day` global budget). Large batch Repo Health runs may pause cleanly with a live `Retry-After` countdown and can be resumed via **Continue** or **Retry failed items only**.
+- **Render Free cold starts (~`50s` wake-up):** The Singapore backend (`512 MB` RAM / `0.1 CPU`, `2` Gunicorn workers × `8` threads) spins down after `15 min` idle. First-request wake-up typically takes ~`50s`; Landing and Login prefetch `/api/health` early and surface a wake-up notice during retries.
+- **Redis Cloud Free ephemeral tier (`30 MB` / `30` connections / `100 ops/sec` / `5 GB/mo` bandwidth, non-HA):** Replaced the capped Upstash Free plan. A restart or flush resets ephemeral state (rate-limit windows, daily budget/usage/provider quota caches, SSE slots, and batch locks), while Firestore remains the durable system of record. `PUBLIC`, `GLOBAL`, 429 abuse, and bot-cadence counters run purely in-process (0 Redis commands), and `RL_REDIS_DAILY_BUDGET=3000` keeps Redis traffic soft-bounded.
+- **Public repo transparency:** Source code is publicly visible on GitHub for review and portfolio transparency, while still governed by the proprietary license in [`LICENSE`](LICENSE) and [`TERMS.md`](TERMS.md). No production secrets are committed; all credentials are read from environment variables and checked by automated CI leak scanners.
 
 ---
 
