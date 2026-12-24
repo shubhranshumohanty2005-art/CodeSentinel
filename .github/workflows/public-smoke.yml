@@ -30,6 +30,7 @@ jobs:
       - name: Install Playwright Chromium shell
         run: npx --prefix frontend playwright install --with-deps chromium-headless-shell
       - name: Run public-pages smoke tests
+        working-directory: frontend
         env:
           CI: "true"
-        run: npm --prefix frontend exec -- playwright test --config=e2e/playwright.config.mjs
+        run: npx playwright test --config=e2e/playwright.config.mjs
