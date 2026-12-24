@@ -33,6 +33,7 @@ from typing import Any
 
 from apps.core import firestore_client as db
 from apps.core.redis_client import get_redis
+from apps.github_integration.url_safety import make_safe_repo_key_segment
 
 logger = logging.getLogger(__name__)
 
@@ -273,7 +274,8 @@ def acquire_run_lock(
         logger.warning('Batch state: Redis unavailable, cannot acquire lock for run %s', run_id)
         return False
 
-    lock_key = f'batch_lock:{repo_id}:{lock_scope or run_id}'
+    safe_repo = make_safe_repo_key_segment(repo_id, max_len=100)
+    lock_key = f'batch_lock:{safe_repo}:{lock_scope or run_id}'
     lock_ttl = LOCK_TTL_SECONDS
     now = _now_dt()
     lock_expires_at = now + timedelta(seconds=lock_ttl)
@@ -324,7 +326,8 @@ def release_run_lock(
     if redis_client is None:
         return False
 
-    lock_key = f'batch_lock:{repo_id}:{lock_scope or run_id}'
+    safe_repo = make_safe_repo_key_segment(repo_id, max_len=100)
+    lock_key = f'batch_lock:{safe_repo}:{lock_scope or run_id}'
 
     try:
         # Use a Lua script to atomically check-and-delete

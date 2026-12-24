@@ -6,7 +6,7 @@ Repo Health Agent — Custom Autonomous Agent with bounded parallel PR/issue
 processing, access-scoped per-PR caching, compact summary prompts, quota
 accounting, and graceful non-AI fallback.
 """
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import logging
 import os
@@ -28,6 +28,7 @@ from apps.core import firestore_client as db
 from apps.core.redis_client import cache_get_json, cache_set_json
 from apps.core.usage import record_ai_call
 from apps.github_integration import github_client as gh
+from apps.github_integration.url_safety import make_safe_repo_key_segment
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +129,16 @@ def _get_total_deadline_seconds() -> float:
 
 def build_pr_cache_key(repo_full: str, pr_number: int, head_sha: str) -> str:
     """Build the Redis cache key for a single PR review keyed by prompt version, repo, number, and head SHA."""
-    return f'repo_health:pr_review:v{PR_REVIEW_PROMPT_VERSION}:{repo_full.lower()}:{int(pr_number)}:{head_sha}'
+    lower = str(repo_full or '').lower()
+    if '/' in lower:
+        owner_part, repo_part = lower.split('/', 1)
+        safe_repo_key = (
+            f'{make_safe_repo_key_segment(owner_part, max_len=39)}'
+            f'/{make_safe_repo_key_segment(repo_part, max_len=100)}'
+        )
+    else:
+        safe_repo_key = make_safe_repo_key_segment(lower, max_len=100)
+    return f'repo_health:pr_review:v{PR_REVIEW_PROMPT_VERSION}:{safe_repo_key}:{int(pr_number)}:{head_sha}'
 
 
 def _normalize_risk_level(value) -> str:
@@ -1254,6 +1264,7 @@ def run_batch_step(
     *,
     is_cancelled_fn=None,
     progress_cb=None,
+    retry_failed_only: bool = False,
 ) -> dict:
     """Execute at most ONE resumable batch step for a single repository.
 
@@ -1275,11 +1286,11 @@ def run_batch_step(
 
     state = dict(run_state or {})
     results = dict(state.get('results') or {})
-    pr_reviews = list(results.get('prReviews') or [])
-    failed_prs = list(results.get('failedPrs') or [])
-    issue_summaries = list(results.get('issueSummaries') or [])
     pr_queue = state.get('prQueue')
     issue_queue = state.get('issueQueue')
+    pr_reviews = list(results.get('prReviews') or [])
+    failed_prs = [] if (retry_failed_only and pr_queue is not None) else list(results.get('failedPrs') or [])
+    issue_summaries = list(results.get('issueSummaries') or [])
     prs_truncated = bool(state.get('prsTruncated', False))
     issues_truncated = bool(state.get('issuesTruncated', False))
     ai_calls_total = int(state.get('aiCallsTotal') or 0)
@@ -1398,6 +1409,16 @@ def run_batch_step(
             'totalIssues': total_issues,
             'cachedPrs': cached_pr_count,
             'failedPrs': len(failed_prs),
+            'failedPrDetails': [
+                {
+                    'number': int(item['number']) if item.get('number') is not None else None,
+                    'title': str(item.get('title') or ''),
+                    'code': str(item.get('code') or 'PR_REVIEW_FAILED'),
+                    'error': str(item.get('error') or 'Review failed.'),
+                }
+                for item in failed_prs[:20]
+                if isinstance(item, dict)
+            ],
             'aiCallsThisBatch': ai_calls_this_batch,
             'aiCallsTotal': ai_calls_total,
             'report': report,
@@ -1431,11 +1452,11 @@ def run_batch_step(
     if _cancelled():
         return _build_return('cancelled', 'Batch cancelled by user.')
 
-    # 2. Next PR batch (up to PR_BATCH_SIZE uncached AI reviews, skipping already reviewed PRs).
+    # 2. Next PR batch (up to PR_BATCH_SIZE uncached AI reviews, concurrency MAX_PR_CONCURRENCY).
     if pending_prs:
-        batch_prs_attempted = 0
+        uncached_batch: list[dict] = []
         for pr in pending_prs:
-            if batch_prs_attempted >= PR_BATCH_SIZE:
+            if len(uncached_batch) >= PR_BATCH_SIZE:
                 break
             if _cancelled():
                 return _build_return('cancelled', 'Batch cancelled by user.')
@@ -1446,53 +1467,106 @@ def run_batch_step(
             if cached is not None:
                 pr_reviews.append(cached)
                 cached_pr_count += 1
+                p_done = len(pr_reviews) + len(failed_prs)
+                _emit(
+                    _compute_progress_percent(p_done, total_prs, len(issue_summaries), total_issues, False),
+                    'running',
+                    f'Reused cached review for PR #{pr_number} ({p_done}/{total_prs}).',
+                    p_prs=p_done,
+                    t_prs=total_prs,
+                    p_issues=len(issue_summaries),
+                    t_issues=total_issues,
+                )
                 continue
+            uncached_batch.append(pr)
 
+        paused_hit = False
+        if uncached_batch:
+            start_done = len(pr_reviews) + len(failed_prs)
             _emit(
-                _compute_progress_percent(
-                    len(pr_reviews) + len(failed_prs),
-                    total_prs,
-                    len(issue_summaries),
-                    total_issues,
-                    False,
-                ),
+                _compute_progress_percent(start_done, total_prs, len(issue_summaries), total_issues, False),
                 'running',
-                f'Reviewing PR #{pr_number} ({len(pr_reviews) + len(failed_prs) + 1}/{total_prs})...',
-                p_prs=len(pr_reviews) + len(failed_prs),
+                f'Reviewing {len(uncached_batch)} PR(s) ({start_done}/{total_prs} done)...',
+                p_prs=start_done,
                 t_prs=total_prs,
                 p_issues=len(issue_summaries),
                 t_issues=total_issues,
             )
 
-            try:
-                ok, entry = _review_single_pr(token, owner, repo_name, pr, chain_timeout=15.0)
-            except Exception as exc:
-                if _is_pause_exception(exc):
-                    return _build_return(
-                        'paused',
-                        _PAUSE_MESSAGE,
-                        paused=True,
-                        pause_reason=_PAUSE_MESSAGE,
-                    )
-                raise
+            with ThreadPoolExecutor(max_workers=MAX_PR_CONCURRENCY) as executor:
+                future_to_pr = {
+                    executor.submit(_review_single_pr, token, owner, repo_name, pr, chain_timeout=15.0): pr
+                    for pr in uncached_batch
+                }
+                for future in as_completed(future_to_pr):
+                    pr = future_to_pr[future]
+                    pr_number = int(pr['number'])
+                    if _cancelled():
+                        for other in future_to_pr:
+                            if not other.done():
+                                other.cancel()
+                        return _build_return('cancelled', 'Batch cancelled by user.')
+                    try:
+                        ok, entry = future.result()
+                    except Exception as exc:
+                        if _is_pause_exception(exc):
+                            paused_hit = True
+                            for other in future_to_pr:
+                                if not other.done():
+                                    other.cancel()
+                            continue
+                        logger.warning(
+                            '[RepoHealthAgent] PR #%s failed in batch (%s)',
+                            pr_number, type(exc).__name__,
+                        )
+                        failed_prs.append({
+                            'number': pr_number,
+                            'title': sanitize_inline_metadata(pr.get('title', ''), max_len=200),
+                            'url': str(pr.get('html_url', '') or ''),
+                            'author': sanitize_inline_metadata(
+                                (pr.get('user') or {}).get('login', 'unknown'),
+                                max_len=100,
+                            ) or 'unknown',
+                            'error': 'PR review failed due to an unexpected error.',
+                            'code': 'PR_REVIEW_FAILED',
+                        })
+                        ai_calls_this_batch += 1
+                        ai_calls_total += 1
+                        continue
 
-            if ok:
-                pr_reviews.append(entry)
-                ai_calls_this_batch += 1
-                ai_calls_total += 1
-                batch_prs_attempted += 1
-            elif entry.get('code') in _PAUSE_ERROR_CODES:
-                return _build_return(
-                    'paused',
-                    _PAUSE_MESSAGE,
-                    paused=True,
-                    pause_reason=_PAUSE_MESSAGE,
-                )
-            else:
-                failed_prs.append(entry)
-                ai_calls_this_batch += 1
-                ai_calls_total += 1
-                batch_prs_attempted += 1
+                    if ok:
+                        pr_reviews.append(entry)
+                        ai_calls_this_batch += 1
+                        ai_calls_total += 1
+                    elif entry.get('code') in _PAUSE_ERROR_CODES:
+                        paused_hit = True
+                        for other in future_to_pr:
+                            if not other.done():
+                                other.cancel()
+                        continue
+                    else:
+                        failed_prs.append(entry)
+                        ai_calls_this_batch += 1
+                        ai_calls_total += 1
+
+                    p_done = len(pr_reviews) + len(failed_prs)
+                    _emit(
+                        _compute_progress_percent(p_done, total_prs, len(issue_summaries), total_issues, False),
+                        'running',
+                        f'Reviewed PR #{pr_number} ({p_done}/{total_prs} done).',
+                        p_prs=p_done,
+                        t_prs=total_prs,
+                        p_issues=len(issue_summaries),
+                        t_issues=total_issues,
+                    )
+
+        if paused_hit:
+            return _build_return(
+                'paused',
+                _PAUSE_MESSAGE,
+                paused=True,
+                pause_reason=_PAUSE_MESSAGE,
+            )
 
         current_batch += 1
         p_prs = len(pr_reviews) + len(failed_prs)
