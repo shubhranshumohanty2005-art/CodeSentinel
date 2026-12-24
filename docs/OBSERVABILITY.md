@@ -27,6 +27,7 @@ Error tracking is **disabled by default** (zero network requests, zero SDK overh
 - **Frontend:** `frontend/src/utils/sentry.js` posts minimal JSON envelopes directly to Sentry's HTTPS ingest endpoint (`https://<host>/api/<projectId>/envelope/`) with `fetch(..., { keepalive: true, credentials: 'omit' })` — keeping the initial entry bundle lean (~21.7 kB) with zero added npm dependencies.
 - **Correlation:** `TimingMiddleware` assigns/echoes `X-Request-ID`. Both backend (`before_send` via thread-local/headers/`hint.request`) and frontend (`reportClientError(error, { requestId, component })`) attach `tags.request_id` so UI errors map cleanly to backend JSON log lines.
 - **Free-Tier Budget:** Sentry Developer Free (`5,000` errors/mo, `5M` spans/mo, hard drop with no overage billing). Keep `SENTRY_TRACES_SAMPLE_RATE=0.1` (or lower to `0.05` during high traffic).
+- **Redis Cloud Free Guardrails:** 30 MB RAM, 30 concurrent connections, 100 ops/sec, 5 GB/mo bandwidth, ephemeral (non-HA); rotate the default user password in Redis Cloud → update `REDIS_URL` on Render if exposed, and note a flush resets rate-limit windows, daily budget/usage/provider quota caches, SSE slots, and batch locks (Firestore stays the system of record).
 
 > **Note:** `backend/apps/core/apps.py` still invokes the legacy `apps.core.logging_utils.init_sentry()` helper. After merging, point `apps.py` to `codesentinel.sentry_setup.init_sentry` and wire `reportClientError` inside the frontend `ErrorBoundary` to consolidate both paths.
 
