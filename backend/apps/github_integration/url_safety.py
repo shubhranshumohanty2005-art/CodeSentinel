@@ -27,10 +27,39 @@ ALLOWED_OUTBOUND_HOSTS = (
 
 _CGNAT_NET = ipaddress.ip_network('100.64.0.0/10')
 _CTRL_OR_WS_RE = re.compile(r'[\x00-\x20\x7f]')
-_OWNER_REPO_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?$')
+# GitHub's real rules:
+# - owner: 1-39 chars, letters/digits/hyphens, no leading or trailing hyphen.
+# - repo: 1-100 chars, letters/digits/'.'/'_'/'-', trailing '-', '.', '_' allowed; '.' and '..' rejected.
+GITHUB_OWNER_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$')
+GITHUB_REPO_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 _REF_SEG_RE = re.compile(r'^[A-Za-z0-9._~^-]{1,120}$')
 _VULN_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
 _SAFE_UID_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
+_SAFE_KEY_CHARS_RE = re.compile(r'^[A-Za-z0-9._/-]+$')
+
+# Fixed, static error messages (never echo raw user input).
+MSG_OWNER_REQUIRED = 'Repository owner is required.'
+MSG_OWNER_TOO_LONG = 'Repository owner too long (max 39 characters).'
+MSG_OWNER_INVALID = (
+    'Repository owner may only contain letters, digits, and hyphens, '
+    'and cannot start or end with a hyphen.'
+)
+MSG_REPO_REQUIRED = 'Repository name is required.'
+MSG_REPO_TOO_LONG = 'Repository name too long (max 100 characters).'
+MSG_REPO_DOT_SEGMENT = "Repository name cannot be '.' or '..' or contain '..'."
+MSG_REPO_INVALID = "Repository name may only contain letters, digits, '.', '_', and '-'."
+MSG_REPO_FORMAT = 'Repository must be in "owner/name" format.'
+
+SAFE_REPO_VALIDATION_MESSAGES = frozenset({
+    MSG_OWNER_REQUIRED,
+    MSG_OWNER_TOO_LONG,
+    MSG_OWNER_INVALID,
+    MSG_REPO_REQUIRED,
+    MSG_REPO_TOO_LONG,
+    MSG_REPO_DOT_SEGMENT,
+    MSG_REPO_INVALID,
+    MSG_REPO_FORMAT,
+})
 
 
 class SSRFValidationError(ValueError):
@@ -154,14 +183,63 @@ def ensure_no_redirect_response(response, *, allow_304: bool = False) -> None:
         raise SSRFValidationError(f'Outbound HTTP redirect rejected (status {status})')
 
 
+def validate_github_owner(value: object) -> str:
+    """Validate a GitHub owner/org login (1-39 chars, alphanumeric/hyphens, no leading/trailing hyphen)."""
+    if not isinstance(value, str):
+        raise ValueError(MSG_OWNER_REQUIRED)
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(MSG_OWNER_REQUIRED)
+    if len(cleaned) > 39:
+        raise ValueError(MSG_OWNER_TOO_LONG)
+    if not GITHUB_OWNER_RE.match(cleaned):
+        raise ValueError(MSG_OWNER_INVALID)
+    return cleaned
+
+
+def validate_github_repo(value: object) -> str:
+    """Validate a GitHub repository name (1-100 chars, alnum/._-, trailing -/./_ allowed, no '.'/'..')."""
+    if not isinstance(value, str):
+        raise ValueError(MSG_REPO_REQUIRED)
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(MSG_REPO_REQUIRED)
+    if len(cleaned) > 100:
+        raise ValueError(MSG_REPO_TOO_LONG)
+    if cleaned in ('.', '..') or '..' in cleaned:
+        raise ValueError(MSG_REPO_DOT_SEGMENT)
+    if not GITHUB_REPO_RE.match(cleaned):
+        raise ValueError(MSG_REPO_INVALID)
+    return cleaned
+
+
 def validate_github_owner_or_repo(value: object, field_name: str = 'owner') -> str:
     """Validate a GitHub owner or repository name segment before URL interpolation."""
-    if not isinstance(value, str):
-        raise ValueError(f'Invalid GitHub {field_name}')
-    cleaned = value.strip()
-    if not _OWNER_REPO_RE.match(cleaned) or '..' in cleaned:
-        raise ValueError(f'Invalid GitHub {field_name}')
-    return cleaned
+    if field_name == 'repo':
+        return validate_github_repo(value)
+    return validate_github_owner(value)
+
+
+def make_safe_repo_key_segment(value: object, *, max_len: int = 100) -> str:
+    """Return a bounded, key-safe segment for Redis/Firestore/job IDs built from owner/repo.
+
+    Short safe segments are kept unchanged for backwards-compatible cache keys;
+    longer or unusual segments are truncated and suffixed with a SHA-256 digest.
+    """
+    raw = '' if value is None else str(value)
+    if (
+        raw
+        and len(raw) <= max_len
+        and '..' not in raw
+        and not raw.startswith('/')
+        and not raw.endswith('/')
+        and '//' not in raw
+        and _SAFE_KEY_CHARS_RE.match(raw)
+    ):
+        return raw
+    digest = hashlib.sha256(raw.encode('utf-8', errors='replace')).hexdigest()[:16]
+    prefix = re.sub(r'[^A-Za-z0-9._-]', '_', raw).strip('._-')[: max(16, max_len - 17)]
+    return f'{prefix}_{digest}' if prefix else f'repo_{digest}'
 
 
 def validate_github_ref(ref: object, field_name: str = 'ref') -> str:

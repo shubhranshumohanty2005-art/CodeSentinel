@@ -43,11 +43,19 @@ class BatchContractAgreementTests(TestCase):
         self.assertNotIn('repo_fulls', fn_body)
         self.assertIn('const body = { repo };', fn_body)
         self.assertIn('body.run_id = opts.runId;', fn_body)
+        self.assertIn('body.retry_failed_only = true;', fn_body)
 
         allowed = agent_views._BATCH_RUN_ALLOWED_FIELDS
         self.assertEqual(
             allowed,
-            frozenset({'repo', 'run_id', 'ai_consent', 'ai_consent_version', 'ai_consent_at'}),
+            frozenset({
+                'repo',
+                'run_id',
+                'ai_consent',
+                'ai_consent_version',
+                'ai_consent_at',
+                'retry_failed_only',
+            }),
         )
         # Verify the exact client payload passes backend strict field validation.
         sample = {

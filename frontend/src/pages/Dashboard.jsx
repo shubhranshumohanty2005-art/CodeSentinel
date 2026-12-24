@@ -152,6 +152,8 @@ export default function Dashboard() {
   const [autoResumeWaiting, setAutoResumeWaiting] = useState(false);
   const retryAfterRef = useRef(0);
   const auto429AttemptsRef = useRef(0);
+  const lastBatchPercentRef = useRef(0);
+  const lastHealthPercentRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -168,6 +170,9 @@ export default function Dashboard() {
 
   const applyBatchSnapshot = useCallback((data, repoName) => {
     if (!data || typeof data !== 'object') return;
+    if (typeof data.percent === 'number' && Number.isFinite(data.percent)) {
+      lastBatchPercentRef.current = Math.max(0, Math.min(100, data.percent));
+    }
     setBatchState(data);
     if (data.runId) {
       setBatchRunId(data.runId);
@@ -275,12 +280,20 @@ export default function Dashboard() {
     setLastSummaryOnly(summaryOnly);
     setHealthLoading(true);
     setSummaryRetrying(summaryOnly);
+    lastHealthPercentRef.current = 0;
     setHealthProgress(summaryOnly ? 'Retrying summary...' : 'Starting health agent...');
     try {
       const res = await runHealthAgent(selectedRepo, {
         consent: consentRecord,
         summaryOnly,
-        onProgress: (p) => setHealthProgress(`${p.message || p.status} (${p.percent || 0}%)`),
+        initialPercent: lastHealthPercentRef.current,
+        onProgress: (p) => {
+          const pct = typeof p.percent === 'number' && Number.isFinite(p.percent)
+            ? p.percent
+            : lastHealthPercentRef.current;
+          lastHealthPercentRef.current = Math.max(lastHealthPercentRef.current, pct);
+          setHealthProgress(`${p.message || p.status} (${lastHealthPercentRef.current}%)`);
+        },
       });
       setHealthReport(res.data.report);
     } catch (e) {
@@ -306,7 +319,7 @@ export default function Dashboard() {
     }
   };
 
-  const executeBatchLoop = useCallback(async (repoName, existingRunId = null) => {
+  const executeBatchLoop = useCallback(async (repoName, existingRunId = null, loopOpts = {}) => {
     if (batchBusyRef.current) return;
     batchBusyRef.current = true;
     cancelRequestedRef.current = false;
@@ -316,20 +329,26 @@ export default function Dashboard() {
     setBatchRunning(true);
 
     let currentRunId = existingRunId;
+    let nextRetryFailedOnly = Boolean(loopOpts?.retryFailedOnly);
     try {
       while (mountedRef.current && !cancelRequestedRef.current) {
         const res = await runBatchHealth(repoName, {
           runId: currentRunId || undefined,
+          retryFailedOnly: nextRetryFailedOnly || undefined,
           consent: consentRecord,
           requireCurrentVersion: true,
+          initialPercent: lastBatchPercentRef.current,
           onProgress: (p) => {
             if (!mountedRef.current) return;
+            const rawPct = typeof p.percent === 'number' && Number.isFinite(p.percent) ? p.percent : null;
+            const pct = rawPct !== null ? Math.max(lastBatchPercentRef.current, rawPct) : lastBatchPercentRef.current;
+            lastBatchPercentRef.current = pct;
             setBatchState((prev) => ({
               ...(prev || {}),
               runId: p.runId || currentRunId || prev?.runId,
               repoFullName: repoName,
               status: p.status || 'running',
-              percent: p.percent ?? prev?.percent ?? 0,
+              percent: pct,
               message: p.message || prev?.message || 'Running batch...',
               processedPrs: p.processedPrs ?? prev?.processedPrs ?? 0,
               totalPrs: p.totalPrs ?? prev?.totalPrs ?? 0,
@@ -338,6 +357,7 @@ export default function Dashboard() {
             }));
           },
         });
+        nextRetryFailedOnly = false;
 
         const data = res?.data || {};
         if (data.runId) {
@@ -395,7 +415,20 @@ export default function Dashboard() {
     if (!validateBeforeRun(true)) return;
     auto429AttemptsRef.current = 0;
     retryAfterRef.current = 0;
+    lastBatchPercentRef.current = 0;
     executeBatchLoop(selectedRepo, null);
+  };
+
+  const handleRetryFailedItems = () => {
+    const repo = batchRepo || selectedRepo;
+    if (!repo || !batchRunId) return;
+    if (!consented) {
+      setFieldErrors({ consent: 'Please tick the AI consent box before retrying.' });
+      return;
+    }
+    auto429AttemptsRef.current = 0;
+    retryAfterRef.current = 0;
+    executeBatchLoop(repo, batchRunId, { retryFailedOnly: true });
   };
 
   const handleContinueBatch = () => {
@@ -713,10 +746,13 @@ export default function Dashboard() {
                   </span>
                 </div>
                 <div className="text-[11px] text-white/45 font-mono">
-                  PRs {batchState.processedPrs ?? 0}/{batchState.totalPrs ?? 0} · Issues{' '}
+                  {(batchState.processedPrs ?? 0) + (batchState.processedIssues ?? 0)}/
+                  {(batchState.totalPrs ?? 0) + (batchState.totalIssues ?? 0)} items · PRs{' '}
+                  {batchState.processedPrs ?? 0}/{batchState.totalPrs ?? 0} · Issues{' '}
                   {batchState.processedIssues ?? 0}/{batchState.totalIssues ?? 0} · Batch{' '}
                   {batchState.currentBatch ?? 0}/{batchState.totalBatches ?? 0} · AI calls{' '}
                   {batchState.aiCallsTotal ?? 0}
+                  {(batchState.failedPrs ?? 0) > 0 ? ` · Failed ${batchState.failedPrs}` : ''}
                 </div>
               </div>
 
@@ -732,7 +768,29 @@ export default function Dashboard() {
                 </div>
               )}
 
+              {Array.isArray(batchState.failedPrDetails) && batchState.failedPrDetails.length > 0 && (
+                <div className="mt-2 p-2 rounded border border-amber-400/20 bg-amber-500/5 text-xs text-amber-100/80 space-y-1">
+                  <div className="font-medium text-amber-200">
+                    {batchState.failedPrDetails.length} item(s) could not be analyzed:
+                  </div>
+                  {batchState.failedPrDetails.slice(0, 5).map((item, idx) => (
+                    <div key={item.number ?? idx} className="truncate font-mono text-[11px] text-white/60">
+                      #{item.number}: {item.error || item.code || 'Review failed'}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="mt-3 flex flex-wrap gap-2">
+                {(batchState.failedPrs ?? 0) > 0 && !batchRunning && batchRunId && batchState.status !== 'cancelled' && (
+                  <button
+                    type="button"
+                    onClick={handleRetryFailedItems}
+                    className="btn-ghost text-xs py-1.5 px-3 border border-amber-400/40 text-amber-100 hover:bg-amber-500/20"
+                  >
+                    Retry failed items only ({batchState.failedPrs})
+                  </button>
+                )}
                 {canShowContinue && (
                   <button
                     type="button"

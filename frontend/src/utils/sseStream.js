@@ -294,10 +294,13 @@ export async function executeStreamPost({
     onProgress,
     refreshToken = false,
     repoId,
+    initialPercent = 0,
     maxPollMs = DEFAULT_MAX_POLL_MS,
     pollDelaysMs = DEFAULT_POLL_DELAYS_MS,
     sleepFn = defaultSleep,
   } = opts || {};
+  const hasCustomSleep = typeof opts?.sleepFn === 'function';
+  const preservedPercent = Math.max(0, Math.min(100, Number(initialPercent) || 0));
 
   const url = `${apiBase}${path}${path.includes('?') ? '&' : '?'}stream=true`;
   const sendFetch = (tok, integrityTok) =>
@@ -368,14 +371,30 @@ export async function executeStreamPost({
       undefined;
     if (!busyRetryAfter) break;
     retryCount += 1;
-    if (typeof onProgress === 'function') {
-      onProgress({
-        status: 'retrying',
-        percent: 0,
-        message: `Service is busy, retrying automatically (attempt ${retryCount} of ${maxRetries})...`,
-      });
+    const waitSec = Math.min(Math.max(Math.ceil(Number(busyRetryAfter)), 1), 30);
+    if (hasCustomSleep) {
+      if (typeof onProgress === 'function') {
+        onProgress({
+          status: 'retrying',
+          percent: preservedPercent,
+          retryAfterSec: waitSec,
+          message: `Service is busy, retrying automatically in ${waitSec}s (attempt ${retryCount} of ${maxRetries})...`,
+        });
+      }
+      await sleepFn(waitSec * 1000);
+    } else {
+      for (let remaining = waitSec; remaining > 0; remaining -= 1) {
+        if (typeof onProgress === 'function') {
+          onProgress({
+            status: 'retrying',
+            percent: preservedPercent,
+            retryAfterSec: remaining,
+            message: `Service is busy, retrying automatically in ${remaining}s (attempt ${retryCount} of ${maxRetries})...`,
+          });
+        }
+        await sleepFn(1000);
+      }
     }
-    await sleepFn(Math.min(Math.max(Number(busyRetryAfter), 1) * 1000, 30000));
     response = await attemptFetch();
   }
 

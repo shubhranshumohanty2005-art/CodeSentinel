@@ -58,7 +58,65 @@ _BATCH_RUN_ALLOWED_FIELDS = frozenset({
     'ai_consent',
     'ai_consent_version',
     'ai_consent_at',
+    'retry_failed_only',
 })
+
+_ACTIVE_CONTINUATION_STATUSES = frozenset({'queued', 'running', 'paused'})
+
+
+def _is_verified_active_batch_continuation(request) -> bool:
+    """Return True only when request continues an existing active run owned by request.user_id."""
+    cached = getattr(request, '_verified_batch_continuation', None)
+    if cached is not None:
+        return bool(cached)
+    result = False
+    try:
+        uid = getattr(request, 'user_id', None)
+        data = getattr(request, 'data', None)
+        if not isinstance(data, dict):
+            return False
+        if uid and not data.get('retry_failed_only'):
+            raw_run_id = data.get('run_id')
+            raw_repo = data.get('repo')
+            if isinstance(raw_run_id, str) and raw_run_id.strip() and isinstance(raw_repo, str) and raw_repo.strip():
+                _, _, repo_id = parse_repo_full_name(raw_repo)
+                run_state = get_run_state(uid, repo_id, raw_run_id.strip())
+                if isinstance(run_state, dict) and run_state.get('status') in _ACTIVE_CONTINUATION_STATUSES:
+                    result = True
+    except Exception:
+        result = False
+    try:
+        request._verified_batch_continuation = result
+    except Exception:
+        pass
+    return result
+
+
+class BatchStartAIHourlyThrottle(AIGenerationHourlyThrottle):
+    """Apply hourly AI throttle only on new batch starts; continuations use IP burst + GLOBAL."""
+
+    def allow_request(self, request, view):
+        if _is_verified_active_batch_continuation(request):
+            return True
+        return super().allow_request(request, view)
+
+
+class BatchStartAIDailyThrottle(AIGenerationDailyThrottle):
+    """Apply daily AI throttle only on new batch starts; continuations use IP burst + GLOBAL."""
+
+    def allow_request(self, request, view):
+        if _is_verified_active_batch_continuation(request):
+            return True
+        return super().allow_request(request, view)
+
+
+class BatchStartAIIPHourlyThrottle(AIGenerationIPHourlyThrottle):
+    """Apply per-IP hourly AI throttle only on new batch starts; continuations use IP burst + GLOBAL."""
+
+    def allow_request(self, request, view):
+        if _is_verified_active_batch_continuation(request):
+            return True
+        return super().allow_request(request, view)
 
 
 @api_view(['POST'])
@@ -191,23 +249,28 @@ def run_health_agent_view(request):
 
 @api_view(['POST'])
 @throttle_classes([
-    AIGenerationHourlyThrottle,
-    AIGenerationDailyThrottle,
-    AIGenerationIPHourlyThrottle,
+    BatchStartAIHourlyThrottle,
+    BatchStartAIDailyThrottle,
+    BatchStartAIIPHourlyThrottle,
     IPBurstRateThrottle,
 ])
 def batch_run_health_agent_view(request):
     """
     POST /api/agents/repo-health/batch/run/
-    Body: { "repo": "owner/name", "run_id": "<optional>", "ai_consent": true, "ai_consent_version": "..." }
+    Body: { "repo": "owner/name", "run_id": "<optional>", "ai_consent": true, "retry_failed_only": false }
     Runs or continues one resumable batch step for a single repository.
+    Counts ONE batch run as ONE EXPENSIVE request; verified active continuations use GLOBAL tier.
     """
     try:
         uid = getattr(request, 'user_id', None)
         if not uid:
             return Response({'error': 'Not authenticated'}, status=401)
 
-        rl_result = enforce_rate_limit(request, 'EXPENSIVE', key_prefix='batch_run_health', user_id=uid)
+        is_continuation = _is_verified_active_batch_continuation(request)
+        if is_continuation:
+            rl_result = enforce_rate_limit(request, 'GLOBAL', key_prefix='batch_continue_health', user_id=uid)
+        else:
+            rl_result = enforce_rate_limit(request, 'EXPENSIVE', key_prefix='batch_run_health', user_id=uid)
         if not rl_result.allowed:
             return rl_result.error_response
 
@@ -222,6 +285,12 @@ def batch_run_health_agent_view(request):
                 run_id = raw_run_id.strip()
             else:
                 run_id = None
+            if 'retry_failed_only' in data:
+                if not isinstance(data['retry_failed_only'], bool):
+                    raise InputValidationError('retry_failed_only must be a boolean')
+                retry_failed_only = data['retry_failed_only']
+            else:
+                retry_failed_only = False
         except ConsentRequiredError as exc:
             response = safe_error_response(
                 exc,
@@ -268,6 +337,7 @@ def batch_run_health_agent_view(request):
                         repo_full=clean_full,
                         run_id=run_id,
                         progress_cb=lambda payload: emit('progress', payload),
+                        retry_failed_only=retry_failed_only,
                     )
                     if result.get('status') == 'lock_contended':
                         emit('error', {
@@ -306,6 +376,7 @@ def batch_run_health_agent_view(request):
                 uid=uid,
                 repo_full=clean_full,
                 run_id=run_id,
+                retry_failed_only=retry_failed_only,
             )
         except LookupError:
             response = Response({'error': 'Batch run not found.', 'code': 'BATCH_RUN_NOT_FOUND'}, status=404)

@@ -76,6 +76,16 @@ def _safe_positive_int(value, default: int) -> int:
         return default
 
 
+def get_safe_validation_message(exc, fallback: str = 'Invalid request payload.') -> str:
+    """Return a whitelisted static validation message (never echoes raw input or stack traces)."""
+    from apps.github_integration.url_safety import SAFE_REPO_VALIDATION_MESSAGES
+
+    msg = exc.args[0] if getattr(exc, 'args', None) else None
+    if isinstance(msg, str) and msg in SAFE_REPO_VALIDATION_MESSAGES:
+        return msg
+    return fallback
+
+
 def safe_error_response(
     exc,
     *,
@@ -87,9 +97,10 @@ def safe_error_response(
 ):
     """Log exception type server-side and return a static, safe DRF Response with request_id."""
     req_id = get_request_id(request)
-    safe_msg = default_message if isinstance(default_message, str) and default_message else (
+    fallback_msg = default_message if isinstance(default_message, str) and default_message else (
         _SAFE_ERROR_MESSAGES.get(code, _SAFE_ERROR_MESSAGES['INVALID_INPUT'])
     )
+    safe_msg = get_safe_validation_message(exc, fallback_msg) if code == 'INVALID_INPUT' else fallback_msg
     logger.warning(
         'Request rejected in %s (status=%s, code=%s, type=%s, request_id=%s)',
         context,

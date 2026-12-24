@@ -74,6 +74,16 @@ def _format_status_response(run_state: dict) -> dict:
         'totalIssues': total_issues,
         'cachedPrs': int(run_state.get('cachedPrs') or 0),
         'failedPrs': len(failed_list) if isinstance(failed_list, list) else 0,
+        'failedPrDetails': [
+            {
+                'number': int(item['number']) if item.get('number') is not None else None,
+                'title': str(item.get('title') or ''),
+                'code': str(item.get('code') or 'PR_REVIEW_FAILED'),
+                'error': str(item.get('error') or 'Review failed.'),
+            }
+            for item in (failed_list[:20] if isinstance(failed_list, list) else [])
+            if isinstance(item, dict)
+        ],
         'aiCallsThisBatch': 0,
         'aiCallsTotal': int(run_state.get('aiCallsTotal') or 0),
         'report': run_state.get('report'),
@@ -81,8 +91,15 @@ def _format_status_response(run_state: dict) -> dict:
     }
 
 
-def run_batch_step(uid: str, repo_full: str, run_id: str | None = None, progress_cb=None) -> dict:
-    """Run or continue a single resumable batch step for one selected repository."""
+def run_batch_step(
+    uid: str,
+    repo_full: str,
+    run_id: str | None = None,
+    progress_cb=None,
+    *,
+    retry_failed_only: bool = False,
+) -> dict:
+    """Execute a single resumable batch step for one selected repository."""
     parts = str(repo_full or '').split('/')
     if len(parts) != 2 or not parts[0] or not parts[1]:
         raise ValueError(f'Invalid repo format: {repo_full}')
@@ -93,7 +110,15 @@ def run_batch_step(uid: str, repo_full: str, run_id: str | None = None, progress
         run_state = get_run_state(uid, repo_id, run_id)
         if not run_state:
             raise LookupError('Batch run not found.')
-        if run_state.get('status') in (STATUS_COMPLETED, STATUS_CANCELLED):
+        status = run_state.get('status')
+        existing_failed = ((run_state.get('results') or {}).get('failedPrs') or [])
+        can_retry_failed = (
+            retry_failed_only
+            and status in (STATUS_COMPLETED, STATUS_FAILED)
+            and isinstance(existing_failed, list)
+            and len(existing_failed) > 0
+        )
+        if status in (STATUS_COMPLETED, STATUS_CANCELLED) and not can_retry_failed:
             return _format_status_response(run_state)
     else:
         run_state = create_run_state(
@@ -126,9 +151,17 @@ def run_batch_step(uid: str, repo_full: str, run_id: str | None = None, progress
     try:
         # Re-read state under the lock so a concurrent tab's updates or cancel are never lost.
         latest_state = get_run_state(uid, repo_id, run_id) or run_state
-        if latest_state.get('status') == STATUS_CANCELLED:
+        latest_status = latest_state.get('status')
+        latest_failed = ((latest_state.get('results') or {}).get('failedPrs') or [])
+        allow_retry_failed = (
+            retry_failed_only
+            and latest_status in (STATUS_COMPLETED, STATUS_FAILED)
+            and isinstance(latest_failed, list)
+            and len(latest_failed) > 0
+        )
+        if latest_status == STATUS_CANCELLED:
             return _format_status_response(latest_state)
-        if latest_state.get('status') == STATUS_COMPLETED:
+        if latest_status == STATUS_COMPLETED and not allow_retry_failed:
             return _format_status_response(latest_state)
 
         update_run_state(uid, repo_id, run_id, {'status': STATUS_RUNNING, 'lockHeldBy': holder_id})
@@ -144,6 +177,7 @@ def run_batch_step(uid: str, repo_full: str, run_id: str | None = None, progress
             run_state=latest_state,
             is_cancelled_fn=_is_cancelled,
             progress_cb=progress_cb,
+            retry_failed_only=retry_failed_only,
         )
 
         # Preserve cancellation if the user cancelled right as the batch finished.

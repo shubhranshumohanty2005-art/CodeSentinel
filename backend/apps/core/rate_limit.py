@@ -611,6 +611,17 @@ def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tu
                 command='zset_pipeline',
             )
             if attempt < _UPSTASH_MAX_RETRIES - 1:
+                if (
+                    upstash is None
+                    and isinstance(exc, ConnectionError)
+                    and str(exc) != 'Redis client unavailable'
+                ):
+                    try:
+                        from apps.core.redis_client import reset_redis_client
+
+                        reset_redis_client()
+                    except Exception:
+                        pass
                 time.sleep(_UPSTASH_RETRY_BACKOFF_SECONDS * (attempt + 1))
     else:
         assert last_exc is not None
