@@ -26,10 +26,10 @@ Keep this split in mind when configuring rules and env vars: **server secrets an
 | `REDIS_URL` | `redis://localhost:6379/0` (local) | **Yes** | Upstash TLS connection string (`rediss://default:<token>@<endpoint>.upstash.io:6379`) |
 | `UPSTASH_REDIS_REST_URL` | `""` | No | Optional Upstash REST endpoint for REST sliding-window mode |
 | `UPSTASH_REDIS_REST_TOKEN` | `""` | **Yes** | Optional Upstash REST bearer token (pair with `UPSTASH_REDIS_REST_URL`) |
-| `RL_GLOBAL_PER_MIN` | `100` | No | Global per-IP sliding-window cap across `/api/*` (fail-open) |
+| `RL_GLOBAL_PER_MIN` | `100` | No | Global per-IP cap across `/api/*` (per-worker in-process across `GUNICORN_WORKERS`, default 2; rare Redis sync; fail-open) |
 | `RL_AUTH_PER_MIN` | `5` | No | Per-IP (+ account/token hash) auth cap per minute (fail-closed) |
 | `RL_EXPENSIVE_PER_MIN` | `8` | No | Per-IP/user cap per minute on AI/GitHub/OSV write & analysis routes (fail-closed) |
-| `RL_PUBLIC_PER_MIN` | `60` | No | Per-IP public endpoint cap per minute (`/api/health`, `/api/status`, `/api/csp-report`) (fail-open) |
+| `RL_PUBLIC_PER_MIN` | `60` | No | Per-IP public endpoint cap per minute (`/api/health`, `/api/status`, `/api/csp-report`; per-worker in-process across `GUNICORN_WORKERS`, default 2; fail-open) |
 | `RL_WEBHOOK_PER_MIN` | `30` | No | Per-IP cap per minute on `POST /api/github/webhook/` (fail-open) |
 | `RL_EXPENSIVE_DAILY_PER_USER` | `100` | No | Daily cap per authenticated user across expensive routes |
 | `MAX_BODY_BYTES` | `1048576` | No | Default max request body size in bytes (`1 MiB`) |
@@ -167,7 +167,9 @@ node scripts/test-rate-limit.js http://localhost:8000
 Optional stronger local checks:
 
 ```bash
-# Fail with exit code 1 if an expected 429 or 401/503 probe check does not trigger
+# Fail with exit code 1 if tier assertions fail (PUBLIC/GLOBAL 429 within 2x limit across 2 in-process workers;
+# AUTH 429 at #limit+1 and fails on 503; WEBHOOK probe 401 unsigned / 202 signed, burst 429 near #30 or FAIL-OPEN(STORE);
+# unauthenticated GLOBAL/EXPENSIVE probes 401)
 node scripts/test-rate-limit.js http://localhost:8000 --assert
 
 # Include signed WEBHOOK burst (pass secret via env var, never hardcode)
