@@ -5,8 +5,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   COLD_START_MESSAGE,
+  formatWakeProgress,
   getColdStartRetryDelay,
+  getWakeState,
   isColdStartRetryableError,
+  setWakeMessage,
+  subscribeWakeState,
   withColdStartRetry,
 } from './coldStart.js';
 
@@ -144,4 +148,64 @@ test('withColdStartRetry rejects after exhausting maxAttempts and clears waking 
 
   assert.equal(calls, 2);
   assert.deepEqual(notices, [COLD_START_MESSAGE, null]);
+});
+
+test('COLD_START_MESSAGE clearly mentions waking the server and ~50s cold-start window', () => {
+  assert.match(COLD_START_MESSAGE, /waking the server/i);
+  assert.match(COLD_START_MESSAGE, /50s/i);
+  assert.match(COLD_START_MESSAGE, /free-tier/i);
+});
+
+test('formatWakeProgress includes attempt and elapsed time hints safely', () => {
+  assert.equal(formatWakeProgress(), COLD_START_MESSAGE);
+  assert.equal(formatWakeProgress({ attempt: 1, maxAttempts: 1 }), COLD_START_MESSAGE);
+  assert.equal(formatWakeProgress({ elapsedSeconds: 0 }), COLD_START_MESSAGE);
+  assert.equal(formatWakeProgress({ elapsedSeconds: 12.9 }), `${COLD_START_MESSAGE} (12s elapsed)`);
+  assert.equal(
+    formatWakeProgress({ attempt: 2, maxAttempts: 2 }),
+    `${COLD_START_MESSAGE} (Attempt 2 of 2)`,
+  );
+  assert.equal(
+    formatWakeProgress({ attempt: 2, maxAttempts: 3, elapsedSeconds: 8 }),
+    `${COLD_START_MESSAGE} (Attempt 2 of 3 · 8s elapsed)`,
+  );
+  assert.equal(
+    formatWakeProgress({ attempt: 9, maxAttempts: 2, elapsedSeconds: -5 }),
+    `${COLD_START_MESSAGE} (Attempt 2 of 2)`,
+  );
+});
+
+test('setWakeMessage and subscribeWakeState share metadata and preserve startedAt across retries', () => {
+  setWakeMessage(null);
+  const snapshots = [];
+  const unsubscribe = subscribeWakeState((message, meta) => {
+    snapshots.push({ message, meta: meta ? { ...meta } : null });
+  });
+
+  try {
+    setWakeMessage(COLD_START_MESSAGE, { attempt: 1, maxAttempts: 2, startedAt: 1000 });
+    setWakeMessage(COLD_START_MESSAGE, { attempt: 2, maxAttempts: 2 });
+    assert.deepEqual(getWakeState(), {
+      message: COLD_START_MESSAGE,
+      meta: { attempt: 2, maxAttempts: 2, startedAt: 1000 },
+    });
+
+    setWakeMessage(null);
+    assert.deepEqual(getWakeState(), { message: null, meta: null });
+  } finally {
+    unsubscribe();
+    setWakeMessage(null);
+  }
+
+  assert.equal(snapshots.length, 4);
+  assert.deepEqual(snapshots[0], { message: null, meta: null });
+  assert.deepEqual(snapshots[1], {
+    message: COLD_START_MESSAGE,
+    meta: { attempt: 1, maxAttempts: 2, startedAt: 1000 },
+  });
+  assert.deepEqual(snapshots[2], {
+    message: COLD_START_MESSAGE,
+    meta: { attempt: 2, maxAttempts: 2, startedAt: 1000 },
+  });
+  assert.deepEqual(snapshots[3], { message: null, meta: null });
 });

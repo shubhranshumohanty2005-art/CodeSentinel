@@ -1,15 +1,28 @@
 // Copyright (c) 2026 Shubhranshu Mohanty. All rights reserved.
 // Proprietary and confidential. See LICENSE and TERMS.md.
 
+import { useEffect, useState } from 'react';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { RepoGridSkeleton } from '../components/shared/SkeletonLoader';
 import EmptyState from '../components/shared/EmptyState';
 import { Link } from 'react-router-dom';
 import { useRepos } from '../hooks/useRepos';
+import { formatWakeProgress, subscribeWakeState } from '../utils/coldStart';
 
 export default function ConnectRepo() {
   const { repos, loading, error, connect, disconnect } = useRepos();
+  const [wakeMessage, setWakeMessage] = useState(null);
+  const [wakeMeta, setWakeMeta] = useState(null);
+
+  useEffect(
+    () =>
+      subscribeWakeState((message, meta) => {
+        setWakeMessage(message);
+        setWakeMeta(meta || null);
+      }),
+    []
+  );
 
   return (
     <PageShell title="Repositories" subtitle="Connect your GitHub repos to CodeSentinel">
@@ -18,8 +31,17 @@ export default function ConnectRepo() {
           &larr; Back to Dashboard
         </Link>
       </div>
-      {loading ? (
-        <RepoGridSkeleton />
+      {loading || (wakeMessage && repos.length === 0) ? (
+        <div className="space-y-4">
+          {wakeMessage && (
+            <GlassCard className="border-cyan-400/30 bg-cyan-500/5">
+              <p role="status" aria-live="polite" className="text-sm text-cyan-200">
+                {formatWakeProgress({ attempt: wakeMeta?.attempt, maxAttempts: wakeMeta?.maxAttempts })}
+              </p>
+            </GlassCard>
+          )}
+          <RepoGridSkeleton />
+        </div>
       ) : error ? (
         <EmptyState
           icon="⚠️"

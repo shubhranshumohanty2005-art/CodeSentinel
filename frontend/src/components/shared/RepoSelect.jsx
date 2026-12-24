@@ -7,7 +7,7 @@ import { RepoDropdownSkeleton } from './SkeletonLoader';
 import ErrorNotice from './ErrorNotice';
 import { useAuth } from '../../hooks/useAuth';
 import { markOnce } from '../../utils/perf';
-import { subscribeWakeState } from '../../utils/coldStart';
+import { formatWakeProgress, subscribeWakeState } from '../../utils/coldStart';
 
 export default function RepoSelect({
   repos = [],
@@ -25,13 +25,28 @@ export default function RepoSelect({
 }) {
   const { oauthScope, login } = useAuth();
   const [wakeMessage, setWakeMessage] = useState(null);
+  const [wakeMeta, setWakeMeta] = useState(null);
   const [browserOnline, setBrowserOnline] = useState(() =>
     typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
       ? navigator.onLine
       : true
   );
 
-  useEffect(() => subscribeWakeState(setWakeMessage), []);
+  useEffect(
+    () =>
+      subscribeWakeState((message, meta) => {
+        setWakeMessage(message);
+        setWakeMeta(meta || null);
+      }),
+    []
+  );
+
+  const wakeLabel = wakeMessage
+    ? formatWakeProgress({
+        attempt: wakeMeta?.attempt,
+        maxAttempts: wakeMeta?.maxAttempts,
+      })
+    : null;
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -74,9 +89,9 @@ export default function RepoSelect({
     return (
       <div className={className}>
         <RepoDropdownSkeleton />
-        {wakeMessage && (
+        {wakeLabel && (
           <p role="status" className="text-xs text-cyan-300/90 mt-1.5">
-            {wakeMessage}
+            {wakeLabel}
           </p>
         )}
       </div>
@@ -85,6 +100,17 @@ export default function RepoSelect({
 
   if (isAuthOrOrgError) {
     return <ErrorNotice error={errObj} onRetry={onRetry} compact />;
+  }
+
+  if (wakeLabel && repos.length === 0) {
+    return (
+      <div className={className}>
+        <RepoDropdownSkeleton />
+        <p role="status" className="text-xs text-cyan-300/90 mt-1.5">
+          {wakeLabel}
+        </p>
+      </div>
+    );
   }
 
   if (repos.length > 0) {
@@ -103,9 +129,9 @@ export default function RepoSelect({
             </option>
           ))}
         </select>
-        {wakeMessage && (
+        {wakeLabel && (
           <p role="status" className="text-xs text-cyan-300/90 mt-1.5">
-            {wakeMessage}
+            {wakeLabel}
           </p>
         )}
         {showStaleIndicator && (

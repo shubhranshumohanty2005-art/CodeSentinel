@@ -100,6 +100,7 @@ _STORE_ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
     ('max daily request limit exceeded', 'max_daily_request_limit_exceeded'),
     ('max requests limit exceeded', 'max_requests_limit_exceeded'),
     ('max request size exceeded', 'max_request_size_exceeded'),
+    ('max number of clients reached', 'max_clients_reached'),
     ('noauth', 'NOAUTH'),
     ('wrongpass', 'WRONGPASS'),
     ('invalid username-password pair', 'WRONGPASS'),
