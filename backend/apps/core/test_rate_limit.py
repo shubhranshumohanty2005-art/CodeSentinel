@@ -819,9 +819,9 @@ class CombinedPipelineTests(TestCase):
             blocked = enforce_rate_limit(req, 'EXPENSIVE', 'repo_health_run', user_id='denied-user')
         self.assertFalse(blocked.allowed)
         self.assertEqual(blocked.error_response.status_code, 429)
-        # Window pipeline (4 + INCRBY) + abuse counter (4); no daily-cap or global-breaker writes.
-        self.assertEqual(self.fake_redis.pipeline_executions, 2)
-        self.assertEqual(self.fake_redis.commands_executed, 9)
+        # Window pipeline only (4 + INCRBY = 5); abuse counter is now in-process (0 Redis commands).
+        self.assertEqual(self.fake_redis.pipeline_executions, 1)
+        self.assertEqual(self.fake_redis.commands_executed, 5)
         # The daily/global keys were never touched by the denied request.
         daily_keys = [k for k in self.fake_redis.store if k.startswith('rl:expensive_daily')]
         self.assertEqual(len(daily_keys), 1)
@@ -1040,9 +1040,9 @@ class InProcessAndBudgetTests(TestCase):
                 self.assertTrue(res.allowed)
                 self.assertEqual(res.backend, 'in_process')
             self.assertEqual(self.fake_redis.pipeline_executions, 0)
-            # 20th request performs exactly one shared sync pipeline.
+            # 20th request stays pure in-process (0 Redis pipelines).
             enforce_rate_limit(req, 'PUBLIC', 'status')
-            self.assertEqual(self.fake_redis.pipeline_executions, 1)
+            self.assertEqual(self.fake_redis.pipeline_executions, 0)
 
             global_req = self.rf.get('/api/repos', REMOTE_ADDR='198.51.100.61')
             res_global = enforce_rate_limit(global_req, 'GLOBAL', 'global_api')
@@ -1433,3 +1433,125 @@ class StoreCapCooldownTests(TestCase):
         self.assertEqual(res2.error_response.status_code, 503)
         self.assertEqual(mock_get_redis.call_count, 1)
         self.assertEqual(get_redis_budget_state()['mode'], 'store_capped')
+
+
+class EphemeralRedisAndSoftBudgetTests(TestCase):
+    """Tests for 0-Redis in-process tiers, soft 70% budget, mid-run flush, and startup hydration."""
+
+    def setUp(self):
+        reset_local_state()
+
+    def tearDown(self):
+        reset_local_state()
+
+    def test_default_redis_daily_budget_is_3000(self):
+        from apps.core.rate_limit import get_redis_daily_budget
+
+        clean_env = {k: v for k, v in os.environ.items() if k != 'RL_REDIS_DAILY_BUDGET'}
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(get_redis_daily_budget(), 3000)
+
+    def test_public_global_and_abuse_counters_make_zero_redis_calls(self):
+        from apps.core.rate_limit import _record_429_abuse
+
+        rf = RequestFactory()
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch('apps.core.rate_limit.is_clone_banned', return_value=False), \
+             patch('apps.core.redis_client.get_redis') as mock_get_redis:
+            for i in range(45):
+                req_pub = rf.get('/api/status', REMOTE_ADDR=f'198.51.100.{(i % 5) + 1}')
+                enforce_rate_limit(req_pub, 'PUBLIC', 'status')
+                req_glob = rf.get('/api/auth/me/', REMOTE_ADDR=f'198.51.100.{(i % 5) + 1}')
+                enforce_rate_limit(req_glob, 'GLOBAL', 'me')
+            with self.assertLogs('apps.core.rate_limit', level='WARNING'):
+                for _ in range(21):
+                    _record_429_abuse('PUBLIC', 'status', '198.51.100.9', None, 1700040000.0)
+
+        mock_get_redis.assert_not_called()
+
+    def test_webhook_shifts_to_in_process_above_70_percent_budget(self):
+        from apps.core import rate_limit
+
+        rf = RequestFactory()
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+        clean_env['RL_REDIS_DAILY_BUDGET'] = '100'
+        req = rf.post('/api/github/webhook/', REMOTE_ADDR='198.51.100.44')
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch('apps.core.rate_limit.is_clone_banned', return_value=False), \
+             patch('apps.core.redis_client.get_redis') as mock_get_redis:
+            rate_limit._note_budget_spend(75)  # 75% -> warning mode
+            res = enforce_rate_limit(req, 'WEBHOOK', 'github_webhook')
+
+        self.assertTrue(res.allowed)
+        self.assertEqual(res.backend, 'in_process')
+        mock_get_redis.assert_not_called()
+
+    def test_bot_cadence_makes_zero_redis_calls(self):
+        from apps.core.bot_heuristics import evaluate_bot_heuristics, reset_cadence_state
+
+        reset_cadence_state()
+        rf = RequestFactory()
+        req = rf.post(
+            '/api/pr-review/analyze/',
+            REMOTE_ADDR='198.51.100.55',
+            HTTP_USER_AGENT='Mozilla/5.0 Chrome/130.0',
+            HTTP_ORIGIN='https://code-sentinel-seven.vercel.app',
+        )
+        with patch('apps.core.redis_client.get_redis') as mock_get_redis:
+            r1 = evaluate_bot_heuristics(req, user_id='u-cad', now=3000.0)
+            r2 = evaluate_bot_heuristics(req, user_id='u-cad', now=3000.1)
+        self.assertFalse(r1.flagged)
+        self.assertTrue(r2.flagged)
+        self.assertIn('rapid_cadence', r2.reasons)
+        mock_get_redis.assert_not_called()
+        reset_cadence_state()
+
+    def test_mid_run_redis_flush_resets_counters_without_crash(self):
+        rf = RequestFactory()
+        fake_redis = FakeRedisClient()
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+        req = rf.post('/api/auth/session/', REMOTE_ADDR='198.51.100.66')
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=fake_redis):
+            r1 = enforce_rate_limit(req, 'AUTH', 'session')
+            self.assertTrue(r1.allowed)
+            # Simulate an ephemeral Render Key Value restart (empty store).
+            fake_redis.store.clear()
+            fake_redis.counters.clear()
+            r2 = enforce_rate_limit(req, 'AUTH', 'session')
+            self.assertTrue(r2.allowed)
+            self.assertEqual(r2.backend, 'redis')
+            self.assertEqual(r2.remaining, r2.limit - 1)
+
+    def test_provider_quota_hydrates_from_firestore_once_per_day_no_writes(self):
+        from apps.ai import provider_quota
+
+        provider_quota.reset_local_provider_quota()
+        mock_doc = MagicMock()
+        mock_doc.exists = True
+        mock_doc.to_dict.return_value = {'nvidia': 42, 'gemini': 15}
+        mock_client = MagicMock()
+        mock_client.collection.return_value.document.return_value.get.return_value = mock_doc
+
+        with patch('apps.ai.provider_quota.get_redis', return_value=None), \
+             patch('apps.core.firestore_client._get_firestore_client', return_value=mock_client):
+            c1 = provider_quota._read_provider_count('nvidia')
+            c2 = provider_quota._read_provider_count('gemini')
+            c3 = provider_quota._read_provider_count('nvidia')
+
+        self.assertEqual(c1, 42)
+        self.assertEqual(c2, 15)
+        self.assertEqual(c3, 42)
+        mock_client.collection.return_value.document.return_value.get.assert_called_once()
+        mock_client.collection.return_value.document.return_value.set.assert_not_called()
+        provider_quota.reset_local_provider_quota()
