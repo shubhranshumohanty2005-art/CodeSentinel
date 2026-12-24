@@ -43,6 +43,7 @@ _PROVIDER_CAP_SETTINGS = {
 
 _local_lock = threading.Lock()
 _local_counts: dict[str, int] = {}
+_firestore_hydrated_days: set[str] = set()
 
 _health_cache_lock = threading.Lock()
 _health_cache_value: dict[str, dict] | None = None
@@ -114,17 +115,48 @@ def get_warning_ratio() -> float:
     return _DEFAULT_WARNING_RATIO
 
 
+def _hydrate_from_firestore_once(day: str) -> None:
+    """
+    One-time startup read of provider quota counters from Firestore per UTC day.
+
+    Never writes to Firestore per request and fails open silently if unavailable.
+    """
+    with _local_lock:
+        if day in _firestore_hydrated_days:
+            return
+        _firestore_hydrated_days.add(day)
+    try:
+        from apps.core import firestore_client as db
+
+        client = db._get_firestore_client()
+        if client is None:
+            return
+        doc = client.collection('system_metrics').document(f'provider_quota_{day}').get()
+        if not getattr(doc, 'exists', False):
+            return
+        data = doc.to_dict() or {}
+        with _local_lock:
+            for provider in PROVIDERS:
+                raw = data.get(provider)
+                if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                    key = f'{KEY_PREFIX}:{provider}:{day}'
+                    _local_counts[key] = max(_local_counts.get(key, 0), raw)
+    except Exception as exc:
+        logger.debug('Provider quota Firestore startup hydration skipped: %s', type(exc).__name__)
+
+
 def _read_provider_count(provider: str, now: datetime | None = None) -> int:
-    key = _quota_key(provider, now=now)
+    day = _utc_day(now)
+    key = f'{KEY_PREFIX}:{provider}:{day}'
     r = get_redis()
     if r is not None:
         try:
             raw = r.get(key)
-            return int(raw) if raw is not None else 0
+            if raw is not None:
+                return int(raw)
         except Exception as exc:
             logger.debug('Provider quota Redis read failed open for %s: %s', provider, type(exc).__name__)
-            return 0
-
+    _hydrate_from_firestore_once(day)
     with _local_lock:
         return int(_local_counts.get(key, 0))
 
@@ -170,6 +202,7 @@ def reset_local_provider_quota() -> None:
     """Clear in-memory fallback counters and cached health summary (for tests)."""
     with _local_lock:
         _local_counts.clear()
+        _firestore_hydrated_days.clear()
     invalidate_health_cache()
 
 

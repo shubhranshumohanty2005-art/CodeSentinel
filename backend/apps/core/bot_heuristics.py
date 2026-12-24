@@ -15,11 +15,11 @@ from dataclasses import dataclass
 import hashlib
 import logging
 import os
+import threading
 import time
 
 from django.conf import settings
 
-from apps.core import redis_client
 from apps.core.throttling import get_client_ip
 
 logger = logging.getLogger(__name__)
@@ -83,22 +83,33 @@ def get_bot_expensive_limit() -> int:
         return _DEFAULT_BOT_EXPENSIVE_PER_MIN
 
 
+_cadence_lock = threading.Lock()
+_cadence_state: dict[str, int] = {}
+
+
+def reset_cadence_state() -> None:
+    """Clear in-process cadence tracking (for tests)."""
+    with _cadence_lock:
+        _cadence_state.clear()
+
+
 def _check_rapid_cadence(actor_hash: str, now: float) -> bool:
     """
-    Check whether the actor sent another EXPENSIVE request within 300ms using Redis.
-    Always fails open (returns False) if Redis is unavailable or raises.
+    Check whether the actor sent another EXPENSIVE request within 300ms in-process.
+    Uses zero Redis commands and fails open on unexpected errors.
     """
-    key = f'rl:cadence:{actor_hash}'
     now_ms = int(now * 1000)
+    ttl_ms = _CADENCE_TTL_SECONDS * 1000
     try:
-        client = redis_client.get_redis()
-        if client is None:
+        with _cadence_lock:
+            if len(_cadence_state) > 4096:
+                cutoff = now_ms - ttl_ms
+                for k in [key for key, ts in _cadence_state.items() if ts < cutoff]:
+                    _cadence_state.pop(k, None)
+            prev_ms = _cadence_state.get(actor_hash)
+            _cadence_state[actor_hash] = now_ms
+        if prev_ms is None:
             return False
-        prev_raw = client.get(key)
-        client.setex(key, _CADENCE_TTL_SECONDS, str(now_ms))
-        if prev_raw is None:
-            return False
-        prev_ms = int(prev_raw)
         gap_ms = now_ms - prev_ms
         return 0 <= gap_ms < _RAPID_CADENCE_MS
     except Exception as exc:

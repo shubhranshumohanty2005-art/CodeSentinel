@@ -65,15 +65,13 @@ _DEGRADED_WINDOW_SECONDS = 60
 # per-worker in-process fixed-window counter, and Redis is only consulted as a
 # rare shared sync (every Nth request) to keep cross-worker state fresh.
 _IN_PROCESS_TIERS = frozenset({'PUBLIC', 'GLOBAL'})
-_REDIS_SYNC_EVERY = 20
 _BUDGET_WARNING_RATIO = 0.70
 _BUDGET_CRITICAL_RATIO = 0.90
-_DEFAULT_REDIS_DAILY_BUDGET = 8000
+_DEFAULT_REDIS_DAILY_BUDGET = 3000
 _BUDGET_KEY_PREFIX = 'rl:budget:'
 
 _inproc_lock = threading.Lock()
 _inproc_state: dict[str, tuple[float, int]] = {}  # key -> (window_end_epoch, count)
-_inproc_sync_counter = 0
 
 _budget_lock = threading.Lock()
 _budget_value = 0
@@ -386,7 +384,7 @@ def _worker_count() -> int:
 
 
 def get_redis_daily_budget() -> int:
-    """Return the configured daily Redis command budget (RL_REDIS_DAILY_BUDGET, default 8000)."""
+    """Return the configured daily Redis command budget (RL_REDIS_DAILY_BUDGET, default 3000)."""
     return _get_env_int('RL_REDIS_DAILY_BUDGET', _DEFAULT_REDIS_DAILY_BUDGET)
 
 
@@ -486,13 +484,11 @@ def _in_process_check(
     now: float,
 ) -> tuple[bool, int, int, int, str]:
     """
-    Enforce a per-worker fixed-window counter for a cheap tier.
+    Enforce a pure in-process per-worker fixed-window counter (zero Redis calls).
 
     The configured limit is split across Gunicorn workers so the aggregate
     stays near the intended cap. Returns the same tuple shape as `_check_window`.
     """
-    global _inproc_sync_counter
-
     workers = _worker_count()
     worker_limit = max(1, limit // workers) if limit > 4 else max(1, limit)
     window_end = (int(now // window_seconds) + 1) * window_seconds
@@ -503,19 +499,6 @@ def _in_process_check(
             end, count = window_end, 0
         count += 1
         _inproc_state[key] = (end, count)
-        _inproc_sync_counter += 1
-        should_sync = (_inproc_sync_counter % _REDIS_SYNC_EVERY == 0)
-
-    # Rare shared sync: only while the Redis budget is healthy.
-    if should_sync and _budget_mode() == 'normal':
-        try:
-            counts, _backend = _execute_window_checks(
-                [(key, window_seconds, max(window_seconds + 2, 61))], now
-            )
-            if counts and counts[0] > limit:
-                count = max(count, counts[0])
-        except Exception:
-            pass  # Cheap tiers fail open; the local counter already enforced the limit.
 
     allowed = count <= worker_limit
     remaining = max(0, worker_limit - count)
@@ -525,10 +508,8 @@ def _in_process_check(
 
 def reset_in_process_state() -> None:
     """Clear in-process tier counters (for tests)."""
-    global _inproc_sync_counter
     with _inproc_lock:
         _inproc_state.clear()
-        _inproc_sync_counter = 0
 
 
 def _validate_upstash_url(raw_url: str) -> str:
@@ -825,18 +806,12 @@ def _record_429_abuse(
     abuse_key = f'rl:abuse:{actor_type}:{actor_hash}'
     safe_prefix = _sanitize_key_prefix(key_prefix)
 
-    count = 0
-    try:
-        if not redis_allowed:
-            raise ConnectionError('Redis budget critical')
-        count = _sliding_window_redis(abuse_key, window_s, now)
-    except Exception:
-        cutoff = now - window_s
-        with _local_lock:
-            hits = [t for t in _local_state.get(abuse_key, []) if t > cutoff]
-            hits.append(now)
-            _local_state[abuse_key] = hits
-            count = len(hits)
+    cutoff = now - window_s
+    with _local_lock:
+        hits = [t for t in _local_state.get(abuse_key, []) if t > cutoff]
+        hits.append(now)
+        _local_state[abuse_key] = hits
+        count = len(hits)
 
     # Alert when crossing the threshold and periodically thereafter to prevent log flooding
     if count == threshold + 1 or (count > threshold and (count - threshold - 1) % threshold == 0):
@@ -1382,9 +1357,14 @@ def enforce_rate_limit(
             integrity_refresh_token=integrity_refresh_token,
         )
 
-    # Non-EXPENSIVE tiers: PUBLIC/GLOBAL use in-process counters with a rare Redis
-    # sync; AUTH/WEBHOOK keep the Redis sliding window.
-    if config.name in _IN_PROCESS_TIERS:
+    # Non-EXPENSIVE tiers:
+    # - PUBLIC/GLOBAL are always pure in-process (zero Redis commands).
+    # - Above 70% daily Redis budget (warning/critical/store_capped), WEBHOOK
+    #   also shifts to in-process so Redis stays reserved for AUTH & EXPENSIVE.
+    use_in_process = config.name in _IN_PROCESS_TIERS or (
+        config.name == 'WEBHOOK' and _budget_mode() in ('warning', 'critical', 'store_capped')
+    )
+    if use_in_process:
         allowed, remaining, reset, retry_after, backend = _in_process_check(
             window_key, effective_limit, config.window_seconds, now
         )
