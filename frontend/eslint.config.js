@@ -52,7 +52,7 @@ export default [
     },
   },
   {
-    files: ['**/*.test.mjs', 'vite.config.js', 'postcss.config.js', 'tailwind.config.js'],
+    files: ['**/*.test.mjs', 'e2e/**/*.{js,mjs}', 'vite.config.js', 'postcss.config.js', 'tailwind.config.js'],
     languageOptions: {
       globals: {
         ...globals.node,

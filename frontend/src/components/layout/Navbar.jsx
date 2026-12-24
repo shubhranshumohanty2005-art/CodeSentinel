@@ -33,7 +33,7 @@ export default function Navbar() {
 
   return (
     <>
-      <nav className="fixed top-0 left-0 right-0 z-50 glass-card rounded-none border-x-0 border-t-0">
+      <nav aria-label="Primary navigation" className="fixed top-0 left-0 right-0 z-50 glass-card rounded-none border-x-0 border-t-0">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="flex items-center justify-between h-16">
             {/* Logo */}
@@ -84,10 +84,14 @@ export default function Navbar() {
 
               {/* Mobile menu button */}
               <button
+                type="button"
+                aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
+                aria-expanded={mobileOpen}
+                aria-controls="mobile-nav-drawer"
                 onClick={() => setMobileOpen(!mobileOpen)}
                 className="md:hidden p-2 rounded-lg hover:bg-white/5"
               >
-                <span className="text-xl">{mobileOpen ? '✕' : '☰'}</span>
+                <span aria-hidden="true" className="text-xl">{mobileOpen ? '✕' : '☰'}</span>
               </button>
             </div>
           </div>
@@ -98,6 +102,7 @@ export default function Navbar() {
       <AnimatePresence>
         {mobileOpen && (
           <motion.div
+            id="mobile-nav-drawer"
             initial={{ x: '100%' }}
             animate={{ x: 0 }}
             exit={{ x: '100%' }}

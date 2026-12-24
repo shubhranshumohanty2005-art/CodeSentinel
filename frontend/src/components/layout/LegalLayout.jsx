@@ -63,7 +63,7 @@ export default function LegalLayout({ title, lastUpdated, sections = [] }) {
       <div className="mt-6 mb-10">
         <h1 className="text-3xl sm:text-4xl font-bold text-white">{title}</h1>
         {lastUpdated && (
-          <p className="mt-2 text-sm text-white/40">
+          <p className="mt-2 text-sm text-white/60">
             Last updated: {new Date(lastUpdated).toLocaleDateString('en-US', {
               year: 'numeric', month: 'long', day: 'numeric',
             })}
@@ -74,7 +74,7 @@ export default function LegalLayout({ title, lastUpdated, sections = [] }) {
       {/* Table of contents */}
       {sections.length > 1 && (
         <nav className="glass-card p-5 mb-10" aria-label="Table of contents">
-          <h2 className="text-xs font-semibold uppercase tracking-widest text-white/40 mb-3">
+          <h2 className="text-xs font-semibold uppercase tracking-widest text-white/60 mb-3">
             Contents
           </h2>
           <ol className="space-y-1.5">
@@ -121,7 +121,7 @@ export default function LegalLayout({ title, lastUpdated, sections = [] }) {
       </div>
 
       {/* Print hint */}
-      <p className="mt-12 text-xs text-white/20 print:hidden">
+      <p className="mt-12 text-xs text-white/60 print:hidden">
         You can print this page for your records using Ctrl+P / ⌘+P.
       </p>
     </motion.div>

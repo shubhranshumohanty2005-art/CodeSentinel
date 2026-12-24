@@ -71,7 +71,7 @@ export default function CookieBanner() {
                 <div className="flex items-center justify-between p-3 bg-white/5 rounded-xl">
                   <div>
                     <span className="text-sm text-white font-medium">Essential</span>
-                    <p className="text-xs text-white/40 mt-0.5">Authentication & consent storage</p>
+                    <p className="text-xs text-white/60 mt-0.5">Authentication & consent storage</p>
                   </div>
                   <span className="text-xs text-accent/60 uppercase tracking-wider">Always on</span>
                 </div>
@@ -80,7 +80,7 @@ export default function CookieBanner() {
                 <label className="flex items-center justify-between p-3 bg-white/5 rounded-xl cursor-pointer">
                   <div>
                     <span className="text-sm text-white font-medium">Functional</span>
-                    <p className="text-xs text-white/40 mt-0.5">Real-time job progress & presence</p>
+                    <p className="text-xs text-white/60 mt-0.5">Real-time job progress & presence</p>
                   </div>
                   <input
                     type="checkbox"
@@ -94,7 +94,7 @@ export default function CookieBanner() {
                 <label className="flex items-center justify-between p-3 bg-white/5 rounded-xl cursor-pointer">
                   <div>
                     <span className="text-sm text-white font-medium">Analytics</span>
-                    <p className="text-xs text-white/40 mt-0.5">Not currently used</p>
+                    <p className="text-xs text-white/60 mt-0.5">Not currently used</p>
                   </div>
                   <input
                     type="checkbox"

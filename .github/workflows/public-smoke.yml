@@ -1,0 +1,35 @@
+name: Public Smoke (Playwright)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  public-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci --no-audit --no-fund
+      - name: Build frontend
+        run: npm --prefix frontend run build
+      - name: Install Playwright (no lockfile change)
+        run: npm --prefix frontend install --no-save --no-audit --no-fund @playwright/test@1.66.1
+      - name: Install Playwright Chromium shell
+        run: npx --prefix frontend playwright install --with-deps chromium-headless-shell
+      - name: Run public-pages smoke tests
+        env:
+          CI: "true"
+        run: npm --prefix frontend exec -- playwright test --config=e2e/playwright.config.mjs
