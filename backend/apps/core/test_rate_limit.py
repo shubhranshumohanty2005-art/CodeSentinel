@@ -1328,6 +1328,7 @@ class StoreCapCooldownTests(TestCase):
         reset_local_state()
 
     def test_max_requests_limit_exceeded_sets_store_capped_and_skips_retries(self):
+        from redis.exceptions import ResponseError
         from apps.core.rate_limit import (
             _STORE_CAP_COOLDOWN_SECONDS,
             _execute_window_checks,
@@ -1336,7 +1337,7 @@ class StoreCapCooldownTests(TestCase):
 
         failing_client = MagicMock()
         failing_pipe = MagicMock()
-        failing_pipe.execute.side_effect = Exception('max requests limit exceeded')
+        failing_pipe.execute.side_effect = ResponseError('max requests limit exceeded')
         failing_client.pipeline.return_value = failing_pipe
 
         clean_env = {
@@ -1347,7 +1348,7 @@ class StoreCapCooldownTests(TestCase):
         with patch.dict(os.environ, clean_env, clear=True), \
              patch('apps.core.redis_client.get_redis', return_value=failing_client) as mock_get_redis, \
              patch('apps.core.rate_limit.time.sleep') as mock_sleep:
-            with self.assertRaises(Exception):
+            with self.assertRaises(ResponseError):
                 _execute_window_checks([('rl:auth:cap_test', 60, 61)], now)
             # Only 1 attempt (no retry storm or backoff sleep).
             self.assertEqual(mock_get_redis.call_count, 1)
@@ -1363,6 +1364,7 @@ class StoreCapCooldownTests(TestCase):
             self.assertEqual(mock_get_redis.call_count, 1)
 
     def test_single_probe_after_cooldown_clears_on_success(self):
+        from redis.exceptions import ResponseError
         from apps.core import rate_limit
         from apps.core.rate_limit import (
             _STORE_CAP_COOLDOWN_SECONDS,
@@ -1373,7 +1375,7 @@ class StoreCapCooldownTests(TestCase):
         fake_redis = FakeRedisClient()
         failing_client = MagicMock()
         failing_pipe = MagicMock()
-        failing_pipe.execute.side_effect = Exception('max requests limit exceeded')
+        failing_pipe.execute.side_effect = ResponseError('max requests limit exceeded')
         failing_client.pipeline.return_value = failing_pipe
 
         clean_env = {
@@ -1383,7 +1385,7 @@ class StoreCapCooldownTests(TestCase):
         now = 1700020000.0
         with patch.dict(os.environ, clean_env, clear=True), \
              patch('apps.core.redis_client.get_redis', return_value=failing_client):
-            with self.assertRaises(Exception):
+            with self.assertRaises(ResponseError):
                 _execute_window_checks([('rl:auth:probe', 60, 61)], now)
         self.assertEqual(get_redis_budget_state()['mode'], 'store_capped')
 
