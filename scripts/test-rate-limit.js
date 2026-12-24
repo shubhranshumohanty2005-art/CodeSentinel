@@ -33,6 +33,16 @@ const PROTECTED_PROD_HOSTS = [
 
 const REQUEST_TIMEOUT_MS = 10000
 
+const DEFAULT_LIMITS = Object.freeze({
+  public: 60,
+  auth: 5,
+  webhook: 30,
+  global: 100,
+  expensive: 8,
+})
+
+const WEBHOOK_TOLERANCE = 5
+
 const RATE_LIMIT_HEADERS = [
   'retry-after',
   'x-ratelimit-limit',
@@ -43,6 +53,14 @@ const RATE_LIMIT_HEADERS = [
 const parsePositiveInt = (raw, fallback) => {
   const n = Number.parseInt(String(raw ?? ''), 10)
   return Number.isFinite(n) && n > 0 ? n : fallback
+}
+
+const parseHeaderInt = (raw) => {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return null
+  }
+  const n = Number.parseInt(String(raw).trim(), 10)
+  return Number.isFinite(n) && n >= 0 ? n : null
 }
 
 const parseArgs = (argv) => {
@@ -75,8 +93,19 @@ Options:
   --allow-prod          Permit running bursts against production hosts (free-tier guard)
   --include-expensive   Include authenticated POST /api/pr-review/analyze/ burst
                         (requires TEST_AUTH_TOKEN)
-  --assert              Exit non-zero if an expected 429 or security probe status fails
+  --assert              Exit non-zero if a tier assertion or security probe fails
   --help, -h            Show this help text
+
+Tier assertions (--assert):
+  PUBLIC / GLOBAL       In-process per-worker counter (2 Gunicorn workers, 0 steady-state
+                        Redis commands); pass when 429 occurs at <= 2x reported or configured limit
+  AUTH                  Redis-backed fail-closed; expect 429 by #limit+1 (#6 for limit 5) and
+                        fail on any 503 (store outage) or missing 429
+  WEBHOOK:probe         Expect 401 (unsigned) or 202 (signed)
+  WEBHOOK:burst/signed  Expect 429 near #limit (<= limit+5, e.g. #25-#35 for limit 30);
+                        flags X-RateLimit-Remaining==X-RateLimit-Limit as FAIL-OPEN(STORE)
+  GLOBAL:unauth         Expect 401 without bearer token
+  EXPENSIVE:unauth      Expect 401 without bearer token
 
 Environment variables:
   BASE_URL              Default base URL when CLI arg is omitted (http://localhost:8000)
@@ -154,7 +183,7 @@ const formatDistribution = (counts) =>
     .map(([status, count]) => `${status}:${count}`)
     .join(', ')
 
-const formatHeaders = (headers) => {
+const formatHeaders = (headers = {}) => {
   const parts = []
   if (headers['retry-after'] !== undefined) {
     parts.push(`Retry-After=${headers['retry-after']}`)
@@ -171,7 +200,236 @@ const formatHeaders = (headers) => {
   return parts.length > 0 ? parts.join(', ') : '(none)'
 }
 
-const runBurst = async ({ tier, endpoint, count, makeRequest, expect429 = true, concurrency = 1 }) => {
+const isFailOpenSignature = (headers = {}) => {
+  const limit = parseHeaderInt(headers['x-ratelimit-limit'])
+  const remaining = parseHeaderInt(headers['x-ratelimit-remaining'])
+  return limit !== null && remaining !== null && limit > 0 && remaining === limit
+}
+
+const isAllNetworkErrors = (counts = {}) => {
+  const keys = Object.keys(counts)
+  return keys.length > 0 && keys.every((k) => k === 'ERR')
+}
+
+const evaluateWebhookProbe = ({ status, signed = false }) => {
+  const expected = signed ? 202 : 401
+  if (status === expected) {
+    return { passed: true, note: 'PROBE-OK', detail: null }
+  }
+  if (!signed && status === 503) {
+    return {
+      passed: false,
+      note: 'UNCONFIGURED',
+      detail: 'Unsigned webhook probe returned 503 (expected 401; GITHUB_WEBHOOK_SECRET may be unset or service unavailable).',
+    }
+  }
+  return {
+    passed: false,
+    note: 'UNEXPECTED',
+    detail: `Webhook probe returned ${status} (expected ${expected} for ${signed ? 'signed' : 'unsigned'} request).`,
+  }
+}
+
+const evaluateAuthProbe = ({ status }) => {
+  const passed = status === 401
+  return {
+    passed,
+    note: passed ? '401-OK' : 'UNEXPECTED',
+    detail: passed ? null : `Unauthenticated probe returned ${status} (expected 401).`,
+  }
+}
+
+const evaluateTierResult = (result, options = {}) => {
+  const counts = result.counts || {}
+  const sampleHeaders = result.sampleHeaders || {}
+  const sent = result.sent ?? Object.values(counts).reduce((sum, n) => sum + n, 0)
+  const first429 = result.first429 ?? null
+  const tier = result.tier || ''
+  const count503 = counts['503'] || 0
+
+  if (isAllNetworkErrors(counts)) {
+    const errLabel = result.lastError || 'network'
+    return {
+      passed: false,
+      note: `ERR(${errLabel})`,
+      detail: `All ${sent} requests failed (${errLabel}).`,
+    }
+  }
+
+  // PUBLIC and GLOBAL use per-worker in-process fixed-window counters (2 Gunicorn workers).
+  if (tier === 'PUBLIC' || tier === 'GLOBAL') {
+    const fallbackLimit = tier === 'PUBLIC' ? DEFAULT_LIMITS.public : DEFAULT_LIMITS.global
+    const configuredLimit = parsePositiveInt(options.limit, fallbackLimit)
+    const reportedLimit = parseHeaderInt(sampleHeaders['x-ratelimit-limit'])
+    const maxAllowedByReported =
+      reportedLimit !== null && reportedLimit > 0 ? 2 * reportedLimit : null
+    const maxAllowedByConfigured = 2 * configuredLimit
+    const maxAcceptable = Math.max(maxAllowedByReported ?? 0, maxAllowedByConfigured)
+
+    if (first429 !== null) {
+      const withinReported = maxAllowedByReported !== null && first429 <= maxAllowedByReported
+      const withinConfigured = first429 <= maxAllowedByConfigured
+      if (withinReported || withinConfigured) {
+        return {
+          passed: true,
+          note: 'PASS',
+          detail: null,
+        }
+      }
+      return {
+        passed: false,
+        note: '429-LATE',
+        detail: `${tier} first 429 at #${first429} exceeded 2x limit bound (#${maxAcceptable}; reported=${reportedLimit ?? 'n/a'}, configured=${configuredLimit}).`,
+      }
+    }
+
+    if (count503 > 0) {
+      return {
+        passed: false,
+        note: 'STORE-503',
+        detail: `${tier} returned 503 (${count503}/${sent}) without any 429.`,
+      }
+    }
+
+    return {
+      passed: false,
+      note: 'NO-429',
+      detail: `${tier} sent ${sent} requests without triggering 429 (expected <= #${maxAcceptable}).`,
+    }
+  }
+
+  // AUTH is Redis-backed and fails closed with 503 when Redis is unreachable.
+  if (tier === 'AUTH') {
+    const configuredLimit = parsePositiveInt(options.limit, DEFAULT_LIMITS.auth)
+    const expectedFirst429 = configuredLimit + 1
+
+    if (count503 > 0) {
+      return {
+        passed: false,
+        note: 'STORE-503',
+        detail: `AUTH returned 503 (${count503}/${sent}) — fail-closed rate-limit store outage (Redis unreachable or unhealthy).`,
+      }
+    }
+
+    if (first429 === null) {
+      return {
+        passed: false,
+        note: 'NO-429',
+        detail: `AUTH sent ${sent} requests with no 429 (expected #${expectedFirst429} for limit ${configuredLimit}).`,
+      }
+    }
+
+    if (first429 === expectedFirst429) {
+      return { passed: true, note: 'PASS', detail: null }
+    }
+
+    if (first429 < expectedFirst429) {
+      return {
+        passed: true,
+        note: 'PASS(WARM)',
+        detail: `AUTH first 429 at #${first429} (earlier than #${expectedFirst429}; prior hits likely in sliding window).`,
+      }
+    }
+
+    return {
+      passed: false,
+      note: '429-LATE',
+      detail: `AUTH first 429 at #${first429}, later than expected #${expectedFirst429} (limit ${configuredLimit} + 1).`,
+    }
+  }
+
+  // WEBHOOK is Redis-backed and fails open when Redis is unreachable.
+  if (tier === 'WEBHOOK:burst' || tier === 'WEBHOOK:signed') {
+    const signed = tier === 'WEBHOOK:signed' || Boolean(options.signed)
+    const configuredLimit = parsePositiveInt(options.limit, DEFAULT_LIMITS.webhook)
+    const tolerance = parsePositiveInt(options.tolerance, WEBHOOK_TOLERANCE)
+    const minExpected = Math.max(1, configuredLimit - tolerance)
+    const maxAcceptable = configuredLimit + tolerance
+
+    if (first429 !== null) {
+      if (first429 <= maxAcceptable) {
+        const isWarm = first429 < minExpected
+        return {
+          passed: true,
+          note: isWarm ? 'PASS(WARM)' : 'PASS',
+          detail: isWarm
+            ? `${tier} first 429 at #${first429} (earlier than #${minExpected}; prior hits likely in sliding window).`
+            : null,
+        }
+      }
+      return {
+        passed: false,
+        note: '429-LATE',
+        detail: `${tier} first 429 at #${first429} exceeded #${maxAcceptable} (limit ${configuredLimit} + ${tolerance}).`,
+      }
+    }
+
+    if (isFailOpenSignature(sampleHeaders)) {
+      const lim = sampleHeaders['x-ratelimit-limit']
+      const rem = sampleHeaders['x-ratelimit-remaining']
+      return {
+        passed: false,
+        note: 'FAIL-OPEN(STORE)',
+        detail: `${tier} returned no 429 with X-RateLimit-Remaining=${rem} equal to X-RateLimit-Limit=${lim} — limiter failed open (Redis likely unreachable).`,
+      }
+    }
+
+    if (count503 > 0) {
+      return {
+        passed: false,
+        note: 'STORE-503',
+        detail: `${tier} returned 503 (${count503}/${sent}) without any 429.`,
+      }
+    }
+
+    const onlyExpectedStatuses = Object.keys(counts).every((s) =>
+      ['401', '429', '503'].includes(s),
+    )
+    if (!signed && onlyExpectedStatuses) {
+      return {
+        passed: false,
+        note: 'NO-429(AUTH)',
+        detail: `${tier} returned only ${formatDistribution(counts)} with no 429.`,
+      }
+    }
+
+    return {
+      passed: false,
+      note: signed ? 'NO-429' : 'UNEXPECTED',
+      detail: `${tier} returned ${formatDistribution(counts)} with no 429 (expected <= #${maxAcceptable}).`,
+    }
+  }
+
+  // EXPENSIVE and any other burst tier requiring 429.
+  if (count503 > 0 && first429 === null) {
+    return {
+      passed: false,
+      note: 'STORE-503',
+      detail: `${tier} returned 503 (${count503}/${sent}) without any 429.`,
+    }
+  }
+
+  if (first429 !== null) {
+    return { passed: true, note: 'PASS', detail: null }
+  }
+
+  return {
+    passed: false,
+    note: 'NO-429',
+    detail: `${tier} sent ${sent} requests with no 429.`,
+  }
+}
+
+const runBurst = async ({
+  tier,
+  endpoint,
+  count,
+  makeRequest,
+  expect429 = true,
+  concurrency = 1,
+  limit = undefined,
+  signed = false,
+}) => {
   const counts = {}
   let first429 = null
   let sample429Headers = null
@@ -204,22 +462,26 @@ const runBurst = async ({ tier, endpoint, count, makeRequest, expect429 = true, 
 
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
 
-  const passed = expect429 ? first429 !== null : true
-  let note = expect429 ? (first429 !== null ? 'PASS' : 'NO-429') : 'OK'
-  if (lastError && Object.keys(counts).every((k) => k === 'ERR')) {
-    note = `ERR(${lastError})`
-  }
-
-  return {
+  const rawResult = {
     tier,
     endpoint,
     sent: count,
     first429,
     counts,
     sampleHeaders: sample429Headers || lastHeaders,
+    lastError,
     expect429,
-    passed,
-    note,
+  }
+
+  const evaluation = expect429
+    ? evaluateTierResult(rawResult, { limit, signed })
+    : { passed: true, note: 'OK', detail: null }
+
+  return {
+    ...rawResult,
+    passed: evaluation.passed,
+    note: evaluation.note,
+    detail: evaluation.detail,
   }
 }
 
@@ -233,7 +495,7 @@ const printSummaryTable = (results) => {
     { key: 'sent', label: 'Sent', width: 6 },
     { key: 'first429', label: 'First 429', width: 10 },
     { key: 'dist', label: 'Statuses', width: 22 },
-    { key: 'note', label: 'Result', width: 14 },
+    { key: 'note', label: 'Result', width: 16 },
   ]
 
   const pad = (val, width) => {
@@ -265,6 +527,15 @@ const printSummaryTable = (results) => {
   for (const r of results) {
     if (r.sent === 0) continue
     console.log(`  ${pad(r.tier, 16)} ${formatHeaders(r.sampleHeaders)}`)
+  }
+
+  const notes = results.filter((r) => r.detail)
+  if (notes.length > 0) {
+    console.log('')
+    console.log('Diagnostics:')
+    for (const r of notes) {
+      console.log(`  ${pad(r.tier, 16)} ${r.detail}`)
+    }
   }
   console.log('')
 }
@@ -299,11 +570,11 @@ const main = async () => {
   }
 
   const limits = {
-    public: parsePositiveInt(process.env.RL_PUBLIC_PER_MIN, 60),
-    auth: parsePositiveInt(process.env.RL_AUTH_PER_MIN, 5),
-    webhook: parsePositiveInt(process.env.RL_WEBHOOK_PER_MIN, 30),
-    global: parsePositiveInt(process.env.RL_GLOBAL_PER_MIN, 100),
-    expensive: parsePositiveInt(process.env.RL_EXPENSIVE_PER_MIN, 8),
+    public: parsePositiveInt(process.env.RL_PUBLIC_PER_MIN, DEFAULT_LIMITS.public),
+    auth: parsePositiveInt(process.env.RL_AUTH_PER_MIN, DEFAULT_LIMITS.auth),
+    webhook: parsePositiveInt(process.env.RL_WEBHOOK_PER_MIN, DEFAULT_LIMITS.webhook),
+    global: parsePositiveInt(process.env.RL_GLOBAL_PER_MIN, DEFAULT_LIMITS.global),
+    expensive: parsePositiveInt(process.env.RL_EXPENSIVE_PER_MIN, DEFAULT_LIMITS.expensive),
   }
 
   const authToken = (process.env.TEST_AUTH_TOKEN || '').trim()
@@ -327,7 +598,7 @@ const main = async () => {
   const results = []
   let assertionFailures = 0
 
-  // 1. PUBLIC — GET /api/status (burst RL_PUBLIC_PER_MIN + 10 with bounded concurrency=10)
+  // 1. PUBLIC — GET /api/status (in-process per-worker across 2 Gunicorn workers)
   const publicBurstCount = limits.public + 10
   const publicConcurrency = 10
   console.log(
@@ -338,6 +609,7 @@ const main = async () => {
     endpoint: 'GET /api/status',
     count: publicBurstCount,
     concurrency: publicConcurrency,
+    limit: limits.public,
     makeRequest: () => ({
       url: `${baseUrl}/api/status`,
       method: 'GET',
@@ -359,6 +631,7 @@ const main = async () => {
     tier: 'AUTH',
     endpoint: 'POST /api/auth/session/',
     count: limits.auth + 3,
+    limit: limits.auth,
     makeRequest: () => ({
       url: `${baseUrl}/api/auth/session/`,
       method: 'POST',
@@ -373,7 +646,7 @@ const main = async () => {
   results.push(authRes)
   if (!authRes.passed) assertionFailures += 1
 
-  // 3. WEBHOOK — Unsigned probe (expect 401 or 503), then burst (signed if WEBHOOK_SECRET set)
+  // 3. WEBHOOK — Unsigned probe (expect 401; signed expects 202), then burst
   console.log('[3/4] WEBHOOK unsigned probe: POST /api/github/webhook/...')
   const unsignedProbe = await sendRequest({
     url: `${baseUrl}/api/github/webhook/`,
@@ -386,7 +659,7 @@ const main = async () => {
     },
     body: JSON.stringify({ zen: 'unsigned-probe' }),
   })
-  const probeOk = unsignedProbe.status === 401 || unsignedProbe.status === 503
+  const probeEval = evaluateWebhookProbe({ status: unsignedProbe.status, signed: false })
   results.push({
     tier: 'WEBHOOK:probe',
     endpoint: 'POST /api/github/webhook/',
@@ -395,17 +668,16 @@ const main = async () => {
     counts: { [String(unsignedProbe.status)]: 1 },
     sampleHeaders: unsignedProbe.headers,
     expect429: false,
-    passed: probeOk,
-    note: probeOk ? 'PROBE-OK' : 'UNEXPECTED',
+    passed: probeEval.passed,
+    note: probeEval.note,
+    detail: probeEval.detail,
   })
-  if (!probeOk) {
-    console.warn(
-      `  Note: Unsigned webhook probe returned ${unsignedProbe.status} (expected 401 or 503).`,
-    )
+  if (!probeEval.passed) {
+    console.warn(`  Note: ${probeEval.detail}`)
     assertionFailures += 1
   }
 
-  const webhookBurstCount = limits.webhook + 3
+  const webhookBurstCount = limits.webhook + WEBHOOK_TOLERANCE
   if (webhookSecret) {
     console.log(
       `      WEBHOOK signed burst: POST /api/github/webhook/ (${webhookBurstCount} reqs)...`,
@@ -414,6 +686,8 @@ const main = async () => {
       tier: 'WEBHOOK:signed',
       endpoint: 'POST /api/github/webhook/',
       count: webhookBurstCount,
+      limit: limits.webhook,
+      signed: true,
       makeRequest: (i) => {
         const rawBody = JSON.stringify({ zen: `rate-limit-check-${i}` })
         return {
@@ -435,12 +709,14 @@ const main = async () => {
     if (!webhookRes.passed) assertionFailures += 1
   } else {
     console.log(
-      `      WEBHOOK unsigned burst (${webhookBurstCount} reqs; WEBHOOK_SECRET not set, verifying 401/429/503)...`,
+      `      WEBHOOK unsigned burst (${webhookBurstCount} reqs; WEBHOOK_SECRET not set, expecting 429 near #${limits.webhook})...`,
     )
     const webhookRes = await runBurst({
       tier: 'WEBHOOK:burst',
       endpoint: 'POST /api/github/webhook/',
       count: webhookBurstCount,
+      limit: limits.webhook,
+      signed: false,
       makeRequest: (i) => ({
         url: `${baseUrl}/api/github/webhook/`,
         method: 'POST',
@@ -454,23 +730,8 @@ const main = async () => {
       }),
       expect429: true,
     })
-    // Without a secret, servers may reject with 401/503 before or alongside 429
-    const onlyExpectedStatuses = Object.keys(webhookRes.counts).every((s) =>
-      ['401', '429', '503'].includes(s),
-    )
-    webhookRes.passed = webhookRes.first429 !== null || onlyExpectedStatuses
-    webhookRes.note =
-      webhookRes.first429 !== null
-        ? 'PASS'
-        : onlyExpectedStatuses
-          ? 'NO-429(AUTH)'
-          : 'UNEXPECTED'
     results.push(webhookRes)
-    if (webhookRes.first429 === null && !onlyExpectedStatuses) {
-      assertionFailures += 1
-    } else if (webhookRes.first429 === null && args.assertMode) {
-      assertionFailures += 1
-    }
+    if (!webhookRes.passed) assertionFailures += 1
   }
 
   // 4. GLOBAL & EXPENSIVE
@@ -480,6 +741,7 @@ const main = async () => {
       tier: 'GLOBAL',
       endpoint: 'GET /api/auth/me/',
       count: limits.global + 5,
+      limit: limits.global,
       makeRequest: () => ({
         url: `${baseUrl}/api/auth/me/`,
         method: 'GET',
@@ -501,6 +763,7 @@ const main = async () => {
         tier: 'EXPENSIVE',
         endpoint: 'POST /api/pr-review/analyze/',
         count: limits.expensive + 3,
+        limit: limits.expensive,
         makeRequest: () => ({
           url: `${baseUrl}/api/pr-review/analyze/`,
           method: 'POST',
@@ -530,6 +793,7 @@ const main = async () => {
         expect429: false,
         passed: true,
         note: 'SKIP',
+        detail: null,
       })
     }
   } else {
@@ -541,7 +805,7 @@ const main = async () => {
       method: 'GET',
       headers: { Accept: 'application/json' },
     })
-    const meOk = meProbe.status === 401
+    const meEval = evaluateAuthProbe({ status: meProbe.status })
     results.push({
       tier: 'GLOBAL:unauth',
       endpoint: 'GET /api/auth/me/',
@@ -550,10 +814,11 @@ const main = async () => {
       counts: { [String(meProbe.status)]: 1 },
       sampleHeaders: meProbe.headers,
       expect429: false,
-      passed: meOk,
-      note: meOk ? '401-OK' : 'UNEXPECTED',
+      passed: meEval.passed,
+      note: meEval.note,
+      detail: meEval.detail,
     })
-    if (!meOk) assertionFailures += 1
+    if (!meEval.passed) assertionFailures += 1
 
     const expProbe = await sendRequest({
       url: `${baseUrl}/api/pr-review/analyze/`,
@@ -564,7 +829,7 @@ const main = async () => {
       },
       body: JSON.stringify({}),
     })
-    const expOk = expProbe.status === 401
+    const expEval = evaluateAuthProbe({ status: expProbe.status })
     results.push({
       tier: 'EXPENSIVE:unauth',
       endpoint: 'POST /api/pr-review/analyze/',
@@ -573,16 +838,17 @@ const main = async () => {
       counts: { [String(expProbe.status)]: 1 },
       sampleHeaders: expProbe.headers,
       expect429: false,
-      passed: expOk,
-      note: expOk ? '401-OK' : 'UNEXPECTED',
+      passed: expEval.passed,
+      note: expEval.note,
+      detail: expEval.detail,
     })
-    if (!expOk) assertionFailures += 1
+    if (!expEval.passed) assertionFailures += 1
   }
 
   printSummaryTable(results)
 
   if (assertionFailures > 0) {
-    console.log(`Checks with missing 429 or unexpected status: ${assertionFailures}`)
+    console.log(`Checks with failed assertions or unexpected status: ${assertionFailures}`)
     if (args.assertMode) {
       console.error('Exiting with code 1 (--assert enabled).')
       process.exit(1)
@@ -594,7 +860,24 @@ const main = async () => {
   process.exit(0)
 }
 
-main().catch((err) => {
-  console.error(`Unexpected error: ${err?.message || err}`)
-  process.exit(1)
-})
+module.exports = {
+  DEFAULT_LIMITS,
+  WEBHOOK_TOLERANCE,
+  parseArgs,
+  parseHeaderInt,
+  normalizeBaseUrl,
+  isProtectedProdHost,
+  formatDistribution,
+  formatHeaders,
+  isFailOpenSignature,
+  evaluateWebhookProbe,
+  evaluateAuthProbe,
+  evaluateTierResult,
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(`Unexpected error: ${err?.message || err}`)
+    process.exit(1)
+  })
+}

@@ -5,6 +5,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import PageShell from '../components/layout/PageShell';
 import GlassCard from '../components/layout/GlassCard';
 import { RepoDropdownSkeleton } from '../components/shared/SkeletonLoader';
@@ -27,7 +28,7 @@ import {
   getHealthCounts,
   isSummaryFallback,
 } from '../utils/repoHealth';
-import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../utils/markdownSafety';
+import { isExternalHttpUrl, safeMarkdownUrlTransform, stripMarkdownFence, fixHeadingSpacing } from '../utils/markdownSafety';
 import { AI_CONSENT_VERSION } from '../utils/aiConsent';
 import { ProgressBar } from '../components/shared/Loader';
 import { markOnce } from '../utils/perf';
@@ -915,12 +916,13 @@ export default function Dashboard() {
                   </div>
                 )}
 
-                <div className="text-sm text-white/75 max-w-none">
+                <div className="text-sm text-white/75 markdown-prose max-w-none">
                   <ReactMarkdown
                     urlTransform={safeMarkdownUrlTransform}
                     components={SAFE_MARKDOWN_COMPONENTS}
+                    remarkPlugins={[remarkGfm]}
                   >
-                    {healthReport.healthSummary || ''}
+                    {fixHeadingSpacing(stripMarkdownFence(healthReport.healthSummary || ''))}
                   </ReactMarkdown>
                 </div>
               </div>

@@ -181,10 +181,10 @@ CodeSentinel applies defense-in-depth across edge headers, API controls, anti-ab
 
 | Rate-Limit Tier | Default Limit | Store Failure Policy | Scope |
 | --- | --- | --- | --- |
-| `GLOBAL` | `100/min` | Fail-open (logged) | Standard `/api/*` reads and non-dedicated routes |
+| `GLOBAL` | `100/min` | In-process per-worker (`2` workers); fail-open | Standard `/api/*` reads and non-dedicated routes |
 | `AUTH` | `5/min` | Fail-closed (`503`) | `/api/auth/session/`, `/api/auth/data/*` |
 | `EXPENSIVE` | `8/min` + `100/day` UTC | Fail-closed (`503`) | AI, scan, and GitHub-write routes (`60/min` global breaker) |
-| `PUBLIC` | `60/min` (`15/min` deep health, `30/min` CSP) | Fail-open (logged) | `/api/health`, `/api/status`, `/api/csp-report` |
+| `PUBLIC` | `60/min` (`15/min` deep health, `30/min` CSP) | In-process per-worker (`2` workers); fail-open | `/api/health`, `/api/status`, `/api/csp-report` |
 | `WEBHOOK` | `30/min` | Fail-open (logged); secret fails closed (`503`) | `POST /api/github/webhook/` (`X-Hub-Signature-256`) |
 
 ### Verification Scripts (Node 20+, Zero Dependencies)

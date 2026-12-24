@@ -140,6 +140,7 @@ apply_rate_limit_headers(response, result: RateLimitResult)
 ### Fail-Open vs Fail-Closed Policy
 
 - **`PUBLIC`, `GLOBAL`, `WEBHOOK`:** Fail-open with `logger.warning(...)` if Redis / Upstash REST is unreachable (so health/status/read routes stay available).
+- **In-process cheap tiers (`PUBLIC`, `GLOBAL`):** Enforced by per-worker in-process fixed-window counters (split across `GUNICORN_WORKERS`, default `2`) with rare Redis sync, using zero Redis commands on steady-state reads. Multi-worker verification (`scripts/test-rate-limit.js --assert`) therefore expects a `429` within `2×` the reported or configured limit rather than at an exact global `#limit+1`.
 - **`AUTH`, `EXPENSIVE`:** Fail-closed if Redis / Upstash REST fails (`logger.error(...)` and reject with `503 Service Unavailable` JSON when `backend='fail_closed'`, or `429` if rate limit exceeded) — never blindly allow unlimited unthrottled auth or paid/quota-limited AI traffic during a store outage.
 - **Degraded mode (`EXPENSIVE` only):** When Redis is unreachable and the caller is authenticated with a passed integrity check, a strict in-process limiter (`1` request/min per user, split across Gunicorn workers) serves the request instead of a hard `503` (`backend='degraded'`, event `rate_limit_degraded_mode`). Anonymous traffic and the `AUTH` tier remain fail-closed. Degraded state is exposed at `/api/status` → `rate_limit`.
 

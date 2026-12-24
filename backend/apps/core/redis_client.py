@@ -11,6 +11,7 @@ returns HTTP 500 or stalls on cache loss.
 import json
 import logging
 import os
+import socket
 import threading
 import time
 import uuid
@@ -38,13 +39,37 @@ _REDIS_SOCKET_TIMEOUT_SECONDS = 3
 _REDIS_GET_RETRIES = 2
 
 
+def _build_keepalive_options() -> dict[int, int]:
+    """Return cross-platform TCP keepalive socket options supported on this OS."""
+    options: dict[int, int] = {}
+    if hasattr(socket, 'TCP_KEEPIDLE'):
+        options[socket.TCP_KEEPIDLE] = 60
+    if hasattr(socket, 'TCP_KEEPINTVL'):
+        options[socket.TCP_KEEPINTVL] = 10
+    if hasattr(socket, 'TCP_KEEPCNT'):
+        options[socket.TCP_KEEPCNT] = 3
+    return options
+
+
+def _disconnect_pool_safely(pool) -> None:
+    """Best-effort disconnect of a stale Redis ConnectionPool to avoid leaking sockets."""
+    if pool is None:
+        return
+    try:
+        pool.disconnect()
+    except Exception as exc:
+        logger.debug('Error disconnecting stale Redis pool: %s', type(exc).__name__)
+
+
 def _trip_fail_open(exc):
     """Enter a short fail-open cooldown on Redis connection/quota errors."""
     global _redis_pool, _redis_client, _redis_down_until
     with _lock:
+        old_pool = _redis_pool
         _redis_client = None
         _redis_pool = None
         _redis_down_until = time.time() + _FAIL_OPEN_COOLDOWN_SEC
+    _disconnect_pool_safely(old_pool)
     logger.warning(f"Redis fail-open triggered for {_FAIL_OPEN_COOLDOWN_SEC}s: {exc}")
 
 
@@ -88,9 +113,13 @@ def get_redis():
                 'max_connections': int(os.getenv('REDIS_MAX_CONNECTIONS', '32')),
                 'socket_connect_timeout': _REDIS_CONNECT_TIMEOUT_SECONDS,
                 'socket_timeout': _REDIS_SOCKET_TIMEOUT_SECONDS,
+                'socket_keepalive': True,
                 'retry_on_timeout': True,
                 'health_check_interval': 30,
             }
+            keepalive_options = _build_keepalive_options()
+            if keepalive_options:
+                pool_kwargs['socket_keepalive_options'] = keepalive_options
             redis_url = (settings.REDIS_URL or '').strip()
             if redis_url.startswith('rediss://'):
                 try:
@@ -118,9 +147,11 @@ def reset_redis_client():
     """Reset cached Redis singletons and fail-open cooldown (used in tests or reconnects)."""
     global _redis_pool, _redis_client, _redis_down_until
     with _lock:
+        old_pool = _redis_pool
         _redis_client = None
         _redis_pool = None
         _redis_down_until = 0.0
+    _disconnect_pool_safely(old_pool)
 
 
 def cache_get_json(key):

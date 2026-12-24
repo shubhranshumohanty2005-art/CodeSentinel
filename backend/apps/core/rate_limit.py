@@ -111,13 +111,35 @@ _STORE_ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
 )
 
 
+_SAFE_EXC_NAME_RE = re.compile(r'^[A-Za-z0-9_]{1,64}$')
+
+
 def _classify_store_error(exc: Exception) -> str:
-    """Map an exception message to a fixed label; never returns raw text."""
+    """Map an exception to a fixed label or sanitized subclass name; never returns raw text."""
     message = str(exc).lower()
+    if isinstance(exc, ConnectionError) and message == 'redis client unavailable':
+        return 'redis_unavailable'
     for needle, label in _STORE_ERROR_PATTERNS:
         if needle in message:
             return label
+    exc_name = type(exc).__name__
+    if _SAFE_EXC_NAME_RE.fullmatch(exc_name):
+        return exc_name
     return 'other'
+
+
+def _is_live_connection_error(exc: Exception) -> bool:
+    """Return True for live socket/Redis ConnectionErrors (excluding 'Redis client unavailable')."""
+    if str(exc) == 'Redis client unavailable':
+        return False
+    if isinstance(exc, ConnectionError):
+        return True
+    try:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        return isinstance(exc, RedisConnectionError)
+    except Exception:
+        return False
 
 
 def _record_store_error(exc: Exception, *, path: str, command: str) -> None:
@@ -611,11 +633,7 @@ def _execute_window_checks(checks: list[tuple[str, int, int]], now: float) -> tu
                 command='zset_pipeline',
             )
             if attempt < _UPSTASH_MAX_RETRIES - 1:
-                if (
-                    upstash is None
-                    and isinstance(exc, ConnectionError)
-                    and str(exc) != 'Redis client unavailable'
-                ):
+                if upstash is None and _is_live_connection_error(exc):
                     try:
                         from apps.core.redis_client import reset_redis_client
 
