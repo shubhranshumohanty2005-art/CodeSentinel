@@ -20,6 +20,20 @@ jobs:
       contents: read
       issues: write
     steps:
+      - name: Checkout monitor helper script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Restore previous prod-monitor state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/prod-monitor-state.json
+          key: prod-monitor-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            prod-monitor-state-
+
       - name: Run production health checks with cold-start retries
         id: check
         env:
@@ -28,6 +42,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - <<'PY'
+          import importlib.util
           import json
           import os
           import re
@@ -36,10 +51,19 @@ jobs:
           import urllib.parse
           import urllib.request
           from datetime import datetime, timezone
+          from pathlib import Path
+
+          _spec = importlib.util.spec_from_file_location(
+              "check_prod_status",
+              Path("scripts/check-prod-status.py"),
+          )
+          status_mod = importlib.util.module_from_spec(_spec)
+          _spec.loader.exec_module(status_mod)
 
           FRONTEND_URL = os.environ["FRONTEND_URL"].rstrip("/")
           BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
           RUN_URL = os.environ["RUN_URL"]
+          STATE_PATH = Path("/tmp/prod-monitor-state.json")
           MAX_ATTEMPTS = 4
           RETRY_SLEEP_SECONDS = 20
           REQUEST_TIMEOUT_SECONDS = 45
@@ -157,34 +181,25 @@ jobs:
                   )
               return f"HTTP 200; redis={redis_status}; firebase={firebase_status}"
 
+          prev_state = status_mod.load_monitor_state(STATE_PATH)
+          last_status_result = None
           warnings = []
 
           def check_backend_status():
-              status, body = http_get(f"{BACKEND_URL}/api/status")
-              if status != 200:
-                  raise RuntimeError(f"GET /api/status returned HTTP {status}")
-              data = json.loads(body)
-              version = data.get("version")
-              if not version:
-                  raise RuntimeError("Missing version in /api/status")
-              ai = data.get("ai")
-              if not isinstance(ai, dict):
-                  raise RuntimeError("Missing ai object in /api/status")
-              if "quota_exhausted" not in ai or not isinstance(ai["quota_exhausted"], bool):
-                  raise RuntimeError("Missing or invalid ai.quota_exhausted in /api/status")
-              if "open_circuits" not in ai or not isinstance(ai["open_circuits"], list):
-                  raise RuntimeError("Missing or invalid ai.open_circuits in /api/status")
-              open_circuits = ai["open_circuits"]
-              if len(open_circuits) >= 3:
-                  raise RuntimeError(f"All AI provider circuits open: {open_circuits}")
-              if open_circuits:
-                  warnings.append(f"Open AI circuits detected (non-fatal fallback active): {open_circuits}")
-              if ai["quota_exhausted"]:
-                  warnings.append("AI daily quota is currently marked exhausted (ai.quota_exhausted=true).")
-              return (
-                  f"HTTP 200; version={version}; quota_exhausted={ai['quota_exhausted']}; "
-                  f"open_circuits={open_circuits}"
+              nonlocal last_status_result
+              status, data = status_mod.fetch_status(
+                  f"{BACKEND_URL}/api/status",
+                  timeout=REQUEST_TIMEOUT_SECONDS,
               )
+              result = status_mod.evaluate_backend_status(
+                  status,
+                  data,
+                  prev_consecutive_non_normal=prev_state["consecutive_non_normal"],
+              )
+              last_status_result = result
+              if not result["ok"]:
+                  raise RuntimeError(result["detail"])
+              return result["detail"]
 
           results = []
           # Deep health (Redis + Firebase) costs Redis commands: run it at most
@@ -201,6 +216,16 @@ jobs:
           for label, check_fn in checks:
               ok, info = with_retries(label, check_fn)
               results.append((label, ok, info))
+
+          state_changed = False
+          if last_status_result is not None:
+              warnings.extend(last_status_result["warnings"])
+              new_state = {
+                  "redis_budget_mode": last_status_result["redis_budget_mode"] or "normal",
+                  "consecutive_non_normal": last_status_result["consecutive_non_normal"],
+              }
+              state_changed = new_state != prev_state
+              status_mod.save_monitor_state(STATE_PATH, new_state)
 
           all_passed = all(ok for _, ok, _ in results)
           checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -242,7 +267,15 @@ jobs:
           if output_path:
               with open(output_path, "a", encoding="utf-8") as f:
                   f.write(f"passed={'true' if all_passed else 'false'}\n")
+                  f.write(f"state_changed={'true' if state_changed else 'false'}\n")
           PY
+
+      - name: Save updated prod-monitor state
+        if: ${{ !cancelled() && steps.check.outputs.state_changed == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/prod-monitor-state.json
+          key: prod-monitor-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Manage production incident issue
         if: ${{ !cancelled() }}
