@@ -10,35 +10,90 @@
  */
 
 export const COLD_START_MESSAGE =
-  'Waking up the server, this can take up to a minute...';
+  'Waking the server — free-tier cold starts can take up to ~50s...';
 
 const DEFAULT_PROD_API = 'https://codesentinel-1-w52d.onrender.com/api';
 
 let lastPrefetchAt = 0;
 let activeWakeMessage = null;
+let activeWakeMeta = null;
 const wakeListeners = new Set();
 
 function emitWakeState() {
   for (const listener of wakeListeners) {
     try {
-      listener(activeWakeMessage);
+      listener(activeWakeMessage, activeWakeMeta);
     } catch {
       // Never let UI listener failure break API retries
     }
   }
 }
 
-export function setWakeMessage(message) {
-  const next = message || null;
-  if (activeWakeMessage === next) return;
-  activeWakeMessage = next;
+export function setWakeMessage(message, meta = null) {
+  const nextMessage = message || null;
+  if (!nextMessage) {
+    if (activeWakeMessage === null && activeWakeMeta === null) return;
+    activeWakeMessage = null;
+    activeWakeMeta = null;
+    emitWakeState();
+    return;
+  }
+
+  const startedAt =
+    meta && Number.isFinite(Number(meta.startedAt))
+      ? Number(meta.startedAt)
+      : activeWakeMeta?.startedAt || Date.now();
+  const nextMeta = {
+    ...(meta && typeof meta === 'object' ? meta : {}),
+    startedAt,
+  };
+  const metaUnchanged =
+    activeWakeMessage === nextMessage &&
+    activeWakeMeta?.attempt === nextMeta.attempt &&
+    activeWakeMeta?.maxAttempts === nextMeta.maxAttempts &&
+    activeWakeMeta?.startedAt === nextMeta.startedAt;
+  if (metaUnchanged) return;
+
+  activeWakeMessage = nextMessage;
+  activeWakeMeta = nextMeta;
   emitWakeState();
+}
+
+export function getWakeState() {
+  return {
+    message: activeWakeMessage,
+    meta: activeWakeMeta ? { ...activeWakeMeta } : null,
+  };
 }
 
 export function subscribeWakeState(listener) {
   wakeListeners.add(listener);
-  listener(activeWakeMessage);
+  listener(activeWakeMessage, activeWakeMeta);
   return () => wakeListeners.delete(listener);
+}
+
+export function formatWakeProgress({ attempt, maxAttempts, elapsedSeconds } = {}) {
+  const details = [];
+  const numAttempt = Number(attempt);
+  const numMax = Number(maxAttempts);
+  if (
+    Number.isFinite(numAttempt) &&
+    Number.isFinite(numMax) &&
+    numMax > 1 &&
+    numAttempt >= 1
+  ) {
+    const safeMax = Math.floor(numMax);
+    const safeAttempt = Math.min(safeMax, Math.max(1, Math.floor(numAttempt)));
+    details.push(`Attempt ${safeAttempt} of ${safeMax}`);
+  }
+  const numElapsed = Number(elapsedSeconds);
+  if (Number.isFinite(numElapsed) && numElapsed >= 1) {
+    details.push(`${Math.floor(numElapsed)}s elapsed`);
+  }
+  if (details.length === 0) {
+    return COLD_START_MESSAGE;
+  }
+  return `${COLD_START_MESSAGE} (${details.join(' · ')})`;
 }
 
 export function resolveApiBaseUrl() {

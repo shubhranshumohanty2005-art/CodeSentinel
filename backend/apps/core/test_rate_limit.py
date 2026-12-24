@@ -881,6 +881,7 @@ class StoreErrorDiagnosticsTests(TestCase):
             (Exception("OOM command not allowed when used memory > 'maxmemory'."), 'OOM'),
             (Exception('ERR max daily request limit exceeded'), 'max_daily_request_limit_exceeded'),
             (Exception('ERR max requests limit exceeded'), 'max_requests_limit_exceeded'),
+            (Exception('ERR max number of clients reached'), 'max_clients_reached'),
             (Exception('NOAUTH Authentication required.'), 'NOAUTH'),
             (Exception('WRONGPASS invalid username-password pair or user is disabled.'), 'WRONGPASS'),
             (Exception('READONLY You can not write against a read only replica.'), 'READONLY'),
@@ -1555,3 +1556,95 @@ class EphemeralRedisAndSoftBudgetTests(TestCase):
         mock_client.collection.return_value.document.return_value.get.assert_called_once()
         mock_client.collection.return_value.document.return_value.set.assert_not_called()
         provider_quota.reset_local_provider_quota()
+
+
+class RedisCloudFreeTierLimitsTests(TestCase):
+    """Graceful handling for Redis Cloud rejected connections and max-client limits."""
+
+    def setUp(self):
+        reset_local_state()
+        reset_degraded_mode()
+        self.rf = RequestFactory()
+
+    def tearDown(self):
+        reset_local_state()
+        reset_degraded_mode()
+
+    def _clean_rl_env(self):
+        return {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+
+    def test_max_clients_reached_logs_exact_subtype_and_uses_degraded_mode(self):
+        from redis.exceptions import ResponseError
+        from apps.core.rate_limit import get_recent_store_errors
+
+        failing_client = MagicMock()
+        failing_pipe = MagicMock()
+        secret_pw = 'cloud' + '-secret-pw-999'
+        failing_pipe.execute.side_effect = ResponseError(
+            f'ERR max number of clients reached rediss://default:{secret_pw}@redis-cloud.example:12345'
+        )
+        failing_client.pipeline.return_value = failing_pipe
+
+        req = self.rf.post('/api/pr-review/analyze/', REMOTE_ADDR='198.51.100.91')
+        with patch.dict(os.environ, self._clean_rl_env(), clear=True), \
+             patch('apps.core.rate_limit.is_clone_banned', return_value=False), \
+             patch('apps.core.redis_client.get_redis', return_value=failing_client), \
+             patch('apps.core.rate_limit.time.sleep'), \
+             patch('apps.core.rate_limit.time.time', return_value=1700050000.0), \
+             self.assertLogs('apps.core.rate_limit', level='WARNING') as cm:
+            res1 = enforce_rate_limit(req, 'EXPENSIVE', 'pr_review_max_clients', user_id='rc-user-1')
+            res2 = enforce_rate_limit(req, 'EXPENSIVE', 'pr_review_max_clients', user_id='rc-user-1')
+
+        self.assertTrue(res1.allowed)
+        self.assertEqual(res1.backend, 'degraded')
+        self.assertFalse(res2.allowed)
+        self.assertEqual(res2.backend, 'degraded')
+        self.assertEqual(res2.error_response.status_code, 503)
+
+        store_logs = [r for r in cm.records if getattr(r, 'event', None) == 'rate_limit_store_error']
+        self.assertTrue(store_logs)
+        for rec in store_logs:
+            self.assertEqual(rec.store_error, 'max_clients_reached')
+            self.assertNotIn(secret_pw, rec.getMessage())
+            self.assertNotIn('redis-cloud.example', rec.getMessage())
+            self.assertNotIn('rediss://', rec.getMessage())
+
+        serialized = json.dumps(get_recent_store_errors())
+        self.assertNotIn(secret_pw, serialized)
+        self.assertNotIn('redis-cloud.example', serialized)
+        self.assertNotIn('rediss://', serialized)
+
+    def test_connection_refused_logs_exact_subtype_and_uses_degraded_mode(self):
+        from apps.core.rate_limit import get_recent_store_errors
+
+        secret_pw = 'refused' + '-secret-pw-888'
+        exc = ConnectionError(
+            f'Error 111 connecting to rediss://default:{secret_pw}@redis-cloud.example:12345. Connection refused.'
+        )
+        req = self.rf.post('/api/pr-review/analyze/', REMOTE_ADDR='198.51.100.92')
+        with patch.dict(os.environ, self._clean_rl_env(), clear=True), \
+             patch('apps.core.rate_limit.is_clone_banned', return_value=False), \
+             patch('apps.core.redis_client.get_redis', side_effect=exc), \
+             patch('apps.core.rate_limit.time.sleep'), \
+             patch('apps.core.rate_limit.time.time', return_value=1700051000.0), \
+             self.assertLogs('apps.core.rate_limit', level='WARNING') as cm:
+            res = enforce_rate_limit(req, 'EXPENSIVE', 'pr_review_refused', user_id='rc-user-2')
+
+        self.assertTrue(res.allowed)
+        self.assertEqual(res.backend, 'degraded')
+
+        store_logs = [r for r in cm.records if getattr(r, 'event', None) == 'rate_limit_store_error']
+        self.assertTrue(store_logs)
+        for rec in store_logs:
+            self.assertEqual(rec.store_error, 'connection_refused')
+            self.assertNotIn(secret_pw, rec.getMessage())
+            self.assertNotIn('redis-cloud.example', rec.getMessage())
+            self.assertNotIn('rediss://', rec.getMessage())
+
+        serialized = json.dumps(get_recent_store_errors())
+        self.assertNotIn(secret_pw, serialized)
+        self.assertNotIn('redis-cloud.example', serialized)
+        self.assertNotIn('rediss://', serialized)
