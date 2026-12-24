@@ -887,10 +887,35 @@ class StoreErrorDiagnosticsTests(TestCase):
             (Exception('Timeout reading from socket'), 'timeout'),
             (Exception('Connection reset by peer'), 'connection_reset'),
             (Exception('SSL: CERTIFICATE_VERIFY_FAILED certificate verify failed'), 'tls_error'),
-            (Exception('something totally different'), 'other'),
+            (ConnectionError('Redis client unavailable'), 'redis_unavailable'),
+            (BrokenPipeError('secret://token@host'), 'BrokenPipeError'),
+            (Exception('something totally different'), 'Exception'),
         ]
         for exc, expected in cases:
             self.assertEqual(_classify_store_error(exc), expected, str(exc))
+
+    def test_unmatched_exception_subclass_sanitizes_and_never_leaks_secret(self):
+        from apps.core.rate_limit import _classify_store_error, _record_store_error, get_recent_store_errors
+
+        exc = BrokenPipeError('secret://token@host')
+        self.assertEqual(_classify_store_error(exc), 'BrokenPipeError')
+
+        _record_store_error(exc, path='redis_url', command='zset_pipeline')
+        entry = get_recent_store_errors()[-1]
+        self.assertEqual(entry['exception'], 'BrokenPipeError')
+        self.assertEqual(entry['error'], 'BrokenPipeError')
+        self.assertNotIn('secret', json.dumps(entry))
+        self.assertNotIn('token', json.dumps(entry))
+        self.assertNotIn('host', json.dumps(entry))
+
+        # Invalid/unsafe class name falls back to 'other'.
+        weird_cls = type('Bad$Name-With Spaces', (Exception,), {})
+        self.assertEqual(_classify_store_error(weird_cls('no match here')), 'other')
+
+    def test_redis_unavailable_error_label(self):
+        from apps.core.rate_limit import _classify_store_error
+
+        self.assertEqual(_classify_store_error(ConnectionError('Redis client unavailable')), 'redis_unavailable')
 
     def test_ring_buffer_keeps_only_last_five(self):
         from apps.core.rate_limit import _record_store_error, get_recent_store_errors
@@ -1179,3 +1204,115 @@ class StatusSnapshotTests(TestCase):
         with patch('apps.core.status_snapshot._collect') as collect_mock2:
             mw(rf.get('/api/repos', REMOTE_ADDR='198.51.100.72'))
         collect_mock2.assert_not_called()  # in-process tier: no Redis touch, no refresh
+
+
+class RedisKeepaliveAndRetryTests(TestCase):
+    """Verify TCP keepalive pool options, pool cleanup, and live ConnectionError retry."""
+
+    def setUp(self):
+        reset_local_state()
+        from apps.core import redis_client
+
+        redis_client.reset_redis_client()
+
+    def tearDown(self):
+        from apps.core import redis_client
+
+        redis_client.reset_redis_client()
+        reset_local_state()
+
+    def test_get_redis_enables_keepalive_health_check_and_retry_on_timeout(self):
+        import socket
+        from apps.core import redis_client
+
+        mock_pool = MagicMock()
+        mock_client = MagicMock()
+        mock_client.ping.return_value = True
+
+        with patch('redis.ConnectionPool.from_url', return_value=mock_pool) as mock_from_url, \
+             patch('redis.Redis', return_value=mock_client), \
+             self.settings(REDIS_URL='redis://127.0.0.1:6379/0'):
+            client = redis_client.get_redis()
+
+        self.assertIs(client, mock_client)
+        mock_from_url.assert_called_once()
+        _args, kwargs = mock_from_url.call_args
+        self.assertTrue(kwargs.get('socket_keepalive'))
+        self.assertEqual(kwargs.get('health_check_interval'), 30)
+        self.assertTrue(kwargs.get('retry_on_timeout'))
+
+        expected_opts = {}
+        if hasattr(socket, 'TCP_KEEPIDLE'):
+            expected_opts[socket.TCP_KEEPIDLE] = 60
+        if hasattr(socket, 'TCP_KEEPINTVL'):
+            expected_opts[socket.TCP_KEEPINTVL] = 10
+        if hasattr(socket, 'TCP_KEEPCNT'):
+            expected_opts[socket.TCP_KEEPCNT] = 3
+        if expected_opts:
+            self.assertEqual(kwargs.get('socket_keepalive_options'), expected_opts)
+
+        redis_client.reset_redis_client()
+        mock_pool.disconnect.assert_called_once()
+
+    def test_live_connection_error_on_pipeline_execute_resets_and_retries(self):
+        from apps.core.rate_limit import _execute_window_checks, get_degraded_mode_state
+
+        rf = RequestFactory()
+        fake_redis = FakeRedisClient()
+        failing_client = MagicMock()
+        failing_pipe = MagicMock()
+        failing_pipe.execute.side_effect = ConnectionError('broken socket')
+        failing_client.pipeline.return_value = failing_pipe
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch('apps.core.redis_client.get_redis', side_effect=[failing_client, fake_redis]), \
+             patch('apps.core.redis_client.reset_redis_client') as mock_reset, \
+             patch('apps.core.rate_limit.time.sleep') as mock_sleep:
+            counts, backend = _execute_window_checks([('rl:auth:retry_test', 60, 61)], 1700000000.0)
+            self.assertEqual(counts, [1])
+            self.assertEqual(backend, 'redis')
+            mock_reset.assert_called_once()
+            mock_sleep.assert_called_once()
+
+        # Also verify end-to-end via enforce_rate_limit does not enter degraded mode.
+        reset_local_state()
+        req = rf.post('/api/pr-review/analyze/', REMOTE_ADDR='198.51.100.88')
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch('apps.core.rate_limit.is_clone_banned', return_value=False), \
+             patch('apps.core.redis_client.get_redis', side_effect=[failing_client, fake_redis, fake_redis]), \
+             patch('apps.core.redis_client.reset_redis_client') as mock_reset2, \
+             patch('apps.core.rate_limit.time.sleep'):
+            res = enforce_rate_limit(req, 'EXPENSIVE', 'pr_review_retry', user_id='retry-user')
+
+        self.assertTrue(res.allowed)
+        self.assertEqual(res.backend, 'redis')
+        mock_reset2.assert_called_once()
+        self.assertFalse(get_degraded_mode_state()['active'])
+
+    def test_redis_exceptions_connection_error_also_resets_and_retries(self):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+        from apps.core.rate_limit import _execute_window_checks
+
+        fake_redis = FakeRedisClient()
+        failing_client = MagicMock()
+        failing_pipe = MagicMock()
+        failing_pipe.execute.side_effect = RedisConnectionError('Error while reading from socket')
+        failing_client.pipeline.return_value = failing_pipe
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch('apps.core.redis_client.get_redis', side_effect=[failing_client, fake_redis]), \
+             patch('apps.core.redis_client.reset_redis_client') as mock_reset, \
+             patch('apps.core.rate_limit.time.sleep'):
+            counts, backend = _execute_window_checks([('rl:auth:retry_redis_exc', 60, 61)], 1700000000.0)
+
+        self.assertEqual(counts, [1])
+        self.assertEqual(backend, 'redis')
+        mock_reset.assert_called_once()
