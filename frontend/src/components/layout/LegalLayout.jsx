@@ -5,7 +5,8 @@ import { useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
-import { isExternalHttpUrl, safeMarkdownUrlTransform } from '../../utils/markdownSafety';
+import remarkGfm from 'remark-gfm';
+import { isExternalHttpUrl, safeMarkdownUrlTransform, stripMarkdownFence, fixHeadingSpacing } from '../../utils/markdownSafety';
 
 const SAFE_MARKDOWN_COMPONENTS = {
   a: ({ href, children }) => {
@@ -100,7 +101,7 @@ export default function LegalLayout({ title, lastUpdated, sections = [] }) {
         {sections.map((s) => (
           <section key={s.id} id={s.id} className="scroll-mt-28">
             <h2 className="text-xl font-semibold text-white mb-4">{s.title}</h2>
-            <div className="prose prose-prose-invert prose-sm max-w-none text-white/70
+            <div className="prose prose-invert prose-sm max-w-none text-white/70 markdown-prose overflow-auto
                             prose-headings:text-white prose-strong:text-white/90
                             prose-a:text-accent prose-a:no-underline hover:prose-a:underline
                             prose-table:text-sm prose-th:text-white/60 prose-th:font-medium
@@ -110,8 +111,9 @@ export default function LegalLayout({ title, lastUpdated, sections = [] }) {
               <ReactMarkdown
                 urlTransform={safeMarkdownUrlTransform}
                 components={SAFE_MARKDOWN_COMPONENTS}
+                remarkPlugins={[remarkGfm]}
               >
-                {s.body}
+                {fixHeadingSpacing(stripMarkdownFence(s.body))}
               </ReactMarkdown>
             </div>
           </section>
