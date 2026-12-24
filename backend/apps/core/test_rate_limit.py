@@ -1316,3 +1316,118 @@ class RedisKeepaliveAndRetryTests(TestCase):
         self.assertEqual(counts, [1])
         self.assertEqual(backend, 'redis')
         mock_reset.assert_called_once()
+
+
+class StoreCapCooldownTests(TestCase):
+    """Tests for honest store_capped mode and 15-minute cooldown with single probe."""
+
+    def setUp(self):
+        reset_local_state()
+
+    def tearDown(self):
+        reset_local_state()
+
+    def test_max_requests_limit_exceeded_sets_store_capped_and_skips_retries(self):
+        from apps.core.rate_limit import (
+            _STORE_CAP_COOLDOWN_SECONDS,
+            _execute_window_checks,
+            get_redis_budget_state,
+        )
+
+        failing_client = MagicMock()
+        failing_pipe = MagicMock()
+        failing_pipe.execute.side_effect = Exception('max requests limit exceeded')
+        failing_client.pipeline.return_value = failing_pipe
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+        now = 1700010000.0
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=failing_client) as mock_get_redis, \
+             patch('apps.core.rate_limit.time.sleep') as mock_sleep:
+            with self.assertRaises(Exception):
+                _execute_window_checks([('rl:auth:cap_test', 60, 61)], now)
+            # Only 1 attempt (no retry storm or backoff sleep).
+            self.assertEqual(mock_get_redis.call_count, 1)
+            mock_sleep.assert_not_called()
+
+            # Budget mode is now honestly reported as store_capped.
+            budget = get_redis_budget_state()
+            self.assertEqual(budget['mode'], 'store_capped')
+
+            # During the 15-minute cooldown, Redis is NOT touched again.
+            with self.assertRaises(ConnectionError):
+                _execute_window_checks([('rl:auth:cap_test', 60, 61)], now + _STORE_CAP_COOLDOWN_SECONDS - 1)
+            self.assertEqual(mock_get_redis.call_count, 1)
+
+    def test_single_probe_after_cooldown_clears_on_success(self):
+        from apps.core import rate_limit
+        from apps.core.rate_limit import (
+            _STORE_CAP_COOLDOWN_SECONDS,
+            _execute_window_checks,
+            get_redis_budget_state,
+        )
+
+        fake_redis = FakeRedisClient()
+        failing_client = MagicMock()
+        failing_pipe = MagicMock()
+        failing_pipe.execute.side_effect = Exception('max requests limit exceeded')
+        failing_client.pipeline.return_value = failing_pipe
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+        now = 1700020000.0
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=failing_client):
+            with self.assertRaises(Exception):
+                _execute_window_checks([('rl:auth:probe', 60, 61)], now)
+        self.assertEqual(get_redis_budget_state()['mode'], 'store_capped')
+
+        # After cooldown expires: exactly one probe allowed; concurrent caller skips Redis.
+        self.assertTrue(rate_limit._check_store_cap_gate(now + _STORE_CAP_COOLDOWN_SECONDS))
+        self.assertFalse(rate_limit._check_store_cap_gate(now + _STORE_CAP_COOLDOWN_SECONDS + 1))
+
+        # Reset probing flag and run a real successful probe via _execute_window_checks.
+        rate_limit._store_cap_probing = False
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch('apps.core.redis_client.get_redis', return_value=fake_redis):
+            counts, backend = _execute_window_checks(
+                [('rl:auth:probe', 60, 61)],
+                now + _STORE_CAP_COOLDOWN_SECONDS + 2,
+            )
+        self.assertEqual(counts, [1])
+        self.assertEqual(backend, 'redis')
+        # Cooldown cleared; subsequent calls are allowed normally.
+        self.assertFalse(rate_limit._store_cap_until > 0.0)
+
+    def test_capped_store_uses_degraded_mode_for_authenticated_expensive(self):
+        from apps.core.rate_limit import get_redis_budget_state
+
+        rf = RequestFactory()
+        failing_client = MagicMock()
+        failing_pipe = MagicMock()
+        failing_pipe.execute.side_effect = Exception('max requests limit exceeded')
+        failing_client.pipeline.return_value = failing_pipe
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith('RL_') and not k.startswith('UPSTASH_REDIS_REST_')
+        }
+        req = rf.post('/api/pr-review/analyze/', REMOTE_ADDR='198.51.100.77')
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch('apps.core.rate_limit.is_clone_banned', return_value=False), \
+             patch('apps.core.redis_client.get_redis', return_value=failing_client) as mock_get_redis, \
+             patch('apps.core.rate_limit.time.time', return_value=1700030000.0):
+            res1 = enforce_rate_limit(req, 'EXPENSIVE', 'pr_review_cap', user_id='cap-user')
+            res2 = enforce_rate_limit(req, 'EXPENSIVE', 'pr_review_cap', user_id='cap-user')
+
+        self.assertTrue(res1.allowed)
+        self.assertEqual(res1.backend, 'degraded')
+        self.assertFalse(res2.allowed)
+        self.assertEqual(res2.error_response.status_code, 503)
+        self.assertEqual(mock_get_redis.call_count, 1)
+        self.assertEqual(get_redis_budget_state()['mode'], 'store_capped')
