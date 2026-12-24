@@ -97,6 +97,68 @@
            font-['JetBrains_Mono'] text-sm;
   }
 
+  /* Markdown body — explicit styles because @tailwindcss/typography is not installed
+     and Tailwind preflight resets element styles. Applied to ReactMarkdown wrappers
+     in Dashboard, DocsGenerator, and LegalLayout. */
+  .markdown-prose h1 {
+    @apply text-2xl font-bold text-white mt-6 mb-3;
+  }
+  .markdown-prose h2 {
+    @apply text-xl font-bold text-white mt-5 mb-2;
+  }
+  .markdown-prose h3 {
+    @apply text-lg font-bold text-white mt-4 mb-2;
+  }
+  .markdown-prose h4 {
+    @apply text-base font-bold text-white mt-3 mb-1.5;
+  }
+  .markdown-prose p {
+    @apply text-white/75 my-2 leading-relaxed;
+  }
+  .markdown-prose strong {
+    @apply text-white font-semibold;
+  }
+  .markdown-prose em {
+    @apply text-white/90 italic;
+  }
+  .markdown-prose ul {
+    @apply list-disc pl-5 my-3 text-white/75;
+  }
+  .markdown-prose ol {
+    @apply list-decimal pl-5 my-3 text-white/75;
+  }
+  .markdown-prose li {
+    @apply my-0.5;
+  }
+  .markdown-prose code {
+    @apply text-accent bg-white/10 px-1 py-0.5 rounded text-sm;
+  }
+  .markdown-prose pre {
+    @apply bg-navy-800 rounded-xl border border-white/5 p-4 overflow-x-auto
+           font-['JetBrains_Mono'] text-sm text-white;
+  }
+  .markdown-prose pre code {
+    @apply bg-transparent p-0 font-mono text-sm text-white;
+  }
+  .markdown-prose blockquote {
+    @apply border-l-4 border-accent pl-4 my-3 italic text-white/60;
+  }
+  .markdown-prose hr {
+    @apply border-b border-white/10 my-4;
+  }
+  .markdown-prose table {
+    @apply w-full border-collapse my-4 text-left text-white/75 text-sm;
+  }
+  .markdown-prose th {
+    @apply border-b border-white/10 px-3 py-2 text-white font-semibold;
+  }
+  .markdown-prose td {
+    @apply border-b border-white/5 px-3 py-2;
+  }
+  .markdown-prose a {
+    @apply text-accent underline decoration-dotted hover:decoration-solid;
+  }
+
   /* Progress bar */
   .progress-bar {
     @apply h-2 bg-white/10 rounded-full overflow-hidden;
