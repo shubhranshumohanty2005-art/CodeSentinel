@@ -277,6 +277,7 @@ Redis holds **ephemeral** cache, rate-limit, and encrypted-token L2 entries only
 2. Update `REDIS_URL`, `UPSTASH_REDIS_REST_URL`, and `UPSTASH_REDIS_REST_TOKEN` in Render Environment.
 3. Trigger a Render redeploy (rate limits and caches repopulate automatically with zero data loss).
 4. Verify Redis connectivity via `/api/health`.
+- **Redis Cloud Free (active store):** 30 MB RAM, 30 connections, 100 ops/sec, 5 GB/mo bandwidth, ephemeral; to rotate credentials, regenerate the default user password in Redis Cloud and update `REDIS_URL` on Render (removing `UPSTASH_REDIS_REST_*` if set) — flushing resets rate-limit windows, daily budget/usage/provider quota caches, SSE slots, batch locks, and L2 caches only.
 
 ---
 
