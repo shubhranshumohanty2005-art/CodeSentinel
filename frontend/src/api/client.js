@@ -437,6 +437,9 @@ export function runBatchHealth(repo, opts = {}) {
   if (opts?.runId) {
     body.run_id = opts.runId;
   }
+  if (opts?.retryFailedOnly) {
+    body.retry_failed_only = true;
+  }
   const payload = withAiConsent(body, {
     ...opts,
     requireCurrentVersion: opts?.requireCurrentVersion ?? true,

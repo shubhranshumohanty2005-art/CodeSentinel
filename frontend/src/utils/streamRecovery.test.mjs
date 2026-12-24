@@ -341,3 +341,51 @@ test('executeStreamPost recovers when 503 clears on retry', async () => {
   assert.equal(attempts, 2);
   assert.equal(res.data.report.healthSummary, 'ok');
 });
+
+test('executeStreamPost preserves initialPercent and shows countdown on 503 retry', async () => {
+  const progress = [];
+  let attempts = 0;
+
+  await executeStreamPost({
+    apiBase: 'http://localhost:8000/api',
+    path: '/agents/repo-health/batch/run/',
+    body: { repo: 'octo/app' },
+    opts: {
+      initialPercent: 64,
+      onProgress: (p) => progress.push(p),
+      sleepFn: async () => {},
+    },
+    getIdToken: async () => 'tok-1',
+    isFirebaseAuth401: () => false,
+    fetchFn: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          ok: false,
+          status: 503,
+          headers: new Headers({ 'retry-after': '7' }),
+          clone() {
+            return this;
+          },
+          async json() {
+            return { retryAfter: 7 };
+          },
+        };
+      }
+      const sse = makeChunkedResponse([
+        'event: result\ndata: {"runId":"batch_1","status":"running","percent":72}\n\n',
+      ]);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'text/event-stream' }),
+        body: sse.body,
+      };
+    },
+  });
+
+  assert.equal(progress.length, 1);
+  assert.equal(progress[0].percent, 64);
+  assert.equal(progress[0].retryAfterSec, 7);
+  assert.match(progress[0].message, /retrying automatically in 7s \(attempt 1 of 3\)/i);
+});
