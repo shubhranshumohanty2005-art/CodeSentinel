@@ -4,6 +4,16 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. v1.5.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -84,30 +94,59 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Extract release notes from CHANGELOG.md
         id: notes
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: python
         run: |
-          import os, re
-          tag = os.environ["GITHUB_REF_NAME"]
+          import os
+          import re
+
+          tag = (os.environ.get("TAG") or "").strip()
+          if not tag:
+              print("TAG is empty; skipping release notes extraction.")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("has_notes=false\n")
+              raise SystemExit(0)
+
+          if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", tag):
+              print(f"TAG {tag!r} is not a valid semver tag; skipping release notes extraction.")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("has_notes=false\n")
+              raise SystemExit(0)
+
           ver = tag.lstrip("v")
           text = open("CHANGELOG.md", encoding="utf-8").read()
           pattern = re.compile(
-              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              rf"^## [^\n]*\[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
               re.MULTILINE | re.DOTALL,
           )
           m = pattern.search(text)
           body = m.group(1).strip() if m else ""
+          body = re.sub(r"\n---\s*$", "", body).strip()
           with open("release_notes.md", "w", encoding="utf-8") as f:
               f.write(body)
           has_notes = "true" if body else "false"
+          print(f"Extracted {len(body)} chars of release notes for {tag} (has_notes={has_notes}).")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"has_notes={has_notes}\n")
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
         run: |
-          if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
-            gh release create "$TAG" --title "CodeSentinel $TAG" --notes-file release_notes.md --latest
+          if [ -z "$TAG" ]; then
+            echo "Skipping release step: tag is empty."
+            exit 0
+          fi
+          if [ "$HAS_NOTES" != "true" ] || [ ! -s release_notes.md ]; then
+            echo "Skipping release step for $TAG: no release notes extracted from CHANGELOG.md."
+            exit 0
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; updating notes (keeping title and Latest flag)."
+            gh release edit "$TAG" --notes-file release_notes.md
           else
-            gh release create "$TAG" --title "CodeSentinel $TAG" --generate-notes --latest
+            echo "Creating new release $TAG."
+            gh release create "$TAG" --title "$TAG" --notes-file release_notes.md --latest
           fi
