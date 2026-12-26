@@ -71,6 +71,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'codesentinel.settings.SSEAwareConditionalGetMiddleware',
     'codesentinel.settings.JsonErrorHardeningMiddleware',
+    'apps.core.injection_guard.RequestInspectionMiddleware',
     'apps.core.firebase_auth.FirebaseAuthMiddleware',
     'apps.core.throttling.PublicEndpointRateLimitMiddleware',
     'apps.core.throttling.GlobalApiRateLimitMiddleware',

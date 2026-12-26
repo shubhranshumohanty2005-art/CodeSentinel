@@ -33,7 +33,7 @@ from typing import Any
 
 from apps.core import firestore_client as db
 from apps.core.redis_client import get_redis
-from apps.github_integration.url_safety import make_safe_repo_key_segment
+from apps.github_integration.url_safety import make_safe_repo_key_segment, sanitize_cache_segment
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,9 @@ def _index_doc_ref(uid: str, run_id: str):
     db_client = db._get_firestore_client()
     if not db_client or not uid or not run_id:
         return None
-    return db_client.collection('users').document(uid).collection('batch_run_index').document(run_id)
+    safe_uid = db.validate_firestore_doc_id(str(uid), allow_colon=True)
+    safe_run_id = db.validate_firestore_doc_id(str(run_id))
+    return db_client.collection('users').document(safe_uid).collection('batch_run_index').document(safe_run_id)
 
 
 def resolve_repo_id_for_run(uid: str, run_id: str) -> str | None:
@@ -107,15 +109,18 @@ def _run_state_ref(uid: str, repo_id: str, run_id: str | None = None):
         return None
     repo_ref = _repo_doc_ref(db_client, repo_id, uid=uid)
     if run_id:
-        return repo_ref.collection('run_states').document(run_id)
+        safe_run_id = db.validate_firestore_doc_id(str(run_id))
+        return repo_ref.collection('run_states').document(safe_run_id)
     return repo_ref.collection('run_states')
 
 
 def _repo_doc_ref(db_client, repo_id: str, uid: str | None):
     """Return the user-isolated repo_data document reference."""
+    safe_repo_id = db.validate_firestore_doc_id(str(repo_id))
     if uid:
-        return db_client.collection('users').document(uid).collection('repo_data').document(repo_id)
-    return db_client.collection('repos').document(repo_id)
+        safe_uid = db.validate_firestore_doc_id(str(uid), allow_colon=True)
+        return db_client.collection('users').document(safe_uid).collection('repo_data').document(safe_repo_id)
+    return db_client.collection('repos').document(safe_repo_id)
 
 
 def create_run_state(
@@ -275,7 +280,8 @@ def acquire_run_lock(
         return False
 
     safe_repo = make_safe_repo_key_segment(repo_id, max_len=100)
-    lock_key = f'batch_lock:{safe_repo}:{lock_scope or run_id}'
+    safe_scope = sanitize_cache_segment(lock_scope or run_id, max_len=128)
+    lock_key = f'batch_lock:{safe_repo}:{safe_scope}'
     lock_ttl = LOCK_TTL_SECONDS
     now = _now_dt()
     lock_expires_at = now + timedelta(seconds=lock_ttl)
@@ -327,7 +333,8 @@ def release_run_lock(
         return False
 
     safe_repo = make_safe_repo_key_segment(repo_id, max_len=100)
-    lock_key = f'batch_lock:{safe_repo}:{lock_scope or run_id}'
+    safe_scope = sanitize_cache_segment(lock_scope or run_id, max_len=128)
+    lock_key = f'batch_lock:{safe_repo}:{safe_scope}'
 
     try:
         # Use a Lua script to atomically check-and-delete

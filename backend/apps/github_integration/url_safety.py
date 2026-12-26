@@ -334,5 +334,6 @@ def sanitize_cache_segment(
         return raw
 
     digest = hashlib.sha256(raw.encode('utf-8', errors='replace')).hexdigest()[:12]
-    safe_chars = re.sub(r'[^A-Za-z0-9._-]', '_', raw).strip('._-')[:32]
+    safe_chars = re.sub(r'[^A-Za-z0-9._-]', '_', raw)
+    safe_chars = re.sub(r'\.{2,}', '_', safe_chars).strip('._-')[:32]
     return f'{safe_chars}_{digest}' if safe_chars else f'seg_{digest}'

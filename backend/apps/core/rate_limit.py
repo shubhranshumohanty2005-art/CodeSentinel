@@ -26,6 +26,7 @@ import re
 import threading
 import time
 from urllib.parse import urlparse
+from apps.github_integration.url_safety import _is_forbidden_ip
 import uuid
 
 from django.conf import settings
@@ -514,15 +515,41 @@ def reset_in_process_state() -> None:
 
 
 def _validate_upstash_url(raw_url: str) -> str:
-    """Strictly allow only https:// Upstash REST base URLs without embedded credentials."""
+    """Strictly allow only https:// public Upstash REST base URLs without embedded credentials."""
+    import ipaddress
+
     cleaned = (raw_url or '').strip().rstrip('/')
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() != 'https' or not parsed.hostname:
+    if not cleaned or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
         raise ValueError('UPSTASH_REDIS_REST_URL must be a valid https:// URL')
-    if parsed.username or parsed.password:
+    parsed = urlparse(cleaned)
+    hostname = (parsed.hostname or '').strip().lower().rstrip('.')
+    if parsed.scheme.lower() != 'https' or not hostname:
+        raise ValueError('UPSTASH_REDIS_REST_URL must be a valid https:// URL')
+    if parsed.username or parsed.password or '@' in (parsed.netloc or ''):
         raise ValueError('UPSTASH_REDIS_REST_URL must not contain embedded credentials')
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError('UPSTASH_REDIS_REST_URL contains an invalid port') from exc
+    if port is not None and port != 443:
+        raise ValueError('UPSTASH_REDIS_REST_URL must use standard HTTPS port 443')
     if parsed.query or parsed.fragment:
         raise ValueError('UPSTASH_REDIS_REST_URL must not contain query or fragment components')
+    if (
+        hostname == 'localhost'
+        or hostname.endswith('.localhost')
+        or hostname.endswith('.local')
+        or hostname.endswith('.internal')
+    ):
+        raise ValueError('UPSTASH_REDIS_REST_URL must not target local or internal hosts')
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if _is_forbidden_ip(ip_obj):
+            raise ValueError('UPSTASH_REDIS_REST_URL must not target private or reserved IPs')
+        raise ValueError('UPSTASH_REDIS_REST_URL must use a hostname, not a raw IP literal')
     return cleaned
 
 

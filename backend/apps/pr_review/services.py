@@ -12,6 +12,7 @@ from apps.ai.diff_utils import filter_and_cap_diff
 from apps.ai.skills.github_diff_summarizer import summarize_diff
 from apps.ai.prompts.templates import pr_review_prompt
 from apps.github_integration import github_client as gh
+from apps.github_integration.url_safety import sanitize_cache_segment
 from apps.core import firestore_client as db
 from apps.core.redis_client import cache_get_json, cache_set_json
 
@@ -92,7 +93,11 @@ def analyze_pr(token, owner, repo, pr_number, repo_id, job_id=None, progress_cb=
             raise
 
     head_sha = (pr_info.get('head') or {}).get('sha', 'unknown')
-    cache_key = f"ai_cache:pr_review:{uid}:{owner}/{repo}:{pr_number}:{head_sha}"
+    safe_uid = sanitize_cache_segment(uid)
+    safe_owner = sanitize_cache_segment(owner)
+    safe_repo = sanitize_cache_segment(repo)
+    safe_sha = sanitize_cache_segment(head_sha)
+    cache_key = f"ai_cache:pr_review:{safe_uid}:{safe_owner}/{safe_repo}:{int(pr_number)}:{safe_sha}"
     cached_report = cache_get_json(cache_key)
     if cached_report is not None:
         logger.info(f"PR review cache hit: {cache_key}")
