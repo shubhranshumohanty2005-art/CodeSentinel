@@ -920,6 +920,8 @@ def _is_worker_enabled() -> bool:
 
 def _worker_loop() -> None:
     logger.info('Background job queue consumer started (pid=%d)', os.getpid())
+    # Wait one poll interval on startup so worker boots don't contend on Redis
+    _stop_event.wait(get_queue_config()['poll_seconds'])
     while not _stop_event.is_set():
         cfg = get_queue_config()
         processed = None
@@ -930,6 +932,19 @@ def _worker_loop() -> None:
         wait_seconds = 0.05 if processed is not None else cfg['poll_seconds']
         _stop_event.wait(wait_seconds)
     logger.info('Background job queue consumer stopped (pid=%d)', os.getpid())
+
+
+def _reset_worker_after_fork() -> None:
+    """Reset worker thread guards and lock inside forked child processes."""
+    global _worker_lock, _worker_pid, _worker_thread, _stop_event
+    _worker_lock = threading.Lock()
+    _worker_pid = None
+    _worker_thread = None
+    _stop_event = threading.Event()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_worker_after_fork)
 
 
 def start_queue_worker_once() -> bool:
