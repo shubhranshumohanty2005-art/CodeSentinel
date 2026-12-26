@@ -88,9 +88,18 @@ export function resetEdgeRateLimiter() {
   _rateHits.clear();
 }
 
+function stripTrailingSlashes(raw) {
+  const s = String(raw).trim();
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return end === s.length ? s : s.slice(0, end);
+}
+
 function parseOrigins(raw) {
   if (Array.isArray(raw)) {
-    const cleaned = raw.map((o) => String(o).trim().replace(/\/+$/, '')).filter(Boolean);
+    const cleaned = raw.map(stripTrailingSlashes).filter(Boolean);
     return cleaned.length > 0 ? cleaned : DEFAULT_ORIGINS;
   }
   if (typeof raw === 'string' && raw.trim()) {
@@ -105,7 +114,7 @@ function parseOrigins(raw) {
         // Fall through to comma-separated parsing
       }
     }
-    const parts = trimmed.split(',').map((o) => o.trim().replace(/\/+$/, '')).filter(Boolean);
+    const parts = trimmed.split(',').map(stripTrailingSlashes).filter(Boolean);
     if (parts.length > 0) return parts;
   }
   return DEFAULT_ORIGINS;
@@ -113,11 +122,11 @@ function parseOrigins(raw) {
 
 function parseAllowedOrigins(raw) {
   if (Array.isArray(raw)) {
-    const cleaned = raw.map((o) => String(o).trim().replace(/\/+$/, '')).filter(Boolean);
+    const cleaned = raw.map(stripTrailingSlashes).filter(Boolean);
     return cleaned.length > 0 ? cleaned : DEFAULT_ALLOWED_ORIGINS;
   }
   if (typeof raw === 'string' && raw.trim()) {
-    const parts = raw.split(',').map((o) => o.trim().replace(/\/+$/, '')).filter(Boolean);
+    const parts = raw.split(',').map(stripTrailingSlashes).filter(Boolean);
     return parts.length > 0 ? parts : DEFAULT_ALLOWED_ORIGINS;
   }
   return DEFAULT_ALLOWED_ORIGINS;
