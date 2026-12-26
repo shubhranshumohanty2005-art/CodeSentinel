@@ -68,6 +68,7 @@ MIDDLEWARE = [
     'codesentinel.settings.ApiSecurityHeadersMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'corsheaders.middleware.CorsMiddleware',
+    'apps.core.origin_guard.EdgeOriginVerifyMiddleware',
     'django.middleware.common.CommonMiddleware',
     'codesentinel.settings.SSEAwareConditionalGetMiddleware',
     'codesentinel.settings.JsonErrorHardeningMiddleware',
