@@ -6,6 +6,7 @@ CodeSentinel URL Configuration
 """
 from django.urls import path, include
 from apps.core.honeypot_views import honeypot_view
+from apps.core.urls import queue_urlpatterns
 from apps.core.views import health_check, public_status, get_job_status_view, csp_report_view
 from apps.github_integration.views import list_repos
 
@@ -23,6 +24,7 @@ urlpatterns = [
     path('api/status', public_status, name='public_status_noslash'),
     path('api/status/', public_status, name='public_status'),
     path('api/jobs/<str:repo_id>/<str:job_id>/', get_job_status_view, name='job_status'),
+    path('api/queue/', include((queue_urlpatterns, 'core_queue'))),
     path('api/repos', list_repos, name='list_repos_root_noslash'),
     path('api/repos/', list_repos, name='list_repos_root'),
     path('api/auth/', include('apps.core.urls')),

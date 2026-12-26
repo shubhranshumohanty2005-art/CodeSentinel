@@ -9,7 +9,8 @@ import { AI_CONSENT_VERSION, readAiConsent } from '../utils/aiConsent';
 import { withColdStartRetry } from '../utils/coldStart';
 import { executeStreamPost } from '../utils/sseStream';
 
-// Direct backend URL in production (no serverless proxy hop)
+// Direct backend URL in production (no Vercel serverless proxy hop).
+// Edge switch/rollback: set VITE_API_BASE_URL (or VITE_API_URL) to https://<worker>.workers.dev/api to enable Worker, or revert to https://codesentinel-1-w52d.onrender.com/api.
 const DEFAULT_PROD_API = 'https://codesentinel-1-w52d.onrender.com/api';
 export const API_BASE = import.meta.env.DEV
   ? (import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || 'http://localhost:8000/api')

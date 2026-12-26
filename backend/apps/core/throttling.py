@@ -15,6 +15,8 @@ from django.http import JsonResponse
 from rest_framework.settings import api_settings
 from rest_framework.throttling import SimpleRateThrottle
 
+from apps.core.origin_guard import is_edge_origin_verified
+
 logger = logging.getLogger(__name__)
 
 _MAX_FALLBACK_KEYS = 4096
@@ -73,17 +75,18 @@ def get_client_ip(request):
     Single trusted client-IP resolver shared by all throttles.
     - Ignores forwarded headers when the immediate peer (REMOTE_ADDR) is not a trusted internal proxy
       or when THROTTLE_TRUSTED_PROXIES == 0.
-    - When behind Cloudflare + Render ingress (`CF-Connecting-IP` + `CF-RAY`), returns `CF-Connecting-IP`.
-    - Otherwise indexes `X-Forwarded-For` strictly from the right (`-num_proxies`) so spoofed leftmost
-      client values and rotating right-side proxy hops never change the rate-limit key.
+    - Trusts `CF-Connecting-IP` ONLY when `EDGE_ORIGIN_SECRET` is configured and verified on the request
+      (via `EdgeOriginVerifyMiddleware` or constant-time `hmac.compare_digest`).
+    - Otherwise indexes `X-Forwarded-For` strictly from the right (`-num_proxies`) so spoofed
+      `CF-Connecting-IP`, spoofed leftmost client values, and rotating right-side proxy hops
+      never bypass rate limits.
     """
     remote_ip = _parse_ip(request.META.get('REMOTE_ADDR'))
     num_proxies = _get_trusted_proxy_hops()
 
     if num_proxies > 0 and _is_trusted_proxy_peer(remote_ip):
-        cf_ray = (request.META.get('HTTP_CF_RAY') or '').strip()
         cf_ip = _parse_ip(request.META.get('HTTP_CF_CONNECTING_IP'))
-        if cf_ray and cf_ip:
+        if cf_ip and is_edge_origin_verified(request):
             return cf_ip
 
         raw_xff = request.META.get('HTTP_X_FORWARDED_FOR') or ''

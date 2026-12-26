@@ -297,3 +297,32 @@ Analyze the changes and respond in valid JSON format:
 Respond with valid JSON only."""
 
     return system, user
+
+
+def queued_ai_summary_prompt(repo_name, target_type='repo', target_id=None, focus=None):
+    """Generate prompts for compact background AI summary jobs (metadata-only references)."""
+    system = f"""You are a senior software engineering assistant generating a concise status summary.
+Only reference metadata supplied in the prompt; never fabricate source code or request secrets.
+
+{ANTI_INJECTION_SYSTEM_NOTICE}
+
+Respond in valid JSON format:
+{{
+  "summary": "2-4 sentence concise engineering summary",
+  "highlights": ["short bullet item"],
+  "nextSteps": ["short actionable recommendation"]
+}}"""
+
+    safe_repo = sanitize_inline_metadata(repo_name, max_len=150)
+    safe_target_type = sanitize_inline_metadata(target_type or 'repo', max_len=32)
+    safe_target_id = sanitize_inline_metadata(str(target_id), max_len=64) if target_id is not None else ''
+    safe_focus = wrap_untrusted_data('summary_focus', focus or 'general health', max_chars=500)
+    target_line = f'Target: {safe_target_type}' + (f' #{safe_target_id}' if safe_target_id else '')
+    user = f"""Prepare a brief engineering summary for repository `{safe_repo}`.
+{target_line}
+
+{safe_focus}
+
+Respond with valid JSON only."""
+
+    return system, user
