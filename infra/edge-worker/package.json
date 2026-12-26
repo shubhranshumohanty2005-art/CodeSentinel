@@ -1,0 +1,12 @@
+{
+  "name": "codesentinel-edge-worker",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Cloudflare Worker edge proxy, SSE passthrough, and firewall for CodeSentinel API",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs",
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy"
+  }
+}
