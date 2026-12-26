@@ -12,6 +12,7 @@ from apps.ai.ai_client import generate
 from apps.ai.diff_utils import should_skip_file, truncate_text
 from apps.ai.prompts.templates import docs_readme_prompt, docs_changelog_prompt
 from apps.github_integration import github_client as gh
+from apps.github_integration.url_safety import sanitize_cache_segment
 from apps.core import firestore_client as db
 from apps.core.redis_client import cache_get_json, cache_set_json
 
@@ -112,7 +113,11 @@ def generate_readme(token, owner, repo, repo_id, job_id=None, progress_cb=None, 
         file_tree = "(File tree unavailable)"
 
     tree_sha = tree_data.get('sha', 'head')
-    cache_key = f"ai_cache:docs:readme:{uid}:{owner}/{repo}:{tree_sha}"
+    safe_uid = sanitize_cache_segment(uid)
+    safe_owner = sanitize_cache_segment(owner)
+    safe_repo = sanitize_cache_segment(repo)
+    safe_tree_sha = sanitize_cache_segment(tree_sha)
+    cache_key = f"ai_cache:docs:readme:{safe_uid}:{safe_owner}/{safe_repo}:{safe_tree_sha}"
     cached = cache_get_json(cache_key)
     if cached is not None:
         _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'README loaded from cache!', uid=uid)
@@ -157,7 +162,12 @@ def generate_readme(token, owner, repo, repo_id, job_id=None, progress_cb=None, 
 
 def generate_changelog(token, owner, repo, base_ref, head_ref, repo_id, job_id=None, progress_cb=None, uid='anonymous'):
     """Generate a changelog entry from commits between two refs."""
-    cache_key = f"ai_cache:docs:changelog:{uid}:{owner}/{repo}:{base_ref}:{head_ref}"
+    safe_uid = sanitize_cache_segment(uid)
+    safe_owner = sanitize_cache_segment(owner)
+    safe_repo = sanitize_cache_segment(repo)
+    safe_base = sanitize_cache_segment(base_ref, allow_slash=True)
+    safe_head = sanitize_cache_segment(head_ref, allow_slash=True)
+    cache_key = f"ai_cache:docs:changelog:{safe_uid}:{safe_owner}/{safe_repo}:{safe_base}:{safe_head}"
     cached = cache_get_json(cache_key)
     if cached is not None:
         _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Changelog loaded from cache!', uid=uid)

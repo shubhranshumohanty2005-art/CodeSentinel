@@ -9,14 +9,46 @@ Provides helper methods for common operations on the CodeSentinel data model.
 from collections import OrderedDict
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime
 from django.conf import settings
 from apps.core.redis_client import cache_get_json, cache_set_json, cache_delete
 from apps.core.timing import timed, record_fs_io
+from apps.github_integration.url_safety import sanitize_cache_segment, validate_safe_uid
 
 logger = logging.getLogger(__name__)
+
+_FS_DOC_ID_RE = re.compile(r'^[A-Za-z0-9._+-]{1,1500}$')
+_FS_TIMESTAMP_DOC_ID_RE = re.compile(r'^[A-Za-z0-9:._+-]{1,1500}$')
+_RTDB_SEGMENT_RE = re.compile(r'^[A-Za-z0-9._:@+-]{1,256}$')
+
+
+def validate_firestore_doc_id(value, *, allow_colon=False):
+    """Validate a single Firestore document ID so untrusted input cannot traverse paths."""
+    if not isinstance(value, str):
+        raise ValueError('Invalid Firestore document ID')
+    cleaned = value.strip()
+    pattern = _FS_TIMESTAMP_DOC_ID_RE if allow_colon else _FS_DOC_ID_RE
+    if not cleaned or cleaned in ('.', '..') or '..' in cleaned or not pattern.match(cleaned):
+        raise ValueError('Invalid Firestore document ID')
+    return cleaned
+
+
+def validate_rtdb_segment(value):
+    """Validate a single Firebase RTDB path segment (rejects /, .., ., #, $, [, ], control chars)."""
+    if not isinstance(value, str):
+        raise ValueError('Invalid RTDB path segment')
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned in ('.', '..')
+        or '..' in cleaned
+        or not _RTDB_SEGMENT_RE.match(cleaned)
+    ):
+        raise ValueError('Invalid RTDB path segment')
+    return cleaned
 
 
 def _record_fs_io(reads=0, writes=0, uid=None):
@@ -294,8 +326,12 @@ def save_consent_record(uid, data):
     if not db:
         return False
     # Use timestamp as document ID to keep a history
-    doc_id = data.get('timestamp', datetime.utcnow().isoformat())
-    db.collection('users').document(uid).collection('consent_records').document(doc_id).set(data)
+    doc_id = validate_firestore_doc_id(
+        data.get('timestamp', datetime.utcnow().isoformat()),
+        allow_colon=True,
+    )
+    safe_uid = validate_firestore_doc_id(uid, allow_colon=True)
+    db.collection('users').document(safe_uid).collection('consent_records').document(doc_id).set(data)
     _record_fs_io(writes=1, uid=uid)
     return True
 
@@ -319,9 +355,11 @@ def get_consent_records(uid):
 
 def _repo_doc_ref(db, repo_id, uid=None):
     """Return user-isolated repo_data ref when uid is provided."""
+    safe_repo_id = validate_firestore_doc_id(str(repo_id))
     if uid:
-        return db.collection('users').document(uid).collection('repo_data').document(repo_id)
-    return db.collection('repos').document(repo_id)
+        safe_uid = validate_firestore_doc_id(str(uid), allow_colon=True)
+        return db.collection('users').document(safe_uid).collection('repo_data').document(safe_repo_id)
+    return db.collection('repos').document(safe_repo_id)
 
 
 def save_pr_review(repo_id, pr_number, data, uid=None):
@@ -574,7 +612,8 @@ def invalidate_github_token_cache(uid):
         _gh_token_cache.pop(uid, None)
     with _user_doc_cache_lock:
         _user_doc_cache.pop(uid, None)
-    cache_delete(f"gh_enc_tok:{uid}")
+    safe_uid = sanitize_cache_segment(uid)
+    cache_delete(f"gh_enc_tok:{safe_uid}")
 
 
 def decrypt_github_token(encrypted):
@@ -611,7 +650,8 @@ def get_github_token(uid):
             _gh_token_cache.pop(uid, None)
 
     encrypted = None
-    redis_cached = cache_get_json(f"gh_enc_tok:{uid}")
+    safe_uid = sanitize_cache_segment(uid)
+    redis_cached = cache_get_json(f"gh_enc_tok:{safe_uid}")
     if isinstance(redis_cached, dict) and redis_cached.get('enc'):
         encrypted = redis_cached['enc']
     else:
@@ -619,7 +659,7 @@ def get_github_token(uid):
         if not user or not user.get('githubTokenEncrypted'):
             return None
         encrypted = user['githubTokenEncrypted']
-        cache_set_json(f"gh_enc_tok:{uid}", {'enc': encrypted}, _GH_TOKEN_TTL)
+        cache_set_json(f"gh_enc_tok:{safe_uid}", {'enc': encrypted}, _GH_TOKEN_TTL)
 
     try:
         token = _decrypt_token(encrypted)
@@ -653,9 +693,12 @@ def encrypt_github_token(token):
 # ── Realtime Database Operations ──────────────────────────────────
 
 def _job_status_path(repo_id, job_id, uid=None):
+    safe_repo = validate_rtdb_segment(str(repo_id))
+    safe_job = validate_rtdb_segment(str(job_id))
     if uid:
-        return f'job_status/{uid}/{repo_id}/{job_id}'
-    return f'job_status/{repo_id}/{job_id}'
+        safe_uid = validate_rtdb_segment(str(uid))
+        return f'job_status/{safe_uid}/{safe_repo}/{safe_job}'
+    return f'job_status/{safe_repo}/{safe_job}'
 
 
 def update_job_status(repo_id, job_id, status, percent=0, message=None, uid=None):
@@ -721,9 +764,10 @@ def clear_user_redis_data(uid):
         _user_doc_cache.pop(uid, None)
     with _user_repos_cache_lock:
         _user_repos_cache.pop(uid, None)
-    cache_delete(f"gh_enc_tok:{uid}")
-    cache_delete(f"repos_swr:{uid}")
-    cache_delete(f"repos_lock:{uid}")
+    safe_uid = sanitize_cache_segment(uid)
+    cache_delete(f"gh_enc_tok:{safe_uid}")
+    cache_delete(f"repos_swr:{safe_uid}")
+    cache_delete(f"repos_lock:{safe_uid}")
 
     try:
         from apps.core import scan_utils
@@ -740,8 +784,14 @@ def clear_user_redis_data(uid):
     if not r:
         return True
 
+    try:
+        pattern_uid = validate_safe_uid(uid)
+    except ValueError:
+        logger.warning('Skipping Redis wildcard key cleanup for unsafe user identifier')
+        return True
+
     keys_to_delete = []
-    for pattern in (f"ai_cache:*:{uid}:*", f"job_rec:{uid}:*"):
+    for pattern in (f"ai_cache:*:{pattern_uid}:*", f"job_rec:{pattern_uid}:*"):
         try:
             if hasattr(r, 'scan_iter'):
                 keys_to_delete.extend(list(r.scan_iter(match=pattern, count=100) or []))

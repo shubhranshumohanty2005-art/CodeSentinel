@@ -12,6 +12,7 @@ from apps.ai.ai_client import generate
 from apps.ai.diff_utils import truncate_text
 from apps.ai.prompts.templates import test_scaffolding_prompt
 from apps.github_integration import github_client as gh
+from apps.github_integration.url_safety import sanitize_cache_segment
 from apps.core import firestore_client as db
 from apps.core.redis_client import cache_get_json, cache_set_json
 
@@ -138,7 +139,13 @@ def generate_tests(
         except Exception:
             tree_paths = set()
 
-    cache_key = f"ai_cache:tests:{uid}:{owner}/{repo}:{file_path}:{file_sha}:{function_name or ''}"
+    safe_uid = sanitize_cache_segment(uid)
+    safe_owner = sanitize_cache_segment(owner)
+    safe_repo = sanitize_cache_segment(repo)
+    safe_path = sanitize_cache_segment(file_path, allow_slash=True, max_len=256)
+    safe_sha = sanitize_cache_segment(file_sha)
+    safe_fn = sanitize_cache_segment(function_name, max_len=128) if function_name else ''
+    cache_key = f"ai_cache:tests:{safe_uid}:{safe_owner}/{safe_repo}:{safe_path}:{safe_sha}:{safe_fn}"
     cached = cache_get_json(cache_key)
     if cached is not None:
         _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Tests loaded from cache!', uid=uid)

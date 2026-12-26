@@ -22,6 +22,7 @@ from apps.ai.ai_client import generate_json
 from apps.core import firestore_client as db
 from apps.core import metrics
 from apps.core.redis_client import cache_get_json, cache_set_json, get_redis
+from apps.github_integration.url_safety import sanitize_cache_segment
 from apps.core.streaming import make_json_safe, sse_job_response, wants_stream
 from apps.core.throttling import (
     AIGenerationDailyThrottle,
@@ -249,7 +250,10 @@ def sanitize_report_secrets(value):
 
 
 def _job_record_cache_key(uid: str, repo_id: str, job_id: str) -> str:
-    return f'job_rec:{uid}:{repo_id}:{job_id}'
+    safe_uid = sanitize_cache_segment(uid)
+    safe_repo = sanitize_cache_segment(repo_id, max_len=205)
+    safe_job = sanitize_cache_segment(job_id, max_len=128)
+    return f'job_rec:{safe_uid}:{safe_repo}:{safe_job}'
 
 
 def reset_local_job_records() -> None:

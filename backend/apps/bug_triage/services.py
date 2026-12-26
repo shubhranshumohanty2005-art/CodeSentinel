@@ -13,6 +13,7 @@ from apps.ai.ai_client import generate_json
 from apps.ai.diff_utils import truncate_text
 from apps.ai.prompts.templates import bug_triage_prompt
 from apps.github_integration import github_client as gh
+from apps.github_integration.url_safety import sanitize_cache_segment
 from apps.core import firestore_client as db
 from apps.core.redis_client import cache_get_json, cache_set_json
 
@@ -106,7 +107,11 @@ def analyze_issue(token, owner, repo, issue_number, repo_id, job_id=None, progre
         existing_issues = list_future.result()
 
     updated_at = issue.get('updated_at', '')
-    cache_key = f"ai_cache:triage:{uid}:{owner}/{repo}:{issue_number}:{updated_at}"
+    safe_uid = sanitize_cache_segment(uid)
+    safe_owner = sanitize_cache_segment(owner)
+    safe_repo = sanitize_cache_segment(repo)
+    safe_updated = sanitize_cache_segment(updated_at)
+    cache_key = f"ai_cache:triage:{safe_uid}:{safe_owner}/{safe_repo}:{int(issue_number)}:{safe_updated}"
     cached = cache_get_json(cache_key)
     if cached is not None:
         _report_progress(repo_id, job_id, progress_cb, 'done', 100, 'Triage loaded from cache!', uid=uid)
