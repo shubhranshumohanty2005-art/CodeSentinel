@@ -1,0 +1,36 @@
+# CodeSentinel Edge Proxy — Cloudflare Worker configuration
+# Free plan limits: 100,000 requests/day, 10 ms CPU/request, 128 MB RAM.
+#
+# Deploy steps (run from infra/edge-worker/):
+#   npx wrangler login
+#   npx wrangler secret put EDGE_ORIGIN_SECRET
+#   npx wrangler deploy
+#
+# NEVER hardcode secrets in this file or in [vars].
+# EDGE_ORIGIN_SECRET must be set via `wrangler secret put EDGE_ORIGIN_SECRET`
+# and must match the EDGE_ORIGIN_SECRET env var on Render (when ready to enforce).
+
+name = "codesentinel-edge"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+workers_dev = true
+
+[vars]
+# Single origin list (kept as an array so additional origins can be added cleanly later)
+ORIGINS = ["https://codesentinel-1-w52d.onrender.com"]
+# Comma-separated exact origins allowed for CORS (never use "*" with credentials)
+ALLOWED_ORIGINS = "https://code-sentinel-seven.vercel.app"
+# Loose per-IP in-isolate rate limit (isolates are ephemeral per PoP; see docs/EDGE_AND_FIREWALL.md)
+EDGE_RATE_LIMIT_PER_MIN = "120"
+# Maximum allowed request body size in bytes (2 MB)
+MAX_BODY_BYTES = "2097152"
+# Health check cache TTL in seconds (GET /api/health without ?deep=true)
+HEALTH_CACHE_TTL_SEC = "30"
+# Upstream header timeout in milliseconds (cleared immediately once headers arrive, safe for SSE)
+ORIGIN_TIMEOUT_MS = "15000"
+# Optional geo / ASN blocking (OFF by default; comma-separated ISO-3166-1 alpha-2 / ASN numbers)
+BLOCKED_COUNTRIES = ""
+BLOCKED_ASNS = ""
+
+# Secret binding placeholder (set with `npx wrangler secret put EDGE_ORIGIN_SECRET`):
+# EDGE_ORIGIN_SECRET = "<set via wrangler secret put>"
