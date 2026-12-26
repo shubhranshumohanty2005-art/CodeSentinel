@@ -154,6 +154,19 @@ def reset_redis_client():
     _disconnect_pool_safely(old_pool)
 
 
+def _reset_after_fork():
+    """Drop inherited locks, sockets, and pools inside forked Gunicorn workers."""
+    global _lock, _redis_pool, _redis_client, _redis_down_until
+    _lock = threading.Lock()
+    _redis_pool = None
+    _redis_client = None
+    _redis_down_until = 0.0
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 def cache_get_json(key):
     """Fetch and JSON-decode a value from Redis, returning None on miss/error/quota."""
     client = get_redis()

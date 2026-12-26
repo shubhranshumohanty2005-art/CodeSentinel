@@ -528,6 +528,35 @@ class JobQueueUnitTests(SimpleTestCase):
             self.assertTrue(thread_ref.daemon)
             job_queue.stop_queue_worker(timeout=1.0)
 
+    def test_fork_safety_and_no_prefork_thread(self) -> None:
+        from django.apps import apps as django_apps
+        from apps.core import redis_client
+
+        core_config = django_apps.get_app_config('core')
+        with patch('apps.core.job_queue.start_queue_worker_once') as mock_start, patch(
+            'apps.core.logging_utils.init_sentry'
+        ):
+            core_config.ready()
+        mock_start.assert_not_called()
+
+        old_redis_lock = redis_client._lock
+        redis_client._redis_client = object()
+        redis_client._redis_pool = object()
+        redis_client._redis_down_until = 999999.0
+        redis_client._reset_after_fork()
+        self.assertIsNot(redis_client._lock, old_redis_lock)
+        self.assertIsNone(redis_client._redis_client)
+        self.assertIsNone(redis_client._redis_pool)
+        self.assertEqual(redis_client._redis_down_until, 0.0)
+
+        old_worker_lock = job_queue._worker_lock
+        job_queue._worker_pid = 12345
+        job_queue._worker_thread = object()
+        job_queue._reset_worker_after_fork()
+        self.assertIsNot(job_queue._worker_lock, old_worker_lock)
+        self.assertIsNone(job_queue._worker_pid)
+        self.assertIsNone(job_queue._worker_thread)
+
 
 @override_settings(DEBUG=True)
 class QueueApiEndpointTests(SimpleTestCase):
