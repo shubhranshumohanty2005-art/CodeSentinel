@@ -23,6 +23,8 @@ Instead, harden the key in **Google Cloud Console** with HTTP referrer and API a
 4. Under **Set an application restriction**, select **Websites** (HTTP referrers).
 5. Click **Add** under **Website restrictions** and add each referrer below:
    - `https://code-sentinel-seven.vercel.app/*`
+   - `https://devlog-ai-a07cf.firebaseapp.com/*` *(required — `signInWithPopup` OAuth handler origin)*
+   - `https://devlog-ai-a07cf.web.app/*` *(required — Firebase Hosting alternate auth handler origin)*
    - `https://*-shubhranshumohanty2005-arts-projects.vercel.app/*` *(optional — only needed for Vercel preview deployments)*
    - `http://localhost:5173/*` *(for local Vite development)*
    - `http://127.0.0.1:5173/*` *(for local Vite development)*
